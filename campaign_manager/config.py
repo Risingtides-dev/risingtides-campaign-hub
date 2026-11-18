@@ -21,6 +21,9 @@ class Config:
     )
     IS_RAILWAY = os.environ.get("RAILWAY_ENVIRONMENT") is not None
 
+    CLIENT_CAMPAIGN_ID = os.environ.get("CLIENT_CAMPAIGN_ID", "")
+    CLIENT_CAMPAIGN_API_KEY = os.environ.get("CLIENT_CAMPAIGN_API_KEY", "")
+
     # Slack integration
     SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "")
     SLACK_SIGNING_SECRET = os.environ.get("SLACK_SIGNING_SECRET", "")

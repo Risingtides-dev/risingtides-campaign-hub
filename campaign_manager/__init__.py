@@ -133,6 +133,7 @@ def create_app(config=None):
     # Initialize database
     db.init(app.config.get("DATABASE_URL"))
 
+    from campaign_manager.blueprints.client_campaigns import review_cli
     from campaign_manager.blueprints.health import health_bp
     from campaign_manager.blueprints.campaigns import campaigns_bp
     from campaign_manager.blueprints.internal import internal_bp
@@ -152,6 +153,7 @@ def create_app(config=None):
     from campaign_manager.blueprints.payouts import payouts_bp
     from campaign_manager.blueprints.payout_batches import payout_batches_bp
 
+    app.cli.add_command(review_cli)
     app.register_blueprint(health_bp)
     app.register_blueprint(campaigns_bp)
     app.register_blueprint(internal_bp)

@@ -1154,3 +1154,18 @@ class PayoutItem(Base):
             "error": self.error or "",
             "paid_at": self.paid_at.isoformat() if self.paid_at else "",
         }
+
+
+class ClientCampaignSubmission(Base):
+    __tablename__ = "client_campaign_submissions"
+    __table_args__ = (UniqueConstraint("client_id", "idempotency_key"),)
+
+    id = Column(String(36), primary_key=True)
+    client_id = Column(String(100), nullable=False)
+    idempotency_key = Column(String(128), nullable=False)
+    brief = Column(JSONB, nullable=False)
+    status = Column(String(20), nullable=False, default="pending_review")
+    created_at = Column(DateTime, nullable=False)
+    campaign_id = Column(
+        Integer, ForeignKey("campaigns.id", ondelete="SET NULL"), unique=True
+    )
