@@ -53,6 +53,11 @@ class Campaign(Base):
     # TidesTracker integration
     tracker_campaign_id = Column(String(100), nullable=True)
     tracker_url = Column(Text, default="")
+    # Automatic tracker-link email to the client contact (client_email).
+    # sent_at doubles as the once-only claim; see services/tracker_client_email.py.
+    tracker_email_sent_at = Column(DateTime, nullable=True)
+    tracker_email_attempts = Column(Integer, default=0)
+    tracker_email_error = Column(Text, nullable=True)
 
     # Completion tracking (none -> booked -> completed, cycles)
     completion_status = Column(String(20), default="none")
@@ -144,6 +149,7 @@ class Campaign(Base):
             "source": self.source or "manual",
             "completion_status": self.completion_status or "none",
             "dashboard_sent_at": self.dashboard_sent_at.isoformat() if self.dashboard_sent_at else "",
+            "tracker_email_sent_at": self.tracker_email_sent_at.isoformat() if self.tracker_email_sent_at else "",
             "notion_page_id": self.notion_page_id or "",
             "insta_sound": self.insta_sound or "",
             "tt_artist_label": self.tt_artist_label or "",
