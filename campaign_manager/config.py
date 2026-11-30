@@ -21,6 +21,11 @@ class Config:
     )
     IS_RAILWAY = os.environ.get("RAILWAY_ENVIRONMENT") is not None
 
+    HUB_STAFF_AUTH_ENABLED = os.environ.get("HUB_STAFF_AUTH_ENABLED", "").strip().lower() in {"1", "true", "yes"}
+    HUB_STAFF_USERNAME = os.environ.get("HUB_STAFF_USERNAME", "staff")
+    HUB_STAFF_PASSWORD = os.environ.get("HUB_STAFF_PASSWORD", "")
+    HUB_STAFF_SERVICE_GRANTS = os.environ.get("HUB_STAFF_SERVICE_GRANTS", "{}")
+
     CLIENT_CAMPAIGN_ID = os.environ.get("CLIENT_CAMPAIGN_ID", "")
     CLIENT_CAMPAIGN_API_KEY = os.environ.get("CLIENT_CAMPAIGN_API_KEY", "")
     # Read-only clients can list and read their linked campaigns but not submit briefs.

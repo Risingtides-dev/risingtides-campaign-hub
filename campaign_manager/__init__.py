@@ -207,4 +207,7 @@ def create_app(config=None):
             # SPA fallback: serve index.html for all other routes
             return send_from_directory(FRONTEND_DIST, "index.html")
 
+    from campaign_manager.utils import staff_access
+    staff_access.install(app)
+
     return app
