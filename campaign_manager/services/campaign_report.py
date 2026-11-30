@@ -98,7 +98,19 @@ def build_report(slug: str, *, summary_only: bool = False) -> Optional[Dict[str,
         "creators": creator_rows,
         "source": source,
         "stale_since": stale_since,
-        **({"fetched_at": stats_result.fetched_at} if summary_only else {}),
+        # The client API ports every qualifying post, not just the highlights.
+        **({
+            "fetched_at": stats_result.fetched_at,
+            "posts": [
+                {
+                    "url": v.get("url", ""),
+                    "views": int(v.get("views", 0) or 0),
+                    "likes": int(v.get("likes", 0) or 0),
+                    "upload_date": v.get("upload_date", ""),
+                }
+                for v in sorted(live, key=lambda v: int(v.get("views", 0) or 0), reverse=True)
+            ],
+        } if summary_only else {}),
     }
 
 

@@ -10,6 +10,7 @@ Use HTTPS on the dedicated client API origin. Send the assigned key in the `Auth
 | --- | --- |
 | `POST /api/v1/campaigns` | Accepts `artist`, `song`, `sound_url` (HTTPS TikTok URL), and `brief` as JSON strings. Requires an `Idempotency-Key` header of 1–128 letters, digits, periods, underscores, colons, or hyphens. |
 | `GET /api/v1/campaigns/{id}` | Returns the submission status and, once linked, the campaign's tracking summary. Use the ID or the relative `Location` returned by submission. |
+| `GET /api/v1/campaigns` | Lists every campaign the client owns, oldest first, with headline totals and no post lists. |
 
 ### Example submission
 
@@ -24,7 +25,7 @@ Use HTTPS on the dedicated client API origin. Send the assigned key in the `Auth
 
 A new submission returns HTTP 201, a campaign request `id`, `status: "pending_review"`, and UTC `submitted_at`. Repeating the same brief with the same idempotency key returns HTTP 200 with the same ID and current status. Reusing that key for a different brief returns HTTP 409. Keep the same idempotency key when retrying a timed-out request.
 
-Tracking responses use `pending_review`, `approved`, or `rejected`. `tracking` is null until an approved submission has a report. When available, it includes campaign title and start date, matched post count, views, likes, up to ten top post links, and source and freshness fields. `fetched_at` and `stale_since` can be null. Counts follow Hub's round-qualified report. Unknown IDs and IDs owned by another client both return HTTP 404. Requests with invalid credentials return HTTP 401.
+Tracking responses use `pending_review`, `approved`, or `rejected`. `tracking` is null until an approved submission has a report. When available, it includes campaign title and start date, matched post count, views, likes, and source and freshness fields. The single-campaign response adds `posts`, every qualifying post with its public URL, platform, views, likes and upload date sorted by views, and `top_posts`, the first ten of that list. Responses also carry the `artist` and `song` so the client can match IDs to its own records. `fetched_at` and `stale_since` can be null. Counts follow Hub's round-qualified report. Unknown IDs and IDs owned by another client both return HTTP 404. Requests with invalid credentials return HTTP 401.
 
 ## Staff review
 
@@ -35,6 +36,14 @@ flask --app campaign_manager client-campaigns pending
 flask --app campaign_manager client-campaigns review SUBMISSION_ID --campaign HUB_CAMPAIGN_SLUG
 flask --app campaign_manager client-campaigns review SUBMISSION_ID --reject
 ```
+
+To give a client an existing Hub campaign without a submission, link it directly. The command prints the campaign ID the client will see, and refuses a campaign that is already linked.
+
+```sh
+flask --app campaign_manager client-campaigns link HUB_CAMPAIGN_SLUG --client CLIENT_ID
+```
+
+Set `CLIENT_CAMPAIGN_READ_ONLY=true` on the client service for a partner that only reads results. Submission then returns HTTP 403 and the two read routes are unchanged.
 
 Review the brief and confirm the Hub campaign belongs to the requesting client. Match the artist, song, sound and round before linking. Create the campaign through the usual Hub/CRM workflow if needed. Approval grants tracking access to the linked campaign. Use the existing Hub workflows for booking, scraping, posting and payouts. A campaign can be linked to one submission. Rejected submissions remain visible to their owner with null tracking.
 

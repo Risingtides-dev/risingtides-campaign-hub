@@ -23,6 +23,8 @@ class Config:
 
     CLIENT_CAMPAIGN_ID = os.environ.get("CLIENT_CAMPAIGN_ID", "")
     CLIENT_CAMPAIGN_API_KEY = os.environ.get("CLIENT_CAMPAIGN_API_KEY", "")
+    # Read-only clients can list and read their linked campaigns but not submit briefs.
+    CLIENT_CAMPAIGN_READ_ONLY = os.environ.get("CLIENT_CAMPAIGN_READ_ONLY", "").strip().lower() in {"1", "true", "yes"}
 
     # Slack integration
     SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "")

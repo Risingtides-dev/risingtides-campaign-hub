@@ -89,9 +89,10 @@ def test_staff_review_and_tracking(pilot, app, db):
     assert tracked.json["tracking"]["post_count"] == 1
     assert "budget" not in tracked.json["tracking"]
     assert tracked.json["tracking"]["top_posts"] == [{
-        "url": "https://www.tiktok.com/@test/video/1",
+        "url": "https://www.tiktok.com/@test/video/1", "platform": "tiktok",
         "views": 50, "likes": 3, "upload_date": "20261102",
     }]
+    assert tracked.json["tracking"]["posts"] == tracked.json["tracking"]["top_posts"]
 
     second = client.post(BASE, json=BRIEF, headers={**HEADERS, "Idempotency-Key": "release-2"})
     second_id = second.json["id"]
@@ -100,6 +101,59 @@ def test_staff_review_and_tracking(pilot, app, db):
     reject = runner.invoke(args=["client-campaigns", "review", second_id, "--reject"])
     assert reject.exit_code == 0, reject.output
     assert client.get(second.headers["Location"], headers=HEADERS).json["status"] == "rejected"
+
+
+def test_staff_link_and_list_cover_every_owned_campaign(pilot, app, db):
+    client = pilot.test_client()
+    runner = app.test_cli_runner()
+    assert client.get(BASE).status_code == 401
+    assert client.get(BASE, headers=HEADERS).json == {"campaigns": []}
+
+    db.save_campaign("big-release", {
+        "title": "Big Release", "artist": "Big Artist", "song": "Big Song",
+        "start_date": "2026-11-01", "budget": 999,
+    })
+    db.save_matched_videos("big-release", [
+        {"url": f"https://www.tiktok.com/@creator/video/{n}", "upload_date": "20261105", "views": n, "likes": 1}
+        for n in range(1, 13)
+    ] + [
+        {"url": "https://www.instagram.com/reel/abc/?igsh=tracking", "upload_date": "20261106", "views": 100, "likes": 2},
+        {"url": "https://www.tiktok.com/@creator/video/99", "upload_date": "20261020", "views": 5000},
+        {"url": "http://internal.example/post", "upload_date": "20261106", "views": 7},
+    ])
+    db.save_campaign("other-client-release", {"title": "Other", "start_date": "2026-11-01"})
+
+    assert runner.invoke(args=["client-campaigns", "link", "missing", "--client", "pilot"]).exit_code == 1
+    assert runner.invoke(args=["client-campaigns", "link", "big-release"]).exit_code == 2
+    linked = runner.invoke(args=["client-campaigns", "link", "big-release", "--client", "pilot"])
+    assert linked.exit_code == 0, linked.output
+    linked_id = linked.output.strip()
+    assert runner.invoke(args=["client-campaigns", "link", "big-release", "--client", "pilot"]).exit_code == 1
+    other = runner.invoke(args=["client-campaigns", "link", "other-client-release", "--client", "someone-else"])
+    assert other.exit_code == 0, other.output
+    pending = client.post(BASE, json=BRIEF, headers=HEADERS).json
+
+    listing = client.get(BASE, headers=HEADERS)
+    assert listing.headers["Cache-Control"] == "no-store"
+    rows = listing.json["campaigns"]
+    assert [row["id"] for row in rows] == [linked_id, pending["id"]]
+    assert rows[0]["status"] == "approved"
+    assert (rows[0]["artist"], rows[0]["song"]) == ("Big Artist", "Big Song")
+    assert rows[0]["tracking"]["post_count"] == 14
+    assert rows[0]["tracking"]["total_views"] == 78 + 100 + 7
+    assert "posts" not in rows[0]["tracking"] and "top_posts" not in rows[0]["tracking"]
+    assert rows[1] == {**pending, "tracking": None}
+    assert client.get(f"{BASE}/{other.output.strip()}", headers=HEADERS).status_code == 404
+
+    detail = client.get(f"{BASE}/{linked_id}", headers=HEADERS).json["tracking"]
+    assert len(detail["top_posts"]) == 10
+    assert len(detail["posts"]) == 13
+    assert detail["posts"][0] == {
+        "url": "https://www.instagram.com/reel/abc/", "platform": "instagram",
+        "views": 100, "likes": 2, "upload_date": "20261106",
+    }
+    assert all(post["url"].startswith("https://www.") for post in detail["posts"])
+    assert "budget" not in str(detail)
 
 
 def test_key_rotation_preserves_ownership_and_disabled_service_fails_closed(pilot):
@@ -162,3 +216,16 @@ def test_postgres_parallel_replays(monkeypatch):
         with admin.begin() as conn:
             conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         admin.dispose()
+
+
+def test_read_only_client_can_read_but_not_submit(pilot, app, db):
+    client = pilot.test_client()
+    runner = app.test_cli_runner()
+    db.save_campaign("read-only-release", {"title": "Read Only", "start_date": "2026-11-01"})
+    linked = runner.invoke(args=["client-campaigns", "link", "read-only-release", "--client", "pilot"])
+    assert linked.exit_code == 0, linked.output
+    pilot.config["CLIENT_CAMPAIGN_READ_ONLY"] = True
+    assert client.post(BASE, json=BRIEF, headers=HEADERS).status_code == 403
+    assert client.post(BASE, json=BRIEF).status_code == 401
+    assert [row["id"] for row in client.get(BASE, headers=HEADERS).json["campaigns"]] == [linked.output.strip()]
+    assert client.get(f"{BASE}/{linked.output.strip()}", headers=HEADERS).status_code == 200

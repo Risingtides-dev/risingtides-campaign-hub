@@ -37,15 +37,66 @@ def prevent_caching(response):
 
 
 def submission_response(row):
+    brief = row.brief or {}
     return {
         "id": row.id,
         "status": row.status,
+        "artist": brief.get("artist") or None,
+        "song": brief.get("song") or None,
         "submitted_at": row.created_at.replace(tzinfo=timezone.utc).isoformat(),
     }
 
 
+POST_PLATFORMS = {
+    "www.tiktok.com": "tiktok", "tiktok.com": "tiktok",
+    "www.instagram.com": "instagram", "instagram.com": "instagram",
+}
+
+
+def public_posts(posts):
+    """Keep the explicit public field list and drop non-public or tracking URLs."""
+    result = []
+    for post in posts:
+        try:
+            url = urlsplit(post["url"])
+        except ValueError:
+            continue
+        platform = POST_PLATFORMS.get(url.netloc.lower())
+        if url.scheme == "https" and platform:
+            result.append({
+                "url": url._replace(query="", fragment="").geturl(),
+                "platform": platform,
+                "views": post["views"],
+                "likes": post["likes"],
+                "upload_date": post["upload_date"],
+            })
+    return result
+
+
+def tracking_response(report, *, include_posts):
+    if report is None:
+        return None
+    result = {
+        "title": report["title"],
+        "start_date": report["start_date"],
+        "post_count": report["headline"]["post_count"],
+        "total_views": report["headline"]["total_views"],
+        "total_likes": report["headline"]["total_likes"],
+        "source": report["source"] or None,
+        "fetched_at": report["fetched_at"] or None,
+        "stale_since": report["stale_since"] or None,
+    }
+    if include_posts:
+        # The report sorts posts by views, so the highlights are the first ten.
+        result["posts"] = public_posts(report["posts"])
+        result["top_posts"] = result["posts"][:10]
+    return result
+
+
 @client_campaigns_bp.post("/api/v1/campaigns")
 def submit():
+    if current_app.config.get("CLIENT_CAMPAIGN_READ_ONLY"):
+        return jsonify(error="Submissions are not enabled for this key"), 403
     key = request.headers.get("Idempotency-Key", "")
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", key):
         return jsonify(error="A valid Idempotency-Key header is required"), 400
@@ -120,35 +171,28 @@ def tracking(submission_id):
             campaign = session.get(Campaign, row.campaign_id, with_for_update={"read": True})
         report = build_report(campaign.slug, summary_only=True) if campaign else None
 
-    result["tracking"] = None
-    if report is not None:
-        top_posts = []
-        for post in report["top_posts"]:
-            try:
-                url = urlsplit(post["url"])
-            except ValueError:
-                continue
-            if url.scheme == "https" and url.netloc.lower() in {
-                "www.tiktok.com", "tiktok.com", "www.instagram.com", "instagram.com",
-            }:
-                top_posts.append({
-                    "url": url._replace(query="", fragment="").geturl(),
-                    "views": post["views"],
-                    "likes": post["likes"],
-                    "upload_date": post["upload_date"],
-                })
-        result["tracking"] = {
-            "title": report["title"],
-            "start_date": report["start_date"],
-            "post_count": report["headline"]["post_count"],
-            "total_views": report["headline"]["total_views"],
-            "total_likes": report["headline"]["total_likes"],
-            "top_posts": top_posts,
-            "source": report["source"] or None,
-            "fetched_at": report["fetched_at"] or None,
-            "stale_since": report["stale_since"] or None,
-        }
+    result["tracking"] = tracking_response(report, include_posts=True)
     return jsonify(result)
+
+
+@client_campaigns_bp.get("/api/v1/campaigns")
+def list_campaigns():
+    """Every campaign this client owns, with headline numbers and no post lists."""
+    with db.get_session() as session:
+        rows = session.query(ClientCampaignSubmission).filter_by(
+            client_id=current_app.config["CLIENT_CAMPAIGN_ID"]
+        ).order_by(ClientCampaignSubmission.created_at, ClientCampaignSubmission.id).all()
+        items = []
+        for row in rows:
+            campaign = session.get(Campaign, row.campaign_id) if row.campaign_id else None
+            items.append((submission_response(row), campaign.slug if campaign else None))
+
+    campaigns = []
+    for item, slug in items:
+        report = build_report(slug, summary_only=True) if slug else None
+        item["tracking"] = tracking_response(report, include_posts=False)
+        campaigns.append(item)
+    return jsonify(campaigns=campaigns)
 
 
 @click.group("client-campaigns")
@@ -168,6 +212,39 @@ def pending():
             {**submission_response(row), "client_id": row.client_id, "brief": row.brief}
             for row in rows
         ], indent=2))
+
+
+@review_cli.command("link")
+@click.argument("campaign_slug")
+@click.option("--client", "client_id", help="Client ID. Defaults to CLIENT_CAMPAIGN_ID.")
+def link(campaign_slug, client_id):
+    """Give a client tracking access to an existing Hub campaign."""
+    if not db.is_active():
+        raise click.ClickException("Database is unavailable.")
+    client_id = (client_id or current_app.config["CLIENT_CAMPAIGN_ID"] or "").strip()
+    if not 1 <= len(client_id) <= 100:
+        raise click.UsageError("Pass --client or set CLIENT_CAMPAIGN_ID.")
+    with db.get_session() as session:
+        campaign = session.query(Campaign).filter_by(slug=campaign_slug).one_or_none()
+        if campaign is None:
+            raise click.ClickException("Hub campaign not found.")
+        submission_id = str(uuid4())
+        session.add(ClientCampaignSubmission(
+            id=submission_id, client_id=client_id,
+            idempotency_key=f"staff-link:{campaign.id}",
+            brief={
+                "artist": campaign.artist or "", "song": campaign.song or "",
+                "sound_url": campaign.official_sound or "",
+                "brief": "Linked by Rising Tides staff.",
+            },
+            status="approved", campaign_id=campaign.id,
+            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        ))
+        try:
+            session.commit()
+        except IntegrityError as exc:
+            raise click.ClickException("Hub campaign is already linked.") from exc
+    click.echo(submission_id)
 
 
 @review_cli.command("review")
