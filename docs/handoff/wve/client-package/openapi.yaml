@@ -1,0 +1,179 @@
+openapi: 3.0.3
+info:
+  title: Rising Tides Campaign API
+  version: "1.0"
+  description: >
+    Read-only. List your Rising Tides campaigns and pull live totals and every
+    creator post. All data is scoped to your API key.
+servers:
+  - url: "{baseUrl}"
+    variables:
+      baseUrl:
+        default: https://REPLACE-WITH-THE-BASE-URL-WE-SENT
+        description: Base URL sent with this package
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      summary: Service check
+      operationId: getHealth
+      security: []
+      responses:
+        "200":
+          description: Service is up
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [ok] }
+        "503":
+          description: Service unavailable
+  /api/v1/campaigns:
+    get:
+      summary: List all your campaigns with headline totals
+      operationId: listCampaigns
+      responses:
+        "200":
+          description: Your campaigns, oldest first. Totals only, no post lists.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [campaigns]
+                properties:
+                  campaigns:
+                    type: array
+                    items: { $ref: "#/components/schemas/CampaignSummary" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /api/v1/campaigns/{id}:
+    get:
+      summary: One campaign with totals and every post
+      operationId: getCampaign
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The campaign
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CampaignDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Unknown campaign, or not yours
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  responses:
+    Unauthorized:
+      description: Missing or wrong key
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unavailable:
+      description: Service unavailable. Retry with backoff.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+    CampaignIdentity:
+      type: object
+      required: [id, status, artist, song, submitted_at]
+      properties:
+        id: { type: string, format: uuid }
+        status:
+          type: string
+          enum: [pending_review, approved, rejected]
+          description: approved for a live campaign
+        artist: { type: string, nullable: true }
+        song: { type: string, nullable: true }
+        submitted_at: { type: string, format: date-time }
+    CampaignSummary:
+      allOf:
+        - $ref: "#/components/schemas/CampaignIdentity"
+        - type: object
+          required: [tracking]
+          properties:
+            tracking:
+              allOf:
+                - $ref: "#/components/schemas/TrackingSummary"
+              nullable: true
+    CampaignDetail:
+      allOf:
+        - $ref: "#/components/schemas/CampaignIdentity"
+        - type: object
+          required: [tracking]
+          properties:
+            tracking:
+              allOf:
+                - $ref: "#/components/schemas/TrackingDetail"
+              nullable: true
+    TrackingSummary:
+      type: object
+      required: [title, start_date, post_count, total_views, total_likes, source, fetched_at, stale_since]
+      properties:
+        title: { type: string }
+        start_date:
+          type: string
+          description: YYYY-MM-DD. Can be empty if no start date is set.
+        post_count: { type: integer }
+        total_views: { type: integer }
+        total_likes: { type: integer }
+        source:
+          type: string
+          nullable: true
+          enum: [api, api_cached, scraper_fallback, empty, null]
+        fetched_at:
+          type: string
+          nullable: true
+          description: ISO 8601 UTC time the numbers were read from the tracker
+        stale_since:
+          type: string
+          nullable: true
+          description: ISO 8601 UTC. Set when the numbers are older than live.
+    TrackingDetail:
+      allOf:
+        - $ref: "#/components/schemas/TrackingSummary"
+        - type: object
+          required: [posts, top_posts]
+          properties:
+            posts:
+              type: array
+              description: Every post, sorted by views, highest first. Not paginated.
+              items: { $ref: "#/components/schemas/Post" }
+            top_posts:
+              type: array
+              maxItems: 10
+              description: First ten of posts
+              items: { $ref: "#/components/schemas/Post" }
+    Post:
+      type: object
+      required: [url, platform, views, likes, upload_date]
+      properties:
+        url:
+          type: string
+          description: Public post URL with no query string. Unique per post.
+        platform:
+          type: string
+          enum: [tiktok, instagram]
+        views: { type: integer }
+        likes: { type: integer }
+        upload_date:
+          type: string
+          description: YYYYMMDD. Can be empty when unknown.

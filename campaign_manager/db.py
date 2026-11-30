@@ -361,7 +361,7 @@ def _verify_completion_status_schema() -> bool:
         )).scalar_one()
 
 
-def init(database_url: Optional[str] = None):
+def init(database_url: Optional[str] = None, *, reconcile_schema: bool = True):
     """Initialize the database connection and create tables."""
     global _engine, _SessionLocal
 
@@ -383,6 +383,9 @@ def init(database_url: Optional[str] = None):
         url, pool_pre_ping=True, pool_size=5, max_overflow=10, hide_parameters=True,
     )
     _SessionLocal = sessionmaker(bind=_engine)
+
+    if not reconcile_schema:
+        return True
 
     # Create all tables.
     #

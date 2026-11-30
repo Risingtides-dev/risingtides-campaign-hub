@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 
-def build_report(slug: str) -> Optional[Dict[str, Any]]:
+def build_report(slug: str, *, summary_only: bool = False) -> Optional[Dict[str, Any]]:
     """Build the client report payload for a campaign, or None if not found."""
     from campaign_manager import db as _db
     from campaign_manager.services.campaign_stats import get_campaign_stats, overlay_video_stats
@@ -31,7 +31,7 @@ def build_report(slug: str) -> Optional[Dict[str, Any]]:
     if not meta:
         return None
 
-    creators = _db.get_creators(slug)
+    creators = [] if summary_only else _db.get_creators(slug)
     matched_videos = _db.get_matched_videos(slug)
 
     # Live stats overlay (Tides Tracker / Cobrand), same path the detail page uses.
@@ -56,7 +56,7 @@ def build_report(slug: str) -> Optional[Dict[str, Any]]:
 
     # CAMP-76: post thumbnails from Cobrand (cover_url), joined by normalized
     # post URL. Served live — durable cobrand-public GCS URLs, no expiry.
-    cover_by_url = _cover_map(meta.get("cobrand_share_url", ""))
+    cover_by_url = {} if summary_only else _cover_map(meta.get("cobrand_share_url", ""))
 
     # Top posts by views (the highlight reel).
     top_posts = sorted(live, key=lambda v: int(v.get("views", 0) or 0), reverse=True)[:10]
@@ -74,7 +74,7 @@ def build_report(slug: str) -> Optional[Dict[str, Any]]:
 
     # Per-creator delivery: posts + views from matched data; Cobrand
     # shares/comments from the outcome layer where reachable.
-    creator_rows = _per_creator(
+    creator_rows = [] if summary_only else _per_creator(
         live, creators, meta.get("cobrand_share_url", ""), round_scoped=bool(start_raw),
     )
 
@@ -98,6 +98,19 @@ def build_report(slug: str) -> Optional[Dict[str, Any]]:
         "creators": creator_rows,
         "source": source,
         "stale_since": stale_since,
+        # The client API ports every qualifying post, not just the highlights.
+        **({
+            "fetched_at": stats_result.fetched_at,
+            "posts": [
+                {
+                    "url": v.get("url", ""),
+                    "views": int(v.get("views", 0) or 0),
+                    "likes": int(v.get("likes", 0) or 0),
+                    "upload_date": v.get("upload_date", ""),
+                }
+                for v in sorted(live, key=lambda v: int(v.get("views", 0) or 0), reverse=True)
+            ],
+        } if summary_only else {}),
     }
 
 

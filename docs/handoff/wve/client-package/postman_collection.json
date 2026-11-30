@@ -1,0 +1,69 @@
+{
+  "info": {
+    "name": "Rising Tides Campaign API (v1)",
+    "description": "Set the base_url and api_key collection variables, then run List campaigns. It stores the first campaign id for Get campaign.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{api_key}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "https://REPLACE-WITH-THE-BASE-URL-WE-SENT"
+    },
+    {
+      "key": "api_key",
+      "value": ""
+    },
+    {
+      "key": "campaign_id",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "Health",
+      "request": {
+        "auth": {
+          "type": "noauth"
+        },
+        "method": "GET",
+        "url": "{{base_url}}/health"
+      }
+    },
+    {
+      "name": "List campaigns",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const rows = pm.response.json().campaigns || [];",
+              "if (rows.length) pm.collectionVariables.set('campaign_id', rows[0].id);"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/api/v1/campaigns"
+      }
+    },
+    {
+      "name": "Get campaign (all posts)",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/api/v1/campaigns/{{campaign_id}}"
+      }
+    }
+  ]
+}

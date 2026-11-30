@@ -396,6 +396,19 @@ def init_scheduler(
             coalesce=True, max_instances=1, misfire_grace_time=300,
         )
 
+    # Give partners their new campaigns without a staff step. Omitted unless
+    # rules and CRM credentials are both configured.
+    from campaign_manager.services import client_campaign_autolink as _client_autolink
+    if _client_autolink.load_rules() and os.environ.get("NOTION_API_KEY"):
+        from datetime import datetime as _dt
+        _scheduler.add_job(
+            _client_autolink.run_autolink_job, "interval",
+            minutes=_client_autolink.get_interval_minutes(),
+            next_run_time=_dt.now(EST) + timedelta(minutes=5),
+            id="client_campaign_autolink", replace_existing=True,
+            coalesce=True, max_instances=1, misfire_grace_time=300,
+        )
+
     # Preserve CRM-declared niche demand for the D1 playlist consumer.
     from campaign_manager.services.notion import request_campaign_niche_refresh
     _scheduler.add_job(
