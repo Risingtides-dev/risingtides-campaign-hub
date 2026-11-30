@@ -23,7 +23,17 @@ Only campaigns linked to client ID `wve`. Per campaign: title, artist, song, sta
 
    Variables: `DATABASE_URL` (reference the Postgres service), `SECRET_KEY`, `CLIENT_CAMPAIGN_ID=wve`, `CLIENT_CAMPAIGN_READ_ONLY=true`, `CLIENT_CAMPAIGN_API_KEY` (generate with `openssl rand -base64 36`), plus the Hub's `TIDESTRACKER_API_URL`, `TIDESTRACKER_BASE_URL` and `TIDESTRACKER_SERVICE_KEY` so numbers come from the tracker. Leave every other Hub secret off this service.
 3. Use the Railway-generated domain for the base URL, not a `risingtidesviral.com` subdomain. The staff Hub at `campaignhub.risingtidesviral.com` still answers campaign, report and inbox reads with no login, so do not hand a partner a hostname that points at it. Open PR #282 covers the Hub's write routes only. Locking down its reads is still to do.
-4. Link WVE's campaigns from the Hub environment. Each command prints the campaign ID WVE will see:
+4. Turn on automatic linking on the **Hub** service (not the client service) by setting:
+
+   ```
+   CLIENT_CAMPAIGN_AUTOLINK={"wve":{"email_domains":["wve.la","wvemedia.com"],"partner_contains":["wve media"],"notes_contains":["bill to: wve media"]}}
+   ```
+
+   Every 30 minutes the Hub reads CRM entries from the last 120 days, keeps the ones whose contact email domain, Label/Distro Partner or notes match the rule, and links any Hub campaign with the same artist, a matching song, and a start date within 14 days before to 45 days after the CRM entry. It only adds links and never removes one. Preview it any time with `flask --app campaign_manager client-campaigns autolink --dry-run`. A dry run of the matching against the live CRM and the live campaign list on 2026-11-30 picked exactly the four campaigns below out of 551 and nothing else.
+
+   The two Blakhat CRM entries have no Hub campaign yet. They link on their own once the campaign is created, as long as it starts within 45 days of the CRM entry (or its Desired Start Date once that is filled in).
+
+   A campaign that falls outside those rules can still be linked by hand. Each command prints the campaign ID WVE will see:
 
    ```sh
    flask --app campaign_manager client-campaigns link turnpike_troubadours_diamonds_gasoline --client wve
@@ -32,7 +42,7 @@ Only campaigns linked to client ID `wve`. Per campaign: title, artist, song, sta
    flask --app campaign_manager client-campaigns link culture_wars_typical_ways_and_in_the_morning --client wve
    ```
 
-   These four are the Hub campaigns whose artist matches a CRM entry billed to WVE Media. Confirm the list with Seeno before linking. The CRM also has two Blakhat entries billed to WVE with no Hub campaign yet. Link every new WVE campaign the same way when it is created.
+   These are the four the automatic job finds today, so with the setting above you do not need to run them.
 5. Check it: `/health` returns 200, the list returns the linked campaigns, one campaign's totals match its Hub report, a request with no key returns 401, and `/api/campaigns` on the new origin returns 404.
 6. Send WVE the base URL in the channel and the key in a DM.
 

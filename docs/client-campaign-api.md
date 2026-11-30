@@ -43,6 +43,14 @@ To give a client an existing Hub campaign without a submission, link it directly
 flask --app campaign_manager client-campaigns link HUB_CAMPAIGN_SLUG --client CLIENT_ID
 ```
 
+To link a partner's new campaigns without any staff step, set `CLIENT_CAMPAIGN_AUTOLINK` on the internal Hub service to a JSON object keyed by client ID:
+
+```json
+{"CLIENT_ID": {"email_domains": ["partner.example"], "partner_contains": ["partner media"], "notes_contains": ["bill to: partner media"]}}
+```
+
+The Hub scheduler then runs every `CLIENT_CAMPAIGN_AUTOLINK_INTERVAL_MINUTES` (default 30, clamped 5 to 1440). It reads CRM entries created in the last 120 days, attributes an entry to a client when its Key Contact Email domain, Label/Distro Partner or notes match that client's rule, and links each unlinked Hub campaign that is the same release: same artist, a song contained in the other's song text (skipped while the CRM song is a placeholder), and a start within 14 days before to 45 days after the entry. An entry or campaign that matches two clients is skipped. The job only adds links. Run `flask --app campaign_manager client-campaigns autolink --dry-run` to preview. It needs `NOTION_API_KEY` and is omitted when no rule is configured.
+
 Set `CLIENT_CAMPAIGN_READ_ONLY=true` on the client service for a partner that only reads results. Submission then returns HTTP 403 and the two read routes are unchanged.
 
 Review the brief and confirm the Hub campaign belongs to the requesting client. Match the artist, song, sound and round before linking. Create the campaign through the usual Hub/CRM workflow if needed. Approval grants tracking access to the linked campaign. Use the existing Hub workflows for booking, scraping, posting and payouts. A campaign can be linked to one submission. Rejected submissions remain visible to their owner with null tracking.

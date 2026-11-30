@@ -2,7 +2,7 @@
 
 A read-only API for your Rising Tides campaigns: list every campaign we run for you, pull live totals, and pull every creator post with its current views and likes.
 
-Everything here is scoped to your account. Your key can only see your campaigns, and new campaigns appear in the list as soon as we add them on our side.
+Everything here is scoped to your account. Your key can only see your campaigns. New campaigns are added to the list automatically once they are set up on our side, usually within half an hour, so re-read the list on every sync rather than storing it once.
 
 ## What you get from us
 

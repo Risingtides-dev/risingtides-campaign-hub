@@ -13,6 +13,9 @@ from sqlalchemy.exc import IntegrityError
 from campaign_manager import db
 from campaign_manager.models import Campaign, ClientCampaignSubmission
 from campaign_manager.services.campaign_report import build_report
+from campaign_manager.services.client_campaign_autolink import (
+    autolink_client_campaigns, link_campaign,
+)
 
 client_campaigns_bp = Blueprint("client_campaigns", __name__)
 
@@ -228,23 +231,22 @@ def link(campaign_slug, client_id):
         campaign = session.query(Campaign).filter_by(slug=campaign_slug).one_or_none()
         if campaign is None:
             raise click.ClickException("Hub campaign not found.")
-        submission_id = str(uuid4())
-        session.add(ClientCampaignSubmission(
-            id=submission_id, client_id=client_id,
-            idempotency_key=f"staff-link:{campaign.id}",
-            brief={
-                "artist": campaign.artist or "", "song": campaign.song or "",
-                "sound_url": campaign.official_sound or "",
-                "brief": "Linked by Rising Tides staff.",
-            },
-            status="approved", campaign_id=campaign.id,
-            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
-        ))
+        submission_id = link_campaign(
+            session, campaign.id, campaign.artist, campaign.song, campaign.official_sound,
+            client_id, "Linked by Rising Tides staff.",
+        )
         try:
             session.commit()
         except IntegrityError as exc:
             raise click.ClickException("Hub campaign is already linked.") from exc
     click.echo(submission_id)
+
+
+@review_cli.command("autolink")
+@click.option("--dry-run", is_flag=True, help="Show what would be linked without linking.")
+def autolink(dry_run):
+    """Link new campaigns that the CRM attributes to a configured client."""
+    click.echo(json.dumps(autolink_client_campaigns(dry_run=dry_run), indent=2))
 
 
 @review_cli.command("review")
