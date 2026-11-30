@@ -17,7 +17,7 @@
   "variable": [
     {
       "key": "base_url",
-      "value": "https://REPLACE-WITH-THE-BASE-URL-WE-SENT"
+      "value": "https://api.risingtidesviral.com"
     },
     {
       "key": "api_key",

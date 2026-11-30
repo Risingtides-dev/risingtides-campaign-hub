@@ -9,7 +9,7 @@ servers:
   - url: "{baseUrl}"
     variables:
       baseUrl:
-        default: https://REPLACE-WITH-THE-BASE-URL-WE-SENT
+        default: https://api.risingtidesviral.com
         description: Base URL sent with this package
 security:
   - bearerAuth: []

@@ -8,14 +8,14 @@ Everything here is scoped to your account. Your key can only see your campaigns.
 
 | Item | How it arrives |
 | --- | --- |
-| Base URL | Sent with this package |
+| Base URL | `https://api.risingtidesviral.com` |
 | API key | Sent privately, never in a channel |
 | This guide, `openapi.yaml`, a Postman collection, and runnable examples | This package |
 
 ## Quick start
 
 ```sh
-export RT_BASE_URL="https://<base URL we sent you>"
+export RT_BASE_URL="https://api.risingtidesviral.com"
 export RT_API_KEY="<your key>"
 
 # 1. Every campaign you have with us, with headline totals
@@ -178,7 +178,7 @@ Numbers are live. Each response tells you how fresh they are.
 | `scraper_fallback` | The campaign is not on the tracker yet. Numbers come from our post scraper. `stale_since` is its last run when we have it. |
 | `empty` | No post data yet |
 
-Tracker reads are cached for about five minutes, so polling faster than that returns the same numbers. Every 15 minutes per campaign is plenty for a sync.
+Numbers refresh roughly every 30 to 45 minutes, so polling faster than that returns the same numbers. One sync every 30 minutes is plenty.
 
 ## Errors
 
