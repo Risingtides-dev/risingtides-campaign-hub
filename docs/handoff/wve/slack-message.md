@@ -11,6 +11,8 @@ Auth is a bearer key. Numbers come from our live tracker and each response says 
 
 Attached: the API guide, an OpenAPI spec, a Postman collection, and working examples in shell, Python and Node.
 
-I will send the base URL here and DM you the key once the service is up.
+Base URL: https://api.risingtidesviral.com
+
+I am DMing you the key now.
 
 For the other direction (your posts into our tracker), can you send your read API docs and a key for us? We need a campaign identifier, the post URL and the post date at minimum.

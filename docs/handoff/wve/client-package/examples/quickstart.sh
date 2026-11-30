@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rising Tides Campaign API: list every campaign, then pull every post.
-# Usage: RT_BASE_URL=https://... RT_API_KEY=... ./quickstart.sh
+# Usage: RT_BASE_URL=https://api.risingtidesviral.com RT_API_KEY=... ./quickstart.sh
 # Needs curl and jq.
 set -euo pipefail
 

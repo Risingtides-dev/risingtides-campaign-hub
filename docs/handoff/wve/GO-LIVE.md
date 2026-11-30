@@ -2,11 +2,15 @@
 
 WVE Media wants to pull results for their Rising Tides campaigns into their own tracker. `client-package/` is what they get. This file is what has to happen on our side before the base URL and key exist.
 
-## Status on 2026-11-30
+## Status on 2026-11-30: live
 
-- Code: branch `cc/campaign-hub-wve-api-82ca4f`. Not merged, not deployed.
-- No client API service exists on Railway. The `campaign-hub` project has only the Hub, Postgres and the backup cron.
-- No key has been issued and no campaigns are linked.
+- Base URL: `https://api.risingtidesviral.com` (custom domain on the Railway service `campaign-hub-client-api`; `campaign-hub-client-api-production.up.railway.app` also answers).
+- Key: the `CLIENT_CAMPAIGN_API_KEY` variable on that service. Copy it from Railway and DM it. It is not written anywhere else.
+- Auto-link is on (`CLIENT_CAMPAIGN_AUTOLINK` on the Hub service, scheduler job `client_campaign_autolink`, every 30 minutes). Its first run linked the four campaigns in the table below.
+- Checked against the live service: no key or a wrong key returns 401, submission returns 403, an unknown ID and every Hub route return 404, and each campaign's post count and total views equal its Hub report.
+- Not sent to WVE yet.
+
+The steps below are what was done, kept for the next partner.
 
 ## What WVE can see
 
@@ -22,7 +26,7 @@ Only campaigns linked to client ID `wve`. Per campaign: title, artist, song, sta
    ```
 
    Variables: `DATABASE_URL` (reference the Postgres service), `SECRET_KEY`, `CLIENT_CAMPAIGN_ID=wve`, `CLIENT_CAMPAIGN_READ_ONLY=true`, `CLIENT_CAMPAIGN_API_KEY` (generate with `openssl rand -base64 36`), plus the Hub's `TIDESTRACKER_API_URL`, `TIDESTRACKER_BASE_URL` and `TIDESTRACKER_SERVICE_KEY` so numbers come from the tracker. Leave every other Hub secret off this service.
-3. Use the Railway-generated domain for the base URL, not a `risingtidesviral.com` subdomain. The staff Hub at `campaignhub.risingtidesviral.com` still answers campaign, report and inbox reads with no login, so do not hand a partner a hostname that points at it. Open PR #282 covers the Hub's write routes only. Locking down its reads is still to do.
+3. Attach a custom domain (WVE uses `api.risingtidesviral.com`: a DNS-only CNAME plus Railway's `_railway-verify` TXT record in Cloudflare). The staff Hub at `campaignhub.risingtidesviral.com` sits on the same parent domain and still answers campaign, report and inbox reads with no login; that access work is tracked separately and should land before or soon after a partner gets the address. In the start command, wrap gunicorn in `sh -c '...'` as shown in the service settings, because Railway does not expand `${PORT}` otherwise.
 4. Turn on automatic linking on the **Hub** service (not the client service) by setting:
 
    ```
