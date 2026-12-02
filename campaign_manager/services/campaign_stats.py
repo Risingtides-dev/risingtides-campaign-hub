@@ -38,6 +38,7 @@ HTTP round-trip rather than waiting for the next tick.
 from __future__ import annotations
 
 import logging
+import re
 import os
 import threading
 from dataclasses import dataclass, field, replace as _dc_replace
@@ -438,17 +439,20 @@ def _hydrate_field_gaps(
 
 
 def _normalize_url(url: str) -> str:
-    """Crude URL normalizer for cross-source matching.
+    """URL normalizer for cross-source matching.
 
-    Strips query string, trailing slash, lowercases host. Good enough
-    for matching the same TikTok post across the API + scraper without
-    pulling in a dependency.
+    Strips query string, trailing slash and a leading ``www.``, and
+    lowercases. The scraper stores ``https://www.tiktok.com/...`` while
+    the tracker returns ``https://tiktok.com/...``; keeping ``www`` meant
+    no tracker row ever matched a scraper row, so every overlaid view
+    count stayed at the scraper's stale number.
     """
     u = (url or "").strip().lower()
     if not u:
         return u
     if "?" in u:
         u = u.split("?", 1)[0]
+    u = re.sub(r"^(https?://)www\.", r"\1", u)
     return u.rstrip("/")
 
 

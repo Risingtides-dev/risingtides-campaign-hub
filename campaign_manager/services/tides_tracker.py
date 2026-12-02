@@ -238,7 +238,10 @@ def _parse_submission(v: Dict[str, Any]) -> Submission:
             _pick(v, "follower_count", "followerCount", "followers")
         ),
         posted_at=_coerce_str(
-            _pick(v, "posted_at", "postedAt", "created_at", "createdAt")
+            _pick(
+                v, "posted_at", "postedAt", "published_at", "publishedAt",
+                "created_at", "createdAt",
+            )
         ),
         raw=dict(v),
     )
