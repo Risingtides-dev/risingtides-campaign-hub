@@ -47,8 +47,12 @@ Only campaigns linked to client ID `wve`. Per campaign: title, artist, song, sta
    ```
 
    These are the four the automatic job finds today, so with the setting above you do not need to run them.
-5. Check it: `/health` returns 200, the list returns the linked campaigns, one campaign's totals match its Hub report, a request with no key returns 401, and `/api/campaigns` on the new origin returns 404.
+5. Check it: `/health` returns 200, the list returns the linked campaigns, one campaign's post count and views match its tracker page (`risingtides-tracker.com/<tracker id>`), not just its Hub report, a request with no key returns 401, and `/api/campaigns` on the new origin returns 404.
 6. Send WVE the base URL in the channel and the key in a DM.
+
+## 2026-12-02: tracker parity fix
+
+WVE reported the API listing 91 of the Turnpike tracker's 186 posts with stale views. The report built its post list from the scraper's matches, and the tracker overlay never matched because the tracker drops `www.` from URLs. #323 and #324 make the tracker's posts the post list. Live after deploy, all four campaigns equal their trackers: Turnpike 186 posts / 2,593,613 views, Slow Down 313 / 5,878,737, Same Same Sun 51 / 4,767,825, Culture Wars 56 / 6,368,882, every post dated. The table below is the pre-fix Hub report and was wrong.
 
 ## Numbers today (Hub report, 2026-11-30)
 
