@@ -5,13 +5,15 @@ Falls back to file-based storage if DATABASE_URL is not set.
 """
 from __future__ import annotations
 
+import math
 import os
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from pathlib import Path
-import tempfile
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
@@ -2175,6 +2177,61 @@ def reap_orphaned_cron_logs(threshold_minutes: int = 30) -> List[int]:
 
 # ── Network Creators ─────────────────────────────────────────────────
 
+def _outreach_username(value):
+    if not isinstance(value, str) or not value.strip().lstrip("@") or len(value.strip().lstrip("@")) > 255:
+        raise ValueError("username must be a nonempty handle of at most 255 characters")
+    return value.strip().lstrip("@").lower()
+
+
+def _outreach_rate(value, field):
+    error = f"{field} must be a finite nonnegative amount with at most two decimal places"
+    if isinstance(value, bool):
+        raise ValueError(error)
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError(error) from None
+    if not amount.is_finite() or amount < 0:
+        raise ValueError(error)
+
+    # Decimal preserves the caller's exact value. Reject non-zero digits below
+    # the cent rather than silently rounding a quote before it is booked/sent.
+    digits = amount.as_tuple().digits
+    exponent = amount.as_tuple().exponent
+    extra_places = max(0, -2 - exponent)
+    if extra_places and any(digits[-extra_places:]):
+        raise ValueError(error)
+
+    rate = float(amount)
+    if not math.isfinite(rate):
+        raise ValueError(error)
+    return rate
+
+
+def _outreach_posts(value, field):
+    try:
+        count = int(value)
+        exact = float(value) == count
+    except (TypeError, ValueError, OverflowError):
+        exact = False
+        count = 0
+    if isinstance(value, bool) or not exact or not 1 <= count <= 2147483647:
+        raise ValueError(f"{field} must be a positive integer")
+    return count
+
+
+def _network_data(data):
+    if not isinstance(data, dict):
+        raise ValueError("creator must be an object")
+    values = dict(data)
+    if "username" in values:
+        values["username"] = _outreach_username(values["username"])
+    if "default_rate" in values:
+        values["default_rate"] = _outreach_rate(values["default_rate"], "default_rate")
+    if "default_posts" in values:
+        values["default_posts"] = _outreach_posts(values["default_posts"], "default_posts")
+    return values
+
 def get_network_creators() -> List[Dict]:
     """Get all creators in the network roster."""
     with get_session() as s:
@@ -2186,13 +2243,15 @@ def get_network_creator(username: str) -> Optional[Dict]:
     """Get a single network creator by username."""
     with get_session() as s:
         c = s.query(NetworkCreator).filter(
-            NetworkCreator.username.ilike(username)
+            func.lower(NetworkCreator.username) == username.strip().lstrip("@").lower()
         ).first()
         return c.to_dict() if c else None
 
 
 def add_network_creator(data: Dict) -> Dict:
     """Add a creator to the network. Returns the created record."""
+    data = _network_data(data)
+    data["username"] = _outreach_username(data.get("username"))
     with get_session() as s:
         c = NetworkCreator(
             username=data["username"].strip().lstrip("@").lower(),
@@ -2213,9 +2272,10 @@ def add_network_creator(data: Dict) -> Dict:
 
 def update_network_creator(username: str, data: Dict) -> Optional[Dict]:
     """Update a network creator's fields."""
+    data = _network_data(data)
     with get_session() as s:
         c = s.query(NetworkCreator).filter(
-            NetworkCreator.username.ilike(username)
+            func.lower(NetworkCreator.username) == username.strip().lstrip("@").lower()
         ).first()
         if not c:
             return None
@@ -2231,7 +2291,7 @@ def remove_network_creator(username: str) -> bool:
     """Remove a creator from the network."""
     with get_session() as s:
         count = s.query(NetworkCreator).filter(
-            NetworkCreator.username.ilike(username)
+            func.lower(NetworkCreator.username) == username.strip().lstrip("@").lower()
         ).delete(synchronize_session=False)
         s.commit()
         return count > 0
@@ -2258,6 +2318,12 @@ def get_outreach_message(campaign_id: int, username: str) -> Optional[Dict]:
 
 def add_outreach_messages(campaign_id: int, creators: List[Dict]) -> List[Dict]:
     """Add draft outreach messages for a list of creators."""
+    if not isinstance(creators, list) or any(not isinstance(cr, dict) for cr in creators):
+        raise ValueError("creators must be a list of objects")
+    # Validate the whole batch before opening a write transaction.
+    creators = [dict(cr, username=_outreach_username(cr.get("username")),
+                     rate=_outreach_rate(cr.get("rate", 0), "rate"),
+                     posts=_outreach_posts(cr.get("posts", 1), "posts")) for cr in creators]
     added = []
     with get_session() as s:
         for cr in creators:
@@ -2324,6 +2390,26 @@ def mark_outreach_sent(campaign_id: int, usernames: List[str], message_text: str
     return sent
 
 
+def claim_outreach_delivery(campaign_id: int, username: str, message_text: str) -> bool:
+    """Commit the row's single send attempt before contacting the provider."""
+    with get_session() as s:
+        changed = s.query(OutreachMessage).filter_by(
+            campaign_id=campaign_id, username=username, status="draft",
+        ).update({"status": "sending", "message_text": message_text}, synchronize_session=False)
+        s.commit()
+        return changed == 1
+
+
+def finish_outreach_delivery(campaign_id: int, username: str, confirmed: bool):
+    """Unknown attempts stay reserved; they never become retryable drafts."""
+    with get_session() as s:
+        s.query(OutreachMessage).filter_by(
+            campaign_id=campaign_id, username=username, status="sending",
+        ).update({"status": "sent" if confirmed else "unknown",
+                  "sent_at": datetime.now() if confirmed else None}, synchronize_session=False)
+        s.commit()
+
+
 def confirm_outreach(campaign_id: int, username: str) -> Optional[Dict]:
     """Confirm an outreach (mark as accepted and add creator to campaign)."""
     with get_session() as s:
@@ -2339,7 +2425,7 @@ def confirm_outreach(campaign_id: int, username: str) -> Optional[Dict]:
         # the NetworkCreator roster entry (handles pre-migration rows where
         # OutreachMessage.platform is empty), then hard-default to tiktok.
         nc = s.query(NetworkCreator).filter(
-            NetworkCreator.username.ilike(m.username)
+            func.lower(NetworkCreator.username) == m.username.lower()
         ).first()
         stored_platform = (m.platform or "").strip().lower()
         if stored_platform:
