@@ -229,6 +229,6 @@ The conftest registers individual blueprints directly rather than calling `creat
 
 - Don't put financial/budget data in Cobrand sync. This app tracks money.
 - Don't scrape TikTok for view counts on existing posts. Cobrand handles that.
-- Don't add auth yet. Internal tool, small team, no auth for now.
+- Don't remove or bypass staff sign-in, and don't add a caller to `HUB_STAFF_OPEN_OPERATIONS` to unblock it: give it a scoped key in `HUB_STAFF_SERVICE_GRANTS` instead. See `docs/staff-access.md` and `docs/handoff/staff-login-rollout.md`.
 - Don't over-engineer the scraping infrastructure. Threads + polling works.
 - Don't delete `web_dashboard.py` or `templates/` until data migration is confirmed working.
