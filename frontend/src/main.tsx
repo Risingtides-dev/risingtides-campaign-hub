@@ -32,6 +32,25 @@ function toastOnce(message: string) {
   toast.error(message)
 }
 
+// Staff sign-in: when a session is missing or has expired, the API answers 401
+// with an X-Hub-Auth header. Send the person to the sign-in page and bring them
+// back here afterwards. Other 401s (payout admin key, creator links) pass through.
+const PUBLIC_PAGES = ["/login", "/creator", "/payout"]
+const nativeFetch = window.fetch.bind(window)
+window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+  const res = await nativeFetch(input, init)
+  const page = window.location.pathname
+  if (
+    res.status === 401 &&
+    res.headers.get("X-Hub-Auth") === "sign-in" &&
+    !PUBLIC_PAGES.some((p) => page === p || page.startsWith(`${p}/`))
+  ) {
+    const next = encodeURIComponent(page + window.location.search)
+    window.location.assign(`/login?next=${next}`)
+  }
+  return res
+}
+
 const queryClient = new QueryClient({
   mutationCache: new MutationCache({
     onError: (error, _vars, _ctx, mutation) => {
