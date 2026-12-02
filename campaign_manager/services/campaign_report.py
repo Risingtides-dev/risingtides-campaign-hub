@@ -41,15 +41,22 @@ def build_report(slug: str, *, summary_only: bool = False) -> Optional[Dict[str,
         tracker_id=meta.get("tracker_campaign_id"),
         start_date=meta.get("start_date", ""),
     )
-    matched_videos = overlay_video_stats(matched_videos, stats_result.submissions)
-
-    # A stored match can predate a later round. Keep the historical row in the
-    # database but never count it (or an undated row) in that round's report.
     start_raw = str(meta.get("start_date") or "").strip()
-    round_end = build_round_end_by_slug(_db.list_campaigns(exclude_completed=False)).get(slug)
-    live = round_qualified_videos(
-        matched_videos, start_raw, end_date=round_end, exclude_dismissed=True,
-    )
+    if stats_result.source in TRACKER_SOURCES:
+        # The tracker is the source of truth for which posts belong to the
+        # campaign and their numbers, and it is already scoped to this round.
+        # Building the list from the scraper's matches dropped every post the
+        # scraper never found and counted ones the tracker had excluded.
+        live = _tracker_posts(stats_result.submissions)
+    else:
+        matched_videos = overlay_video_stats(matched_videos, stats_result.submissions)
+        # A stored match can predate a later round. Keep the historical row in
+        # the database but never count it (or an undated row) in that round's
+        # report.
+        round_end = build_round_end_by_slug(_db.list_campaigns(exclude_completed=False)).get(slug)
+        live = round_qualified_videos(
+            matched_videos, start_raw, end_date=round_end, exclude_dismissed=True,
+        )
 
     total_views = sum(int(v.get("views", 0) or 0) for v in live)
     total_likes = sum(int(v.get("likes", 0) or 0) for v in live)
@@ -112,6 +119,34 @@ def build_report(slug: str, *, summary_only: bool = False) -> Optional[Dict[str,
             ],
         } if summary_only else {}),
     }
+
+
+TRACKER_SOURCES = ("api", "api_cached")
+
+
+def _upload_date(posted_at: str) -> str:
+    """Tracker timestamps (``2026-11-11T20:02:07Z``) as the report's ``YYYYMMDD``."""
+    digits = "".join(ch for ch in (posted_at or "")[:10] if ch.isdigit())
+    return digits if len(digits) == 8 else ""
+
+
+def _tracker_posts(submissions) -> List[Dict[str, Any]]:
+    """Tracker submissions in the row shape the report reads, one per post."""
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for s in submissions or []:
+        key = _norm_url(s.video_url)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "url": s.video_url,
+            "account": s.creator_username,
+            "views": int(s.views or 0),
+            "likes": int(s.likes or 0),
+            "upload_date": _upload_date(s.posted_at),
+        })
+    return out
 
 
 def _norm_url(url: str) -> str:
