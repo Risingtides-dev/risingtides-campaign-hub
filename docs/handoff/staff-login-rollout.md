@@ -4,22 +4,22 @@ Until this rollout the staff Hub answered every route with no credentials: `GET 
 
 People now sign in at `/login` with an `@risingtidesent.com` email and the team password (see `docs/staff-access.md`). Integrations never sent credentials, so the operations they use stay open through `HUB_STAFF_OPEN_OPERATIONS` until each one is given a key. Open operations never return client emails, creator rates, payment status, payment dates or PayPal emails (`REDACTED_FIELDS` in `campaign_manager/utils/staff_access.py`). Campaign budgets still go out on the open reads: the posting control plane (`campaignHubLifecycle.js`) ranks campaigns by `budget.total`, ShipStream's worker and `sync_campaign_queue.py` weight sounds by it, and none of them sends a key yet. Budgets close when those three have grants.
 
-## Unattended callers seen in Railway HTTP logs
+## Callers at rollout
 
-Reads from the two hours before rollout; writes from the seven days before.
+From Railway HTTP logs (reads for the two hours before rollout, writes for the seven days before) and a read-only audit of the code on the Mac mini.
 
-| Caller (User-Agent, source) | Operations | Rate |
-| --- | --- | --- |
-| none, Cloudflare | `GET /api/campaigns` | every minute |
-| none, Cloudflare | `GET /api/campaigns/captions` | a few per hour |
-| `ShipStreamSync/1.0`, office IP | `GET /api/campaign/<slug>`, `GET /api/campaigns` | about 75 per hour |
-| `ShipStreamBoard/1.0` and none, Cloudflare | `GET /api/internal/groups/<id>/stats`, `GET /api/internal/results` | a few per hour |
-| `shipstream-worker/1.0`, Cloudflare | `GET /api/campaigns` | a few per hour |
-| `Python-urllib/3.14`, office and home IPs | `GET /api/campaigns`, `POST /api/campaign/create` | intake job at about :01 and :31 |
-| `python-requests/2.33.1`, same IPs | `POST /api/campaign/<slug>/create-tracker`, `PUT /api/campaign/<slug>/cobrand`, `PATCH /api/trackers/<id>` | right after each create |
-| none, Cloudflare | `POST /api/internal/scrape` | daily at 10:15 UTC |
-
-Code that calls the Hub lives in `rotational-posting-agent` (control-plane worker captions and lifecycle, main worker), `shipstream` (worker, `tools/sync_campaign_queue.py`), `content-posting-lab/services/campaign_hub.py`, the Gutenberg rail (`rail/src/sync.rs`), `harbor`, the `rising-tuis` dashboards and the Slingshot captions skill.
+| Caller | How it runs | Operations | Reads money fields? |
+| --- | --- | --- | --- |
+| Control plane Worker `rt-content-bucket-control-plane` (no User-Agent) | crons every minute and every 15 minutes | `GET campaigns.list_campaigns`, `GET campaigns.list_campaign_captions`; its Sounds page also does `PUT campaigns.set_campaign_sound_link` | `budget.total` ranks campaigns for posting (`campaignHubLifecycle.js:685`, `campaignRanking.js:163`) |
+| Worker `rotational-posting-webhook` (`ShipStreamBoard/1.0`, none on results) | weekday crons and every board `/api/pace` | `GET internal.group_stats`, `GET internal.scrape_results`, `POST internal.trigger_scrape` (10:15 UTC Monday to Friday) | no |
+| Worker `shipstream` (`shipstream-worker/1.0`, none on stats/results) | hourly sync and weekday crons | `GET campaigns.list_campaigns`, `GET internal.group_stats`, `GET internal.scrape_results`, `POST internal.trigger_scrape` | `budget.total` sets each page's quota weight |
+| `ShipStreamSync/1.0` | about every 30 minutes from the office IP; code not found on the Mac mini | `GET campaigns.campaign_detail` for each campaign, `GET campaigns.list_campaigns` | unknown |
+| Campaign intake job (`Python-urllib/3.14`, then `python-requests/2.33.1`) | about :01 and :31 from three home and office IPs; code not found on the Mac mini, likely the MacBook Pro | `POST campaigns.create_campaign`, `POST campaigns.create_tracker`, `PUT campaigns.set_cobrand_links`, `PATCH trackers.update_tracker` | unknown |
+| Content Lab on Railway (httpx) | every 15 minutes and on sound sync | `GET campaigns.list_campaigns`, `GET campaigns.campaign_detail` | no |
+| Mac mini LaunchAgent `com.risingtides.pi-scrape-hourly` (`Python-urllib/3.14`) | 09:00, 15:00, 21:00 local | `GET scrape_tasks.queue` (a failed export ends the run with exit 77) | no |
+| control-plane-pad `com.risingtides.cp.new-campaign` (curl, Eric's machine) | every 5 minutes | `GET campaigns.list_campaigns` | no |
+| Gutenberg rail `rail tick` / `rail sync-demand` | once per UTC day | `GET campaigns.list_campaigns` | no |
+| Slingshot TOS skill (manual) | manual | `GET campaigns.list_campaigns`, `GET campaigns.campaign_detail` | no |
 
 ## Open operations at rollout
 
@@ -34,13 +34,15 @@ Code that calls the Hub lives in `rotational-posting-agent` (control-plane worke
   "POST campaigns.create_campaign",
   "POST campaigns.create_tracker",
   "PUT campaigns.set_cobrand_links",
-  "PATCH trackers.update_tracker"
+  "PATCH trackers.update_tracker",
+  "PUT campaigns.set_campaign_sound_link",
+  "GET scrape_tasks.queue"
 ]
 ```
 
-The four intake writes are still open to anyone, as they were before. They are the first to close: give the intake job a grant, then drop them from the list.
+The last two were added about 15 minutes after switch-on, once the audit found them. The intake writes and the sound-link write are still open to anyone, as they were before rollout; they are the first to close.
 
-Staff tools that are not on the list and will need a key: the `rising-tuis` dashboard (`tidedash.py` reads `/api/creators`, `/api/internal/creators`, `/api/internal/groups`, `/api/trackers` and more) and Harbor's Campaign Hub client (`/api/creators`, `/api/network`), which is not live yet.
+Staff tools that now need a key and are not on the list: the `rising-tuis` dashboard (`tidedash.py`, eight Hub reads including `/api/creators` and `/api/trackers`), Harbor's ops console (`GET outreach.list_network`, which carries creator rates; its columns go null until it has a grant), ShipStream's `tools/backfill_campaign_niches.py` (`POST campaigns.edit_campaign`) and the Hub's `scripts/internal_groups_cli.py` (only group stats are open).
 
 ## Closing the list
 

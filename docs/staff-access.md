@@ -10,7 +10,7 @@ Staff sign in at `/login` with a company email address and the team password, th
 - `HUB_STAFF_EMAIL_DOMAINS`: comma-separated domains allowed to sign in. Default `risingtidesent.com`.
 - `HUB_STAFF_SESSION_DAYS`: how long a sign-in lasts. Default 7.
 
-A sign-in sets the `rt_hub_session` cookie (signed with `SECRET_KEY`, HttpOnly, Secure, SameSite=Lax). Signed-out page loads redirect to `/login?next=<page>`; signed-out API calls answer 401 with `X-Hub-Auth: sign-in`, which the staff app turns into the same redirect. Sign-in attempts are limited to 10 per address per 15 minutes per worker. The email is not verified: anyone with the team password can sign in under any address on an allowed domain, so the email identifies, it does not authenticate. Browser writes require a same-origin HTTPS request.
+A sign-in sets the `rt_hub_session` cookie (signed with `SECRET_KEY`, HttpOnly, Secure, SameSite=Lax). Signed-out page loads redirect to `/login?next=<page>`; signed-out API calls answer 401 with `X-Hub-Auth: sign-in`, which the staff app turns into the same redirect. Sign-in attempts are limited to 10 per address per 15 minutes per worker. On Railway the address the app sees is Railway's edge, not the person, so the limit is shared per edge: sustained guessing can delay a real sign-in by up to 15 minutes, and a spoofed header cannot bypass it. The email is not verified: anyone with the team password can sign in under any address on an allowed domain, so the email identifies, it does not authenticate. Browser writes require a same-origin HTTPS request.
 
 ## Integrations
 
