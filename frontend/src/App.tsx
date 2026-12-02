@@ -31,6 +31,8 @@ const BookingEfficiency = lazy(() => import("./pages/BookingEfficiency"))
 const Payouts = lazy(() => import("./pages/Payouts"))
 // Public creator dashboard — rendered outside <Layout> so no Hub chrome shows.
 const CreatorDashboard = lazy(() => import("./pages/CreatorDashboard"))
+// Staff sign-in, also outside <Layout>.
+const Login = lazy(() => import("./pages/Login"))
 
 function RouteFallback() {
   return (
@@ -55,6 +57,14 @@ function App() {
             }
           />
         ))}
+        <Route
+          path="/login"
+          element={
+            <Suspense fallback={null}>
+              <Login />
+            </Suspense>
+          }
+        />
         <Route element={<Layout />}>
           <Route
             path="/*"

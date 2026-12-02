@@ -1,5 +1,6 @@
 import { useState } from "react"
 import { Link, useLocation } from "react-router-dom"
+import { useQuery } from "@tanstack/react-query"
 import { ChevronRight } from "lucide-react"
 
 const navItems = [
@@ -60,6 +61,20 @@ export function Sidebar({ open, onClose }: SidebarProps) {
     otherItems.some((l) => isActive(l.path))
   )
 
+  const { data: session } = useQuery({
+    queryKey: ["auth-session"],
+    queryFn: async () => {
+      const res = await fetch("/api/auth/session")
+      return res.ok ? ((await res.json()) as { enabled: boolean; email: string | null }) : null
+    },
+    staleTime: Infinity,
+  })
+
+  const signOut = async () => {
+    await fetch("/api/auth/logout", { method: "POST" }).catch(() => {})
+    window.location.assign("/login")
+  }
+
   const renderLink = (link: { label: string; path: string }) => (
     <Link
       key={link.path}
@@ -117,6 +132,21 @@ export function Sidebar({ open, onClose }: SidebarProps) {
           </button>
           {showOther && otherItems.map(renderLink)}
         </div>
+
+        {session?.email && (
+          <div className="mt-6 mx-6 pt-4 border-t border-white/8 text-xs">
+            <div className="truncate text-rt-fg-tertiary" title={session.email}>
+              {session.email}
+            </div>
+            <button
+              type="button"
+              onClick={signOut}
+              className="mt-1 text-rt-fg-secondary hover:text-rt-fg transition-colors"
+            >
+              Sign out
+            </button>
+          </div>
+        )}
       </nav>
     </>
   )

@@ -1,8 +1,18 @@
 # Campaign Hub staff access
 
-The staff Hub enforces access at the Flask app on every hostname once `HUB_STAFF_AUTH_ENABLED=true` is set. Railway's `/health` stays available. Creator links, payout administration and the Slack event receiver keep their separate credentials. The partner service keeps its own app and bearer key.
+The staff Hub enforces access at the Flask app on every hostname once `HUB_STAFF_AUTH_ENABLED=true` is set. Railway's `/health` stays available. Creator links (`/creator`, `/payout` and their API), payout administration and the Slack event receiver keep their separate credentials. The partner service keeps its own app and bearer key.
 
-Set `HUB_STAFF_USERNAME` and a strong `HUB_STAFF_PASSWORD` in Railway, and provide them to staff through the team's secret-sharing channel. Visit the Hub root over HTTPS to sign in. Browser mutations require a same-origin HTTPS request.
+## People
+
+Staff sign in at `/login` with a company email address and the team password, the same model as the finance dashboard. Set:
+
+- `HUB_STAFF_PASSWORD`: the team password (at least 8 characters). Share it through the team's secret-sharing channel. Changing it signs everyone out.
+- `HUB_STAFF_EMAIL_DOMAINS`: comma-separated domains allowed to sign in. Default `risingtidesent.com`.
+- `HUB_STAFF_SESSION_DAYS`: how long a sign-in lasts. Default 7.
+
+A sign-in sets the `rt_hub_session` cookie (signed with `SECRET_KEY`, HttpOnly, Secure, SameSite=Lax). Signed-out page loads redirect to `/login?next=<page>`; signed-out API calls answer 401 with `X-Hub-Auth: sign-in`, which the staff app turns into the same redirect. Sign-in attempts are limited to 10 per address per 15 minutes per worker. The email is not verified: anyone with the team password can sign in under any address on an allowed domain, so the email identifies, it does not authenticate. Browser writes require a same-origin HTTPS request.
+
+## Integrations
 
 Set `HUB_STAFF_SERVICE_GRANTS` to issue separate bearer credentials to integrations. Each grant contains one key and the Flask endpoint and HTTP method pairs that it can call. A GET grant also allows HEAD. Example configuration with a placeholder:
 
@@ -18,4 +28,6 @@ Set `HUB_STAFF_SERVICE_GRANTS` to issue separate bearer credentials to integrati
 }
 ```
 
-Before enabling enforcement in production, confirm authenticated requests from each deployed reader, webhook and operator tool against the target service. Include ShipStream's campaign lifecycle and captions, the posting board's internal scrape operations, local scraper export and callback paths, CRM webhook senders, and any staff reports shared through older unsigned links. Confirm the staff homepage and authenticated API on the canonical host, then check anonymous denials on the canonical and direct Railway hostnames. Confirm health, creator links and the isolated partner service independently.
+`HUB_STAFF_OPEN_OPERATIONS` is a JSON list of `"METHOD endpoint"` operations that stay reachable with no credentials, for integrations that do not send a key yet. Each use is logged at most every ten minutes per caller as `hub open operation used without credentials`, with the caller's User-Agent and address. Give each caller a grant, watch the log until its operations stop appearing, then remove them from the list. An unknown endpoint in either setting stops the app from starting.
+
+Before enabling enforcement in production, list every unattended caller from Railway's HTTP logs (method, path, User-Agent) and either grant it a key or put its operations on the open list. Callers seen on 2026-12-02 and what they call are recorded in `docs/handoff/staff-login-rollout.md`.
