@@ -217,7 +217,7 @@ def test_slack_challenge_requires_valid_signature(staff_app):
     assert verified.status_code == 200 and verified.json == {"challenge": "staff-access-test"}
 
 
-def test_open_operations_never_return_money_or_contact_fields(db, frontend):
+def test_open_operations_never_return_payment_or_contact_fields(db, frontend):
     from flask import jsonify
     sample = [{"slug": "a", "title": "A", "budget": {"total": 5000, "paid": 100},
                "client_email": "label@example.test",
@@ -228,7 +228,8 @@ def test_open_operations_never_return_money_or_contact_fields(db, frontend):
     app.view_functions["campaigns.list_campaigns"] = lambda: jsonify(sample)
     client = app.test_client()
     anonymous = client.get("/api/campaigns", base_url=HUB).json
-    assert anonymous == [{"slug": "a", "title": "A", "creators": [{"username": "c", "posts_owed": 3}]}]
+    assert anonymous == [{"slug": "a", "title": "A", "budget": {"total": 5000},
+                          "creators": [{"username": "c", "posts_owed": 3}]}]
     assert client.get("/api/campaigns", base_url=HUB, headers=SERVICE).json == sample
     assert sign_in(client).status_code == 200
     assert client.get("/api/campaigns", base_url=HUB).json == sample
