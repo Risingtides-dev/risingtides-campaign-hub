@@ -70,3 +70,12 @@ def app(db):
 @pytest.fixture
 def client(app):
     return app.test_client()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_campaign_list_cache():
+    """The /api/campaigns cache is process-wide; each test gets a new database."""
+    from campaign_manager.blueprints.campaigns import clear_campaign_list_cache
+    clear_campaign_list_cache()
+    yield
+    clear_campaign_list_cache()

@@ -9,6 +9,8 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 
 import requests as _requests
 from datetime import date, datetime
@@ -442,6 +444,122 @@ def _campaign_summary(c: Dict) -> Dict:
 # ===================================================================
 
 # -------------------------------------------------------------------
+# GET /api/campaigns response cache (stale-while-revalidate)
+# -------------------------------------------------------------------
+# A full list load costs ~3 s in production (include_finished pulls every
+# campaign's matched_videos, ~2 s, plus the stats pass, ~1.3 s) and the same
+# few queries are polled every minute by Cloudflare, the ShipStream sync and
+# the UI. A plain 30 s TTL would never help a 60 s poller, so an entry is
+# served stale (up to _LIST_CACHE_MAX_AGE) while ONE background thread per key
+# recomputes it. Successful API writes clear the cache, so the UI sees its own
+# edits at once; changes made by crons show up within the TTL. Per gunicorn
+# worker. The response shape is unchanged.
+_LIST_CACHE: Dict[tuple, tuple] = {}
+_LIST_REFRESHING: set = set()
+_LIST_CACHE_LOCK = threading.Lock()
+_LIST_CACHE_EPOCH = [0]  # bumped on every clear; builds from an older epoch are dropped
+_LIST_CACHE_MAX_KEYS = 32
+_LIST_CACHE_MAX_AGE = 300.0
+
+
+def _list_cache_ttl() -> float:
+    """Seconds a cached list stays fresh. 0 (or negative) disables the cache."""
+    raw = (os.environ.get("CAMPAIGNS_LIST_CACHE_TTL_SECONDS") or "").strip()
+    try:
+        return float(raw) if raw else 30.0
+    except ValueError:
+        return 30.0
+
+
+def clear_campaign_list_cache() -> None:
+    with _LIST_CACHE_LOCK:
+        _LIST_CACHE.clear()
+        _LIST_CACHE_EPOCH[0] += 1
+
+
+def _build_campaign_list(completion: Optional[str], search: str) -> List[Dict]:
+    campaigns = get_campaigns(completion=completion)
+
+    if search:
+        tokens = [t for t in re.split(r"\s+", search) if t]
+
+        def _match(c):
+            blob = " ".join([
+                c["title"],
+                c["meta"].get("artist", ""),
+                c["meta"].get("song", ""),
+                str(c["meta"].get("official_sound", "")),
+                str(c["meta"].get("sound_id", "")),
+                c["slug"],
+            ]).lower()
+            return all(tok in blob for tok in tokens)
+
+        campaigns = [c for c in campaigns if _match(c)]
+
+    campaigns.sort(key=lambda c: c["meta"].get("start_date", ""), reverse=True)
+    return [_campaign_summary(c) for c in campaigns]
+
+
+def _store_campaign_list(key: tuple, payload: List[Dict], epoch: int) -> None:
+    with _LIST_CACHE_LOCK:
+        if _LIST_CACHE_EPOCH[0] != epoch:
+            return  # a write landed while this build ran; it may predate it
+        if key not in _LIST_CACHE and len(_LIST_CACHE) >= _LIST_CACHE_MAX_KEYS:
+            oldest = min(_LIST_CACHE, key=lambda k: _LIST_CACHE[k][0])
+            _LIST_CACHE.pop(oldest, None)
+        _LIST_CACHE[key] = (time.monotonic(), payload)
+
+
+def _cached_campaign_list(completion: Optional[str], search: str):
+    """Return (summaries, "miss" | "hit" | "stale" | "off")."""
+    ttl = _list_cache_ttl()
+    if ttl <= 0 or not _db.is_active():
+        return _build_campaign_list(completion, search), "off"
+
+    key = (completion, search)
+    with _LIST_CACHE_LOCK:
+        entry = _LIST_CACHE.get(key)
+        epoch = _LIST_CACHE_EPOCH[0]
+    if entry is not None:
+        age = time.monotonic() - entry[0]
+        if age < ttl:
+            return entry[1], "hit"
+        if age < _LIST_CACHE_MAX_AGE:
+            with _LIST_CACHE_LOCK:
+                start_refresh = key not in _LIST_REFRESHING
+                if start_refresh:
+                    _LIST_REFRESHING.add(key)
+            if start_refresh:
+                def refresh():
+                    try:
+                        _store_campaign_list(key, _build_campaign_list(completion, search), epoch)
+                    except Exception:
+                        logger.exception("campaign list cache refresh failed")
+                    finally:
+                        with _LIST_CACHE_LOCK:
+                            _LIST_REFRESHING.discard(key)
+                try:
+                    threading.Thread(target=refresh, name="campaign-list-refresh", daemon=True).start()
+                except Exception:
+                    with _LIST_CACHE_LOCK:
+                        _LIST_REFRESHING.discard(key)
+            return entry[1], "stale"
+
+    payload = _build_campaign_list(completion, search)
+    _store_campaign_list(key, payload, epoch)
+    return payload, "miss"
+
+
+@campaigns_bp.after_app_request
+def _drop_campaign_list_cache_after_write(response):
+    """Any successful API write invalidates the list so the UI sees its edit."""
+    if (request.method not in ("GET", "HEAD", "OPTIONS")
+            and request.path.startswith("/api/") and response.status_code < 400):
+        clear_campaign_list_cache()
+    return response
+
+
+# -------------------------------------------------------------------
 # 1. GET /api/campaigns  -- list all campaigns
 # -------------------------------------------------------------------
 @campaigns_bp.get("/api/campaigns")
@@ -481,26 +599,10 @@ def list_campaigns():
     else:
         completion = "active"  # default + ?active=true
 
-    campaigns = get_campaigns(completion=completion)
-
-    if search:
-        tokens = [t for t in re.split(r"\s+", search) if t]
-
-        def _match(c):
-            blob = " ".join([
-                c["title"],
-                c["meta"].get("artist", ""),
-                c["meta"].get("song", ""),
-                str(c["meta"].get("official_sound", "")),
-                str(c["meta"].get("sound_id", "")),
-                c["slug"],
-            ]).lower()
-            return all(tok in blob for tok in tokens)
-
-        campaigns = [c for c in campaigns if _match(c)]
-
-    campaigns.sort(key=lambda c: c["meta"].get("start_date", ""), reverse=True)
-    return jsonify([_campaign_summary(c) for c in campaigns])
+    payload, state = _cached_campaign_list(completion, search)
+    resp = jsonify(payload)
+    resp.headers["X-Hub-Cache"] = state
+    return resp
 
 
 # -------------------------------------------------------------------
