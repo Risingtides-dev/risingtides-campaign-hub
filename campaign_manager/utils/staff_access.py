@@ -37,10 +37,12 @@ PUBLIC_PAGES = frozenset({"/creator", "/payout", "/login"})
 PUBLIC_STATIC_PREFIXES = ("/assets/", "/fonts/")
 PUBLIC_STATIC_FILES = frozenset({"/favicon.svg"})
 
-# Money and contact fields never go to a caller without credentials, even on
-# an open operation. Integrations that need them must use a grant.
+# Payment and contact fields never go to a caller without credentials, even on
+# an open operation. Integrations that need them must use a grant. Campaign
+# budgets stay for now: the posting control plane and ShipStream weight
+# campaigns by budget.total and send no key yet. "paid" also drops budget.paid.
 REDACTED_FIELDS = frozenset({
-    "budget", "client_email", "paid", "payment_date", "paypal_email",
+    "client_email", "paid", "payment_date", "paypal_email",
     "per_post_rate", "total_rate",
 })
 

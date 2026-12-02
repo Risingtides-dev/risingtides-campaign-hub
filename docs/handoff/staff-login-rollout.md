@@ -2,7 +2,7 @@
 
 Until this rollout the staff Hub answered every route with no credentials: `GET /api/campaigns` returned every campaign's budget, and `GET /api/campaign/<slug>` returned client emails, creator rates, payment status and PayPal emails, on `campaignhub.risingtidesviral.com` and the direct Railway hostname.
 
-People now sign in at `/login` with an `@risingtidesent.com` email and the team password (see `docs/staff-access.md`). Integrations never sent credentials, so the operations they use stay open through `HUB_STAFF_OPEN_OPERATIONS` until each one is given a key. Open operations never return budgets, client emails, creator rates, payment status or PayPal emails (`REDACTED_FIELDS` in `campaign_manager/utils/staff_access.py`).
+People now sign in at `/login` with an `@risingtidesent.com` email and the team password (see `docs/staff-access.md`). Integrations never sent credentials, so the operations they use stay open through `HUB_STAFF_OPEN_OPERATIONS` until each one is given a key. Open operations never return client emails, creator rates, payment status, payment dates or PayPal emails (`REDACTED_FIELDS` in `campaign_manager/utils/staff_access.py`). Campaign budgets still go out on the open reads: the posting control plane (`campaignHubLifecycle.js`) ranks campaigns by `budget.total`, ShipStream's worker and `sync_campaign_queue.py` weight sounds by it, and none of them sends a key yet. Budgets close when those three have grants.
 
 ## Unattended callers seen in Railway HTTP logs
 
@@ -39,6 +39,8 @@ Code that calls the Hub lives in `rotational-posting-agent` (control-plane worke
 ```
 
 The four intake writes are still open to anyone, as they were before. They are the first to close: give the intake job a grant, then drop them from the list.
+
+Staff tools that are not on the list and will need a key: the `rising-tuis` dashboard (`tidedash.py` reads `/api/creators`, `/api/internal/creators`, `/api/internal/groups`, `/api/trackers` and more) and Harbor's Campaign Hub client (`/api/creators`, `/api/network`), which is not live yet.
 
 ## Closing the list
 
