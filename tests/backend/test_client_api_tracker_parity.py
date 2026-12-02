@@ -99,3 +99,12 @@ def test_overlay_matches_tracker_urls_without_www():
         [Submission(video_url="https://tiktok.com/@a/video/1", views=900, likes=40)],
     )
     assert (rows[0]["views"], rows[0]["likes"]) == (900, 40)
+
+
+def test_cached_rows_without_posted_at_use_the_raw_tracker_date(monkeypatch):
+    cached = Submission(
+        video_url="https://tiktok.com/@a/video/1", views=5, likes=1, posted_at="",
+        raw={"published_at": "2026-11-12T08:00:00Z"},
+    )
+    report = _report(monkeypatch, scraper_rows=[], submissions=[cached], source="api_cached")
+    assert report["posts"][0]["upload_date"] == "20261112"

@@ -144,7 +144,11 @@ def _tracker_posts(submissions) -> List[Dict[str, Any]]:
             "account": s.creator_username,
             "views": int(s.views or 0),
             "likes": int(s.likes or 0),
-            "upload_date": _upload_date(s.posted_at),
+            # Cache rows written before published_at was parsed carry an
+            # empty posted_at; the raw tracker row still has the date.
+            "upload_date": _upload_date(
+                s.posted_at or str((s.raw or {}).get("published_at") or "")
+            ),
         })
     return out
 
