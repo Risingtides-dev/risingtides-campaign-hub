@@ -477,6 +477,59 @@ class TestNetworkCreators:
         assert db.get_network_creator("alice") is None
         assert db.remove_network_creator("alice") is False
 
+    @staticmethod
+    def _seed_underscore_roster(db):
+        """a_b and acb differ only by an underscore, a SQL LIKE wildcard.
+
+        ``add_network_creator`` lowercases on write, so A_C is stored as a_c.
+        """
+        db.add_network_creator({"username": "a_b", "default_rate": 10})
+        db.add_network_creator({"username": "acb", "default_rate": 20})
+        db.add_network_creator({"username": "A_C", "default_rate": 30})
+
+    def test_get_matches_exact_handle_not_wildcard(self, db):
+        self._seed_underscore_roster(db)
+        assert db.get_network_creator("a_b")["default_rate"] == 10
+        assert db.get_network_creator("acb")["default_rate"] == 20
+        # Case-insensitive identity is preserved.
+        assert db.get_network_creator("a_c")["default_rate"] == 30
+        assert db.get_network_creator(" @A_C ")["default_rate"] == 30
+        assert db.get_network_creator("ghost") is None
+        # ``%`` and ``_`` are literal handle characters, never LIKE wildcards.
+        assert db.get_network_creator("%") is None
+        assert db.get_network_creator("a%") is None
+        assert db.get_network_creator("a__") is None
+
+    def test_update_matches_exact_handle_not_wildcard(self, db):
+        self._seed_underscore_roster(db)
+        updated = db.update_network_creator("a_b", {"default_rate": 500})
+        assert updated["username"] == "a_b"
+        assert db.get_network_creator("a_b")["default_rate"] == 500
+        assert db.get_network_creator("acb")["default_rate"] == 20
+        assert db.update_network_creator("A_C", {"default_rate": 600})["username"] == "a_c"
+        # Wildcard input updates nothing.
+        assert db.update_network_creator("%", {"default_rate": 999}) is None
+        assert db.update_network_creator("a_b%", {"default_rate": 999}) is None
+        assert sorted((c["username"], c["default_rate"]) for c in db.get_network_creators()) == [
+            ("a_b", 500), ("a_c", 600), ("acb", 20),
+        ]
+
+    def test_remove_deletes_only_exact_handle(self, db):
+        self._seed_underscore_roster(db)
+        assert db.remove_network_creator("a_b") is True
+        assert db.get_network_creator("a_b") is None
+        assert db.get_network_creator("acb")["default_rate"] == 20
+        assert db.remove_network_creator("A_C") is True
+        assert db.get_network_creator("a_c") is None
+        assert [c["username"] for c in db.get_network_creators()] == ["acb"]
+
+    def test_remove_percent_cannot_delete_arbitrary_rows(self, db):
+        self._seed_underscore_roster(db)
+        assert db.remove_network_creator("%") is False
+        assert db.remove_network_creator("a%") is False
+        assert db.remove_network_creator("%a_b%") is False
+        assert sorted(c["username"] for c in db.get_network_creators()) == ["a_b", "a_c", "acb"]
+
 
 class TestListCampaignsWithCreatorsCompletionFilter:
     """The `completion` narrowing has to happen IN THE QUERY.
