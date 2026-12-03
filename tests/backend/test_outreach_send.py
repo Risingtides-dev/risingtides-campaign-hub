@@ -1,6 +1,7 @@
-"""Outreach send only transitions drafts to ``sent`` on confirmed ManyChat success."""
-from campaign_manager import db
-from campaign_manager.blueprints import outreach
+"""Outreach drafts are marked sent without any outbound request."""
+import httpx
+import requests
+
 from campaign_manager.models import Campaign, NetworkCreator
 
 
@@ -14,100 +15,93 @@ def _make_campaign(db, slug="outreach-send"):
 
 def _add_draft(db, campaign_id, username="alice"):
     with db.get_session() as session:
-        session.add(NetworkCreator(username=username, manychat_subscriber_id="sub-123"))
+        session.add(NetworkCreator(username=username))
         session.commit()
     db.add_outreach_messages(campaign_id, [{"username": username, "rate": 50, "posts": 1}])
 
 
-class _FakeResponse:
-    def __init__(self, status_code=200):
-        self.status_code = status_code
-        self.text = ""
-
-    def json(self):
-        return {"data": {}}
-
-
-def test_send_outreach_without_key_preserves_drafts(db, client, monkeypatch):
-    campaign_id = _make_campaign(db)
-    _add_draft(db, campaign_id)
-
+def _forbid_http(monkeypatch):
     calls = []
-    monkeypatch.setattr(
-        outreach.http_requests, "post",
-        lambda *a, **kw: calls.append(a) or _FakeResponse(),
-    )
 
-    response = client.post(
-        "/api/campaign/outreach-send/outreach/send",
-        json={"message_template": "Hey {creator}, rate ${rate}"},
-    )
-    assert response.status_code == 503
-    body = response.get_json()
-    assert body["ok"] is False
-    assert body["sent"] == []
-    assert body["errors"] == []
-    assert "not configured" in body["error"]
-    assert calls == []
+    def fail(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("outbound HTTP request is not allowed")
 
-    message = db.get_outreach_message(campaign_id, "alice")
-    assert message["status"] == "draft"
-    assert message["sent_at"] == ""
+    monkeypatch.setattr(requests, "post", fail)
+    monkeypatch.setattr(requests, "request", fail)
+    monkeypatch.setattr(requests.Session, "request", fail)
+    monkeypatch.setattr(httpx, "post", fail)
+    monkeypatch.setattr(httpx, "request", fail)
+    monkeypatch.setattr(httpx.Client, "request", fail)
+    return calls
 
 
-def test_send_outreach_with_blank_key_preserves_drafts(db, client, monkeypatch):
+def test_mark_sent_records_message_and_makes_no_http_request(db, client, monkeypatch):
     campaign_id = _make_campaign(db)
     _add_draft(db, campaign_id)
-    client.application.config["MANYCHAT_API_KEY"] = "   "
-
-    calls = []
-    monkeypatch.setattr(
-        outreach.http_requests, "post",
-        lambda *a, **kw: calls.append(a) or _FakeResponse(),
-    )
+    calls = _forbid_http(monkeypatch)
 
     response = client.post(
-        "/api/campaign/outreach-send/outreach/send",
-        json={"message_template": "Hey {creator}"},
-    )
-    assert response.status_code == 503
-    body = response.get_json()
-    assert body["sent"] == []
-    assert calls == []
-
-    message = db.get_outreach_message(campaign_id, "alice")
-    assert message["status"] == "draft"
-
-
-def test_send_outreach_success_marks_sent(db, client, monkeypatch):
-    campaign_id = _make_campaign(db)
-    _add_draft(db, campaign_id)
-    client.application.config["MANYCHAT_API_KEY"] = "test-key"
-
-    captured = []
-
-    def fake_post(*args, **kwargs):
-        captured.append((args, kwargs))
-        return _FakeResponse()
-
-    monkeypatch.setattr(outreach.http_requests, "post", fake_post)
-
-    response = client.post(
-        "/api/campaign/outreach-send/outreach/send",
-        json={"message_template": "Hey {creator}, rate ${rate} for {posts} post(s)"},
+        "/api/campaign/outreach-send/outreach/mark-sent",
+        json={
+            "usernames": ["alice"],
+            "message_template": "Hey {creator}, {artist} - {song}: ${rate} for {posts} post(s)",
+        },
     )
     assert response.status_code == 200
     body = response.get_json()
-    assert body["ok"] is True
-    assert body["sent"] == ["alice"]
-    assert body["errors"] == []
-
-    assert len(captured) == 1
-    args, kwargs = captured[0]
-    assert args[0] == "https://api.manychat.com/fb/sending/sendContent"
-    assert kwargs["headers"]["Authorization"] == "Bearer test-key"
+    assert body == {"ok": True, "sent": ["alice"], "errors": []}
+    assert calls == []
 
     message = db.get_outreach_message(campaign_id, "alice")
     assert message["status"] == "sent"
-    assert message["message_text"] == "Hey alice, rate $50 for 1 post(s)"
+    assert message["message_text"] == "Hey alice, Artist - Song: $50 for 1 post(s)"
     assert message["sent_at"] != ""
+
+
+def test_mark_sent_only_touches_selected_drafts(db, client, monkeypatch):
+    campaign_id = _make_campaign(db)
+    _add_draft(db, campaign_id, "alice")
+    _add_draft(db, campaign_id, "bob")
+    calls = _forbid_http(monkeypatch)
+
+    response = client.post(
+        "/api/campaign/outreach-send/outreach/mark-sent",
+        json={"usernames": ["@alice"], "message_template": "Hi {creator}"},
+    )
+    assert response.status_code == 200
+    assert response.get_json()["sent"] == ["alice"]
+    assert calls == []
+    assert db.get_outreach_message(campaign_id, "alice")["status"] == "sent"
+    assert db.get_outreach_message(campaign_id, "bob")["status"] == "draft"
+
+
+def test_mark_sent_rejects_non_drafts_and_unknown_users(db, client):
+    campaign_id = _make_campaign(db)
+    _add_draft(db, campaign_id)
+    payload = {"usernames": ["alice"], "message_template": "Hi {creator}"}
+    url = "/api/campaign/outreach-send/outreach/mark-sent"
+    assert client.post(url, json=payload).status_code == 200
+
+    again = client.post(url, json=payload)
+    assert again.status_code == 400
+    assert again.get_json()["sent"] == []
+    assert "Not a draft" in again.get_json()["errors"][0]["error"]
+
+    unknown = client.post(url, json={"usernames": ["ghost"]})
+    assert unknown.status_code == 400
+    assert unknown.get_json()["errors"][0]["username"] == "ghost"
+
+
+def test_mark_sent_requires_usernames(db, client):
+    _make_campaign(db)
+    url = "/api/campaign/outreach-send/outreach/mark-sent"
+    assert client.post(url, json={}).status_code == 400
+    assert client.post(url, json={"usernames": []}).status_code == 400
+    assert client.post("/api/campaign/missing/outreach/mark-sent", json={"usernames": ["a"]}).status_code == 404
+
+
+def test_send_and_webhook_routes_are_gone(db, client):
+    _make_campaign(db)
+    assert client.post("/api/campaign/outreach-send/outreach/send", json={}).status_code in (404, 405)
+    assert client.post("/api/manychat/webhook", json={"subscriber_id": "x"}).status_code in (404, 405)

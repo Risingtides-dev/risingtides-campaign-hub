@@ -2,8 +2,7 @@
 import logging
 from datetime import datetime
 
-import requests as http_requests
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, jsonify, request
 
 from campaign_manager import db
 
@@ -109,94 +108,60 @@ def remove_from_outreach(slug):
     return jsonify({"error": "Message not found or not a draft"}), 404
 
 
-@outreach_bp.route("/api/campaign/<slug>/outreach/send", methods=["POST"])
-def send_outreach(slug):
-    """Send all draft outreach messages via ManyChat.
+def _personalize(template, username, campaign, msg):
+    return (
+        (template or "")
+        .replace("{creator}", username)
+        .replace("{artist}", campaign.get("artist", "") or "")
+        .replace("{song}", campaign.get("song", "") or "")
+        .replace("{rate}", str(int(msg["rate_offered"])))
+        .replace("{posts}", str(msg["posts_offered"]))
+    )
 
-    Only a confirmed ManyChat success transitions a draft to ``sent``. When
-    ``MANYCHAT_API_KEY`` is missing or blank, drafts are preserved and an
-    explicit configuration failure is returned without any provider request.
+
+@outreach_bp.route("/api/campaign/<slug>/outreach/mark-sent", methods=["POST"])
+def mark_outreach_sent(slug):
+    """Record that outreach to the selected drafts was sent outside the Hub.
+
+    Outreach DMs are sent by the operator with their own tooling. This route
+    only moves drafts to ``sent`` and stores the personalized message and
+    ``sent_at``; it makes no outbound request of any kind.
     """
     campaign_id = db.get_campaign_id(slug)
     if not campaign_id:
         return jsonify({"error": "Campaign not found"}), 404
 
-    data = request.get_json(force=True)
-    message_template = data.get("message_template", "")
-    campaign = db.get_campaign(slug)
-
-    # Get all draft messages
-    messages = db.get_outreach_messages(campaign_id)
-    draft_usernames = [m["username"] for m in messages if m["status"] == "draft"]
-
-    if not draft_usernames:
-        return jsonify({"error": "No draft messages to send"}), 400
-
-    manychat_key = (current_app.config.get("MANYCHAT_API_KEY", "") or "").strip()
-    if not manychat_key:
-        log.error("Outreach send refused: MANYCHAT_API_KEY is not configured")
-        return jsonify({
-            "ok": False,
-            "error": "ManyChat is not configured; drafts were preserved and nothing was sent.",
-            "sent": [],
-            "errors": [],
-        }), 503
+    data = request.get_json(force=True, silent=True) or {}
+    usernames = data.get("usernames")
+    if not isinstance(usernames, list) or not usernames:
+        return jsonify({"error": "usernames is required"}), 400
+    message_template = data.get("message_template", "") or ""
+    campaign = db.get_campaign(slug) or {}
 
     sent = []
     errors = []
-
-    for username in draft_usernames:
-        # Personalize template
-        nc = db.get_network_creator(username)
+    seen = set()
+    for raw in usernames:
+        username = str(raw or "").lstrip("@").strip()
+        if not username or username.lower() in seen:
+            continue
+        seen.add(username.lower())
         msg = db.get_outreach_message(campaign_id, username)
         if not msg:
+            errors.append({"username": username, "error": "No outreach message"})
             continue
+        if msg["status"] != "draft":
+            errors.append({"username": username, "error": f"Not a draft (status: {msg['status']})"})
+            continue
+        db.update_outreach_message(campaign_id, msg["username"], {
+            "status": "sent",
+            "message_text": _personalize(message_template, msg["username"], campaign, msg),
+            "sent_at": datetime.now(),
+        })
+        sent.append(msg["username"])
 
-        personalized = message_template\
-            .replace("{creator}", username)\
-            .replace("{artist}", campaign.get("artist", ""))\
-            .replace("{song}", campaign.get("song", ""))\
-            .replace("{rate}", str(int(msg["rate_offered"])))\
-            .replace("{posts}", str(msg["posts_offered"]))
-
-        if nc and nc.get("manychat_subscriber_id"):
-            # Send via ManyChat API
-            mc_success = False
-            try:
-                mc_resp = http_requests.post(
-                    "https://api.manychat.com/fb/sending/sendContent",
-                    headers={
-                        "Authorization": f"Bearer {manychat_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "subscriber_id": nc["manychat_subscriber_id"],
-                        "data": {"version": "v2", "content": {"messages": [{"type": "text", "text": personalized}]}},
-                        "message_tag": "CONFIRMED_EVENT_UPDATE",
-                    },
-                    timeout=10,
-                )
-                if mc_resp.status_code == 200:
-                    mc_success = True
-                    mc_data = mc_resp.json()
-                    log.info("ManyChat sent to %s: %s", username, mc_data)
-                else:
-                    log.warning("ManyChat error for %s: %s %s", username, mc_resp.status_code, mc_resp.text)
-                    errors.append({"username": username, "error": f"ManyChat API error: {mc_resp.status_code}"})
-            except Exception as e:
-                log.error("ManyChat request failed for %s: %s", username, e)
-                errors.append({"username": username, "error": f"ManyChat request failed: {str(e)}"})
-
-            if mc_success:
-                db.update_outreach_message(campaign_id, username, {
-                    "status": "sent",
-                    "message_text": personalized,
-                    "sent_at": datetime.now(),
-                })
-                sent.append(username)
-        else:
-            errors.append({"username": username, "error": "No ManyChat subscriber ID"})
-
+    if not sent and errors:
+        return jsonify({"ok": False, "sent": sent, "errors": errors}), 400
     return jsonify({"ok": True, "sent": sent, "errors": errors})
 
 
@@ -229,43 +194,3 @@ def confirm_outreach_endpoint(slug):
     if not result:
         return jsonify({"error": "Outreach message not found"}), 404
     return jsonify({"ok": True, "message": result})
-
-
-# ── ManyChat Webhook ─────────────────────────────────────────────────
-
-@outreach_bp.route("/api/manychat/webhook", methods=["POST"])
-def manychat_webhook():
-    """Receive reply notifications from ManyChat.
-
-    Expected payload: { subscriber_id, text }
-    """
-    data = request.get_json(force=True)
-    subscriber_id = data.get("subscriber_id", "")
-    text = data.get("text", "")
-
-    if not subscriber_id:
-        return jsonify({"error": "subscriber_id required"}), 400
-
-    # Find the network creator by subscriber ID
-    from campaign_manager.models import NetworkCreator as NC, OutreachMessage as OM
-    session = db.get_session()
-    try:
-        nc = session.query(NC).filter_by(manychat_subscriber_id=subscriber_id).first()
-        if not nc:
-            return jsonify({"ok": False, "error": "Unknown subscriber"}), 404
-
-        # Find the most recent sent outreach for this creator
-        msg = session.query(OM).filter_by(
-            username=nc.username, status="sent"
-        ).order_by(OM.sent_at.desc()).first()
-
-        if msg:
-            msg.status = "responded"
-            msg.reply_text = text
-            msg.responded_at = datetime.now()
-            session.commit()
-            return jsonify({"ok": True, "username": nc.username, "status": "responded"})
-
-        return jsonify({"ok": False, "error": "No pending outreach for this creator"}), 404
-    finally:
-        session.close()

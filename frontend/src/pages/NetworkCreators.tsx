@@ -27,7 +27,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Badge } from "@/components/ui/badge"
 
 function formatCurrency(value: number): string {
   return `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
@@ -96,7 +95,6 @@ interface CreatorFormData {
   default_rate: string
   default_posts: string
   paypal_email: string
-  manychat_subscriber_id: string
   platform: string
   niches: string[]
   notes: string
@@ -107,7 +105,6 @@ const emptyForm: CreatorFormData = {
   default_rate: "",
   default_posts: "1",
   paypal_email: "",
-  manychat_subscriber_id: "",
   platform: "tiktok",
   niches: [],
   notes: "",
@@ -174,7 +171,6 @@ export default function NetworkCreators() {
       default_rate: parseFloat(form.default_rate) || 0,
       default_posts: parseInt(form.default_posts) || 1,
       paypal_email: form.paypal_email.trim(),
-      manychat_subscriber_id: form.manychat_subscriber_id.trim(),
       platform: form.platform,
       niches: form.niches,
       notes: form.notes.trim(),
@@ -209,7 +205,6 @@ export default function NetworkCreators() {
       default_rate: creator.default_rate.toString(),
       default_posts: creator.default_posts.toString(),
       paypal_email: creator.paypal_email,
-      manychat_subscriber_id: creator.manychat_subscriber_id,
       platform: creator.platform,
       niches: creator.niches || [],
       notes: creator.notes,
@@ -270,18 +265,6 @@ export default function NetworkCreators() {
         accessorKey: "default_posts",
         header: ({ column }) => <SortableHeader column={column} label="Posts" />,
         cell: ({ row }) => <span className="text-[14px] font-semibold">{row.original.default_posts}</span>,
-      },
-      {
-        accessorKey: "manychat_subscriber_id",
-        header: "ManyChat",
-        cell: ({ row }) =>
-          row.original.manychat_subscriber_id ? (
-            <Badge variant="outline" className="text-xs font-mono bg-rt-green/10 text-rt-green border-green-200">
-              Linked
-            </Badge>
-          ) : (
-            <span className="text-rt-fg-tertiary text-xs">Not linked</span>
-          ),
       },
       {
         accessorKey: "paypal_email",
@@ -563,15 +546,6 @@ export default function NetworkCreators() {
                   ))}
                 </div>
               )}
-            </div>
-            <div>
-              <label className="text-sm font-medium text-rt-fg mb-1 block">ManyChat Subscriber ID</label>
-              <Input
-                value={form.manychat_subscriber_id}
-                onChange={(e) => setForm({ ...form, manychat_subscriber_id: e.target.value })}
-                placeholder="Find in ManyChat > Audience > Contact"
-              />
-              <p className="text-xs text-rt-fg-tertiary mt-1">Required for automated DM outreach</p>
             </div>
             <div>
               <label className="text-sm font-medium text-rt-fg mb-1 block">PayPal Email</label>

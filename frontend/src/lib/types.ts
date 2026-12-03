@@ -365,7 +365,6 @@ export interface NetworkCreator {
   default_rate: number
   default_posts: number
   paypal_email: string
-  manychat_subscriber_id: string
   niches: string[]
   notes: string
   added_at: string
@@ -382,7 +381,6 @@ export interface OutreachMessage {
   status: "draft" | "sent" | "responded" | "accepted" | "declined" | "expired" | "posted" | "verified"
   sent_at: string
   responded_at: string
-  manychat_message_id: string
   reply_text: string
   notes: string
 }
