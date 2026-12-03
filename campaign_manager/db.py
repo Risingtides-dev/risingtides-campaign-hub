@@ -2182,11 +2182,20 @@ def get_network_creators() -> List[Dict]:
         return [c.to_dict() for c in creators]
 
 
+def _network_creator_username(username: str) -> str:
+    """Normalize a handle the way ``add_network_creator`` stores it."""
+    return (username or "").strip().lstrip("@").lower()
+
+
 def get_network_creator(username: str) -> Optional[Dict]:
-    """Get a single network creator by username."""
+    """Get a single network creator by username.
+
+    Handles are compared as literal, case-insensitive identity. ``_`` and
+    ``%`` are ordinary handle characters, never LIKE wildcards.
+    """
     with get_session() as s:
         c = s.query(NetworkCreator).filter(
-            NetworkCreator.username.ilike(username)
+            func.lower(NetworkCreator.username) == _network_creator_username(username)
         ).first()
         return c.to_dict() if c else None
 
@@ -2215,7 +2224,7 @@ def update_network_creator(username: str, data: Dict) -> Optional[Dict]:
     """Update a network creator's fields."""
     with get_session() as s:
         c = s.query(NetworkCreator).filter(
-            NetworkCreator.username.ilike(username)
+            func.lower(NetworkCreator.username) == _network_creator_username(username)
         ).first()
         if not c:
             return None
@@ -2228,10 +2237,10 @@ def update_network_creator(username: str, data: Dict) -> Optional[Dict]:
 
 
 def remove_network_creator(username: str) -> bool:
-    """Remove a creator from the network."""
+    """Remove one creator from the network by exact handle."""
     with get_session() as s:
         count = s.query(NetworkCreator).filter(
-            NetworkCreator.username.ilike(username)
+            func.lower(NetworkCreator.username) == _network_creator_username(username)
         ).delete(synchronize_session=False)
         s.commit()
         return count > 0
@@ -2339,7 +2348,7 @@ def confirm_outreach(campaign_id: int, username: str) -> Optional[Dict]:
         # the NetworkCreator roster entry (handles pre-migration rows where
         # OutreachMessage.platform is empty), then hard-default to tiktok.
         nc = s.query(NetworkCreator).filter(
-            NetworkCreator.username.ilike(m.username)
+            func.lower(NetworkCreator.username) == m.username.lower()
         ).first()
         stored_platform = (m.platform or "").strip().lower()
         if stored_platform:

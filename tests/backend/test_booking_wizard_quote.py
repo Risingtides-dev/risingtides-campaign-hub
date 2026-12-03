@@ -132,3 +132,29 @@ def test_network_creator_platform_used_as_fallback(db, client):
     with db.get_session() as session:
         booked = session.query(Creator).filter_by(campaign_id=campaign_id, username="igonly").one()
         assert booked.platform == "instagram"
+
+
+def test_underscore_outreach_falls_back_to_its_own_network_platform(db, client):
+    """``_`` is a literal handle character: a_c must not inherit acb's roster platform."""
+    campaign_id = _make_campaign(db, slug="underscore-campaign")
+
+    with db.get_session() as session:
+        session.add(NetworkCreator(username="acb", platform="instagram", default_rate=0.0))
+        session.add(NetworkCreator(username="a_c", platform="tiktok", default_rate=0.0))
+        session.commit()
+
+    client.post("/api/campaign/underscore-campaign/outreach/add", json=[
+        {"username": "a_c", "rate": 30, "posts": 1},
+    ])
+    with db.get_session() as session:
+        from campaign_manager.models import OutreachMessage
+        msg = session.query(OutreachMessage).filter_by(username="a_c").one()
+        msg.platform = ""
+        session.commit()
+
+    accepted = client.post("/api/campaign/underscore-campaign/outreach/confirm", json={"username": "a_c"})
+    assert accepted.status_code == 200
+
+    with db.get_session() as session:
+        booked = session.query(Creator).filter_by(campaign_id=campaign_id, username="a_c").one()
+        assert booked.platform == "tiktok"
