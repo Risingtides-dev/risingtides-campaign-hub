@@ -60,7 +60,7 @@ def test_mark_sent_records_message_and_makes_no_http_request(db, client, monkeyp
 
     message = db.get_outreach_message(campaign_id, "alice")
     assert message["status"] == "sent"
-    assert message["message_text"] == "Hey alice, Artist - Song: $50 for 1 post(s)"
+    assert message["message_text"] == "Hey alice, Artist - Song: $50.00 for 1 post(s)"
     assert message["sent_at"] != ""
 
 
