@@ -6,6 +6,10 @@ from the Hub's button and by out-of-band tooling that writes
 "campaign has a tracker, has a client contact, hasn't been emailed" catches
 every path.
 
+A campaign has a tracker when ``tracker_campaign_id``/``tracker_url`` is set
+on its row or a ``tracker_campaign_links`` row (Trackers page link) names its
+slug, the same two sources ``db.get_tracker_ids_for_campaign`` reads.
+
 Recipient: ``Campaign.client_email`` (Notion CRM "Key Contact Email", which the
 intake forms fill from the submission's contact email).
 
@@ -13,10 +17,12 @@ Once-only guarantee:
   * ``tracker_email_sent_at`` is claimed with a conditional UPDATE
     (``... WHERE tracker_email_sent_at IS NULL``) *before* the send, so two
     overlapping runs can never both send.
-  * A send that definitely failed (error response, or no connection) releases
-    the claim and is retried on the next tick, up to ``TRACKER_EMAIL_MAX_ATTEMPTS``.
-  * A send whose outcome is unknown (timeout after the request went out) keeps
-    the claim: a missed email is better than a duplicate one.
+  * A send that definitely failed (error response, or a connection that never
+    opened) releases the claim and is retried on the next tick, up to
+    ``TRACKER_EMAIL_MAX_ATTEMPTS``.
+  * A send whose outcome is unknown (timeout or a connection dropped after the
+    request may have gone out) keeps the claim: a missed email is better than
+    a duplicate one.
   * Campaigns whose "Dashboard sent" box is already ticked are skipped; a
     successful send ticks it.
 
@@ -51,7 +57,7 @@ from typing import Callable, Optional
 import requests
 
 from campaign_manager import db as _db
-from campaign_manager.models import Campaign
+from campaign_manager.models import Campaign, TrackerCampaignLink
 
 log = logging.getLogger(__name__)
 
@@ -125,11 +131,23 @@ def load_config() -> Optional[EmailConfig]:
     )
 
 
-def tracker_link(campaign: Campaign) -> str:
+def tracker_link(campaign: Campaign, session=None) -> str:
+    """The campaign's public tracker link: its own row first, then the first
+    tracker linked to it from the Trackers page (``tracker_campaign_links``)."""
     from campaign_manager.services.tidestracker import canonicalize_tracker_url, tracker_url_for
     url = canonicalize_tracker_url(campaign.tracker_url or "")
-    if not url and campaign.tracker_campaign_id:
-        url = tracker_url_for(campaign.tracker_campaign_id)
+    if not url and (campaign.tracker_campaign_id or "").strip():
+        url = tracker_url_for(campaign.tracker_campaign_id.strip())
+    if not url and session is not None and campaign.slug:
+        row = (
+            session.query(TrackerCampaignLink.tracker_id)
+            .filter(TrackerCampaignLink.campaign_slug == campaign.slug)
+            .filter(TrackerCampaignLink.tracker_id.isnot(None), TrackerCampaignLink.tracker_id != "")
+            .order_by(TrackerCampaignLink.tracker_id)
+            .first()
+        )
+        if row and (row[0] or "").strip():
+            url = tracker_url_for(row[0].strip())
     return url
 
 
@@ -166,7 +184,8 @@ def build_message(campaign: Campaign, url: str, cfg: EmailConfig) -> dict:
         "html": body_html,
     }
     if cfg.reply_to:
-        msg["replyTo"] = cfg.reply_to
+        # The REST API spells this reply_to (the Workers binding uses replyTo).
+        msg["reply_to"] = cfg.reply_to
     return msg
 
 
@@ -183,7 +202,11 @@ def cloudflare_send(message: dict, cfg: EmailConfig) -> dict:
     except requests.Timeout as exc:
         raise SendUncertain(f"timeout waiting for Cloudflare: {exc}") from exc
     except requests.ConnectionError as exc:
-        raise SendFailed(f"connection error: {exc}") from exc
+        # Only a connection that never opened proves nothing was sent. A
+        # dropped connection can come after Cloudflare took the whole POST.
+        if _never_connected(exc):
+            raise SendFailed(f"could not connect: {exc}") from exc
+        raise SendUncertain(f"connection lost, outcome unknown: {exc}") from exc
     try:
         body = resp.json()
     except ValueError:
@@ -195,6 +218,25 @@ def cloudflare_send(message: dict, cfg: EmailConfig) -> dict:
     return body.get("result") or {}
 
 
+def _never_connected(exc: requests.ConnectionError) -> bool:
+    """True only when the error shows the TCP/TLS connection never opened."""
+    if isinstance(exc, requests.exceptions.SSLError):
+        return True  # handshake failed: no HTTP bytes left this process
+    from urllib3.exceptions import MaxRetryError, NameResolutionError, NewConnectionError
+    seen, cur = set(), exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (NewConnectionError, NameResolutionError)):
+            return True
+        nxt = None
+        if isinstance(cur, MaxRetryError):
+            nxt = cur.reason
+        elif cur.args and isinstance(cur.args[0], BaseException):
+            nxt = cur.args[0]
+        cur = nxt or cur.__cause__ or cur.__context__
+    return False
+
+
 def _eligible_ids(session, cfg: EmailConfig) -> list[int]:
     q = (
         session.query(Campaign.id)
@@ -204,6 +246,10 @@ def _eligible_ids(session, cfg: EmailConfig) -> list[int]:
         .filter(
             ((Campaign.tracker_campaign_id.isnot(None)) & (Campaign.tracker_campaign_id != ""))
             | ((Campaign.tracker_url.isnot(None)) & (Campaign.tracker_url != ""))
+            | Campaign.slug.in_(
+                session.query(TrackerCampaignLink.campaign_slug)
+                .filter(TrackerCampaignLink.tracker_id.isnot(None), TrackerCampaignLink.tracker_id != "")
+            )
         )
         .filter(Campaign.created_at >= cfg.since)
         .order_by(Campaign.id)
@@ -253,7 +299,7 @@ def run_tracker_email_pass(
                 continue
             attempts = c.tracker_email_attempts or 0
             address = (c.client_email or "").strip()
-            url = tracker_link(c)
+            url = tracker_link(c, s)
             if attempts >= cfg.max_attempts:
                 summary["skipped"] += 1
                 continue

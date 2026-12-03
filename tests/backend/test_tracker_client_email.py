@@ -243,12 +243,67 @@ def test_cloudflare_send_request_shape_and_errors(monkeypatch):
     with pytest.raises(tce.SendUncertain):
         tce.cloudflare_send(msg, _cfg())
 
+    from urllib3.exceptions import MaxRetryError, NewConnectionError, ProtocolError
+
     def refused(*a, **k):
-        raise requests.ConnectionError("refused")
+        reason = NewConnectionError(None, "Failed to establish a new connection: refused")
+        raise requests.ConnectionError(MaxRetryError(None, "/send", reason))
 
     monkeypatch.setattr(tce.requests, "post", refused)
     with pytest.raises(tce.SendFailed):
         tce.cloudflare_send(msg, _cfg())
+
+    def dropped(*a, **k):
+        raise requests.ConnectionError(ProtocolError("Connection aborted.", ConnectionResetError()))
+
+    monkeypatch.setattr(tce.requests, "post", dropped)
+    with pytest.raises(tce.SendUncertain):
+        tce.cloudflare_send(msg, _cfg())
+
+    def bare(*a, **k):
+        raise requests.ConnectionError("connection closed")
+
+    monkeypatch.setattr(tce.requests, "post", bare)
+    with pytest.raises(tce.SendUncertain):
+        tce.cloudflare_send(msg, _cfg())
+
+
+def test_reply_to_uses_rest_field_name(db):
+    _add(db)
+    send = Recorder()
+    tce.run_tracker_email_pass(cfg=_cfg(reply_to="team@example.test"), send=send)
+    msg = send.calls[0]
+    assert msg["reply_to"] == "team@example.test"
+    assert "replyTo" not in msg
+
+
+def test_dropped_connection_keeps_claim_and_never_resends(db):
+    _add(db)
+
+    def dropped(message):
+        raise tce.SendUncertain("connection lost")
+
+    send = Recorder(dropped)
+    assert tce.run_tracker_email_pass(cfg=_cfg(), send=send)["uncertain"] == 1
+    assert tce.run_tracker_email_pass(cfg=_cfg(), send=send)["sent"] == 0
+    assert len(send.calls) == 1
+    assert _get(db).tracker_email_sent_at is not None
+
+
+def test_tracker_linked_from_trackers_page_is_emailed(db):
+    from campaign_manager.models import TrackerCampaignLink
+    from campaign_manager.services.tidestracker import tracker_url_for
+    _add(db, tracker_id=None, tracker_url="")
+    _add(db, "c2", tracker_id=None, tracker_url="")
+    with db.get_session() as s:
+        s.add(TrackerCampaignLink(tracker_id="overlay-uuid", campaign_slug="c1"))
+        s.commit()
+    send = Recorder()
+    summary = tce.run_tracker_email_pass(cfg=_cfg(), send=send)
+    assert summary["sent"] == 1
+    assert [m["to"] for m in send.calls] == ["client@example.test"]
+    assert tracker_url_for("overlay-uuid") in send.calls[0]["text"]
+    assert _get(db, "c2").tracker_email_sent_at is None
 
 
 def test_html_escapes_campaign_text(db):
