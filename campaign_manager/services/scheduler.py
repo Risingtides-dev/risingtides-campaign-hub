@@ -459,6 +459,22 @@ def init_scheduler(
         misfire_grace_time=600,
     )
 
+    # Client tracker-link email: send each campaign's client contact its
+    # TidesTracker link once the tracker exists, however it was created.
+    # Off unless TRACKER_EMAIL_ENABLED; see tracker_client_email.py.
+    from campaign_manager.services import tracker_client_email
+    if tracker_client_email.is_enabled():
+        _scheduler.add_job(
+            tracker_client_email.run_tracker_email_pass,
+            "interval",
+            minutes=tracker_client_email.get_interval_minutes(),
+            id="tracker_client_email",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=300,
+        )
+
     # Cron-log janitor: reaps cron_log rows stuck in 'running' beyond
     # CRON_REAP_THRESHOLD_MINUTES (default 30). Daemon threads spawned
     # from /api/cron/trigger die on worker recycle and leave their rows
