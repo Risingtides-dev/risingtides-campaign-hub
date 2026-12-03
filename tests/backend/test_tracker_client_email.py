@@ -267,6 +267,26 @@ def test_cloudflare_send_request_shape_and_errors(monkeypatch):
     with pytest.raises(tce.SendUncertain):
         tce.cloudflare_send(msg, _cfg())
 
+    def truncated(*a, **k):
+        raise requests.exceptions.ChunkedEncodingError("Response ended prematurely")
+
+    monkeypatch.setattr(tce.requests, "post", truncated)
+    with pytest.raises(tce.SendUncertain):
+        tce.cloudflare_send(msg, _cfg())
+
+
+def test_unexpected_error_keeps_claim_and_never_resends(db):
+    _add(db)
+
+    def boom(message):
+        raise RuntimeError("something odd after the request went out")
+
+    send = Recorder(boom)
+    assert tce.run_tracker_email_pass(cfg=_cfg(), send=send)["uncertain"] == 1
+    assert tce.run_tracker_email_pass(cfg=_cfg(), send=send)["sent"] == 0
+    assert len(send.calls) == 1
+    assert _get(db).tracker_email_sent_at is not None
+
 
 def test_reply_to_uses_rest_field_name(db):
     _add(db)

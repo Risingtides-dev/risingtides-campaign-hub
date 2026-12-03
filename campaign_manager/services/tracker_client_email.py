@@ -20,7 +20,7 @@ Once-only guarantee:
   * A send that definitely failed (error response, or a connection that never
     opened) releases the claim and is retried on the next tick, up to
     ``TRACKER_EMAIL_MAX_ATTEMPTS``.
-  * A send whose outcome is unknown (timeout or a connection dropped after the
+  * A send whose outcome is unknown (timeout, a dropped connection, or any unexpected error after the
     request may have gone out) keeps the claim: a missed email is better than
     a duplicate one.
   * Campaigns whose "Dashboard sent" box is already ticked are skipped; a
@@ -207,6 +207,9 @@ def cloudflare_send(message: dict, cfg: EmailConfig) -> dict:
         if _never_connected(exc):
             raise SendFailed(f"could not connect: {exc}") from exc
         raise SendUncertain(f"connection lost, outcome unknown: {exc}") from exc
+    except requests.RequestException as exc:
+        # e.g. a truncated response body after Cloudflare took the POST.
+        raise SendUncertain(f"request error, outcome unknown: {exc}") from exc
     try:
         body = resp.json()
     except ValueError:
@@ -317,15 +320,15 @@ def run_tracker_email_pass(
 
         try:
             result = send(message, cfg)
-        except SendUncertain as exc:
-            log.error("tracker email: outcome unknown for %s, not retrying: %s", slug, exc)
-            _record(campaign_id, attempts + 1, f"uncertain: {exc}", release=False)
-            summary["uncertain"] += 1
-            continue
-        except Exception as exc:  # SendFailed or anything unexpected before a send
+        except SendFailed as exc:
             log.warning("tracker email: send failed for %s (attempt %d): %s", slug, attempts + 1, exc)
             _record(campaign_id, attempts + 1, str(exc)[:1000], release=True)
             summary["failed"] += 1
+            continue
+        except Exception as exc:  # SendUncertain or anything unexpected: may have gone out
+            log.error("tracker email: outcome unknown for %s, not retrying: %s", slug, exc)
+            _record(campaign_id, attempts + 1, f"uncertain: {str(exc)[:1000]}", release=False)
+            summary["uncertain"] += 1
             continue
 
         bounced = (result or {}).get("permanent_bounces") or []
