@@ -113,8 +113,9 @@ def remove_from_outreach(slug):
 def send_outreach(slug):
     """Send all draft outreach messages via ManyChat.
 
-    For now this marks drafts as 'sent' and stores the message text.
-    ManyChat integration will be added when the webhook is set up.
+    Only a confirmed ManyChat success transitions a draft to ``sent``. When
+    ``MANYCHAT_API_KEY`` is missing or blank, drafts are preserved and an
+    explicit configuration failure is returned without any provider request.
     """
     campaign_id = db.get_campaign_id(slug)
     if not campaign_id:
@@ -130,6 +131,16 @@ def send_outreach(slug):
 
     if not draft_usernames:
         return jsonify({"error": "No draft messages to send"}), 400
+
+    manychat_key = (current_app.config.get("MANYCHAT_API_KEY", "") or "").strip()
+    if not manychat_key:
+        log.error("Outreach send refused: MANYCHAT_API_KEY is not configured")
+        return jsonify({
+            "ok": False,
+            "error": "ManyChat is not configured; drafts were preserved and nothing was sent.",
+            "sent": [],
+            "errors": [],
+        }), 503
 
     sent = []
     errors = []
@@ -149,37 +160,32 @@ def send_outreach(slug):
             .replace("{posts}", str(msg["posts_offered"]))
 
         if nc and nc.get("manychat_subscriber_id"):
-            # Send via ManyChat API if key is configured
-            manychat_key = current_app.config.get("MANYCHAT_API_KEY", "")
+            # Send via ManyChat API
             mc_success = False
-            if manychat_key:
-                try:
-                    mc_resp = http_requests.post(
-                        "https://api.manychat.com/fb/sending/sendContent",
-                        headers={
-                            "Authorization": f"Bearer {manychat_key}",
-                            "Content-Type": "application/json",
-                        },
-                        json={
-                            "subscriber_id": nc["manychat_subscriber_id"],
-                            "data": {"version": "v2", "content": {"messages": [{"type": "text", "text": personalized}]}},
-                            "message_tag": "CONFIRMED_EVENT_UPDATE",
-                        },
-                        timeout=10,
-                    )
-                    if mc_resp.status_code == 200:
-                        mc_success = True
-                        mc_data = mc_resp.json()
-                        log.info("ManyChat sent to %s: %s", username, mc_data)
-                    else:
-                        log.warning("ManyChat error for %s: %s %s", username, mc_resp.status_code, mc_resp.text)
-                        errors.append({"username": username, "error": f"ManyChat API error: {mc_resp.status_code}"})
-                except Exception as e:
-                    log.error("ManyChat request failed for %s: %s", username, e)
-                    errors.append({"username": username, "error": f"ManyChat request failed: {str(e)}"})
-            else:
-                # No API key — mark as sent anyway (manual follow-up)
-                mc_success = True
+            try:
+                mc_resp = http_requests.post(
+                    "https://api.manychat.com/fb/sending/sendContent",
+                    headers={
+                        "Authorization": f"Bearer {manychat_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "subscriber_id": nc["manychat_subscriber_id"],
+                        "data": {"version": "v2", "content": {"messages": [{"type": "text", "text": personalized}]}},
+                        "message_tag": "CONFIRMED_EVENT_UPDATE",
+                    },
+                    timeout=10,
+                )
+                if mc_resp.status_code == 200:
+                    mc_success = True
+                    mc_data = mc_resp.json()
+                    log.info("ManyChat sent to %s: %s", username, mc_data)
+                else:
+                    log.warning("ManyChat error for %s: %s %s", username, mc_resp.status_code, mc_resp.text)
+                    errors.append({"username": username, "error": f"ManyChat API error: {mc_resp.status_code}"})
+            except Exception as e:
+                log.error("ManyChat request failed for %s: %s", username, e)
+                errors.append({"username": username, "error": f"ManyChat request failed: {str(e)}"})
 
             if mc_success:
                 db.update_outreach_message(campaign_id, username, {
