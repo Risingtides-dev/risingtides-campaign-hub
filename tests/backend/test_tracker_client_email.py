@@ -285,6 +285,13 @@ def test_cloudflare_send_request_shape_and_errors(monkeypatch):
         with pytest.raises(expected):
             tce.cloudflare_send(msg, _cfg())
 
+    def tls_error(*a, **k):
+        raise requests.exceptions.SSLError("bad record mac")
+
+    monkeypatch.setattr(tce.requests, "post", tls_error)
+    with pytest.raises(tce.SendUncertain):
+        tce.cloudflare_send(msg, _cfg())
+
     def truncated(*a, **k):
         raise requests.exceptions.ChunkedEncodingError("Response ended prematurely")
 

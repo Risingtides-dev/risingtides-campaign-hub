@@ -241,9 +241,12 @@ def cloudflare_send(message: dict, cfg: EmailConfig) -> dict:
 
 
 def _never_connected(exc: requests.ConnectionError) -> bool:
-    """True only when the error shows the TCP/TLS connection never opened."""
+    """True only when the error shows the TCP connection never opened (a TLS error never counts)."""
     if isinstance(exc, requests.exceptions.SSLError):
-        return True  # handshake failed: no HTTP bytes left this process
+        # Requests raises SSLError both for a failed handshake and for a bad
+        # TLS record while reading the reply, after the POST went out. It
+        # can't tell them apart, so a TLS error never proves nothing was sent.
+        return False
     from urllib3.exceptions import MaxRetryError, NameResolutionError, NewConnectionError
     seen, cur = set(), exc
     while cur is not None and id(cur) not in seen:
