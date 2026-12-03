@@ -1,7 +1,7 @@
 import { useState, useMemo } from "react"
 import { useParams, Link } from "react-router-dom"
 import {
-  Send,
+  Copy,
   Trash2,
   ArrowLeft,
   Check,
@@ -16,7 +16,7 @@ import {
   useOutreach,
   useAddToOutreach,
   useRemoveFromOutreach,
-  useSendOutreach,
+  useMarkOutreachSent,
   useOutreachStatus,
   useConfirmOutreach,
   useCampaign,
@@ -24,7 +24,6 @@ import {
 import type { OutreachMessage } from "@/lib/types"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
-import { Badge } from "@/components/ui/badge"
 import {
   Table,
   TableBody,
@@ -101,7 +100,7 @@ export default function CampaignOutreach() {
   const { data: outreach, isLoading, isError, error } = useOutreach(slug)
   const addToOutreach = useAddToOutreach(slug)
   const removeFromOutreach = useRemoveFromOutreach(slug)
-  const sendOutreach = useSendOutreach(slug)
+  const markSent = useMarkOutreachSent(slug)
   const confirmOutreach = useConfirmOutreach(slug)
 
   const hasSent = outreach?.messages?.some((m) => m.status === "sent" || m.status === "responded") ?? false
@@ -118,7 +117,6 @@ export default function CampaignOutreach() {
   const [selectedNiche, setSelectedNiche] = useState<string | null>(null)
 
   const template = messageTemplate || outreach?.templates?.offer || DEFAULT_TEMPLATE
-  const refPost = referencePost || (outreach?.campaign as Record<string, unknown>)?.reference_post as string || ""
 
   const networkCreators = outreach?.network_creators ?? []
   const messages = statusData?.messages ?? outreach?.messages ?? []
@@ -174,7 +172,7 @@ export default function CampaignOutreach() {
     }
   }
 
-  const handleAddAndSend = async () => {
+  const handleAddAndMark = async () => {
     // First add selected creators to outreach as drafts
     const creators = Array.from(selectedCreators).map((username) => {
       const nc = networkCreators.find((c) => c.username === username)
@@ -192,17 +190,32 @@ export default function CampaignOutreach() {
     setShowSendConfirm(true)
   }
 
-  const handleSend = async () => {
+  const handleMarkSent = async () => {
     setShowSendConfirm(false)
-    const result = await sendOutreach.mutateAsync({
+    const draftUsernames = messages.filter((m) => m.status === "draft").map((m) => m.username)
+    const usernames = Array.from(new Set([...draftUsernames, ...selectedCreators]))
+    const result = await markSent.mutateAsync({
+      usernames,
       message_template: template,
-      reference_post: refPost || undefined,
     })
     setSendResult(result)
     setSelectedCreators(new Set())
     setRateOverrides({})
     setPostsOverrides({})
     if (messageTemplate !== template) setMessageTemplate(template)
+  }
+
+  const copyMessage = (msg: OutreachMessage) => {
+    const campaignData = (outreach?.campaign ?? {}) as Record<string, unknown>
+    const text =
+      msg.message_text ||
+      template
+        .replaceAll("{creator}", msg.username)
+        .replaceAll("{artist}", String(campaignData.artist ?? ""))
+        .replaceAll("{song}", String(campaignData.song ?? ""))
+        .replaceAll("{rate}", String(Math.trunc(msg.rate_offered)))
+        .replaceAll("{posts}", String(msg.posts_offered))
+    void navigator.clipboard?.writeText(text)
   }
 
   // Calculate total budget for selected
@@ -215,7 +228,7 @@ export default function CampaignOutreach() {
   }, [selectedCreators, rateOverrides, networkCreators])
 
   const draftCount = messages.filter((m) => m.status === "draft").length
-  const totalToSend = selectedCreators.size + draftCount
+  const totalToMark = selectedCreators.size + draftCount
 
   if (isLoading) {
     return (
@@ -341,14 +354,13 @@ export default function CampaignOutreach() {
                 <TableHead className="text-xs uppercase text-rt-fg-tertiary">Niches</TableHead>
                 <TableHead className="text-xs uppercase text-rt-fg-tertiary">Rate</TableHead>
                 <TableHead className="text-xs uppercase text-rt-fg-tertiary">Posts</TableHead>
-                <TableHead className="text-xs uppercase text-rt-fg-tertiary">ManyChat</TableHead>
                 <TableHead className="text-xs uppercase text-rt-fg-tertiary">Status</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {filteredCreators.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={7} className="text-center text-rt-fg-tertiary py-8 text-sm">
+                  <TableCell colSpan={6} className="text-center text-rt-fg-tertiary py-8 text-sm">
                     {networkCreators.length === 0
                       ? "No creators in network. Add creators on the Outreach Hub page first."
                       : "No creators match your filters."}
@@ -428,15 +440,6 @@ export default function CampaignOutreach() {
                             }}
                             onClick={(e) => e.stopPropagation()}
                           />
-                        )}
-                      </TableCell>
-                      <TableCell>
-                        {nc.manychat_subscriber_id ? (
-                          <Badge variant="outline" className="text-[10px] bg-rt-green/10 text-rt-green border-green-200">
-                            Linked
-                          </Badge>
-                        ) : (
-                          <span className="text-[10px] text-rt-red">Not linked</span>
                         )}
                       </TableCell>
                       <TableCell>
@@ -529,7 +532,7 @@ export default function CampaignOutreach() {
       {/* Reference Post / Sound Link */}
       <div className="bg-rt-bg-card border border-white/8 rounded-[10px] px-5 py-4 mb-4">
         <h2 className="font-semibold text-[15px] mb-2">Sound Link</h2>
-        <p className="text-xs text-rt-fg-tertiary mb-2">TikTok sound or reference post URL — sent as a separate message after the offer so creators can copy-paste it.</p>
+        <p className="text-xs text-rt-fg-tertiary mb-2">TikTok sound or reference post URL for the campaign.</p>
         <Input
           value={referencePost || (outreach?.campaign as Record<string, unknown>)?.reference_post as string || ""}
           onChange={(e) => setReferencePost(e.target.value)}
@@ -553,12 +556,12 @@ export default function CampaignOutreach() {
             )}
           </div>
           <Button
-            onClick={handleAddAndSend}
-            disabled={sendOutreach.isPending || addToOutreach.isPending}
+            onClick={handleAddAndMark}
+            disabled={markSent.isPending || addToOutreach.isPending}
             className="bg-rt-magenta hover:bg-rt-magenta"
           >
-            <Send className="size-4 mr-2" />
-            Send Offers ({totalToSend})
+            <Check className="size-4 mr-2" />
+            Mark as sent ({totalToMark})
           </Button>
         </div>
       )}
@@ -567,14 +570,14 @@ export default function CampaignOutreach() {
       {sendResult && (
         <div className="bg-rt-bg-card border border-white/8 rounded-[10px] px-5 py-4 mb-4">
           <div className="flex items-center justify-between mb-2">
-            <h3 className="font-semibold text-sm">Send Results</h3>
+            <h3 className="font-semibold text-sm">Mark as sent results</h3>
             <Button variant="ghost" size="sm" onClick={() => setSendResult(null)}>
               <X className="size-3" />
             </Button>
           </div>
           {sendResult.sent.length > 0 && (
             <p className="text-sm text-rt-green mb-1">
-              Sent to: {sendResult.sent.map((u) => `@${u}`).join(", ")}
+              Marked sent: {sendResult.sent.map((u) => `@${u}`).join(", ")}
             </p>
           )}
           {sendResult.errors.length > 0 && (
@@ -674,6 +677,16 @@ export default function CampaignOutreach() {
                             </Button>
                           </>
                         )}
+                        {(msg.status === "draft" || msg.message_text) && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            title="Copy message"
+                            onClick={() => copyMessage(msg)}
+                          >
+                            <Copy className="size-3.5" />
+                          </Button>
+                        )}
                         {msg.status === "draft" && (
                           <Button
                             variant="ghost"
@@ -706,19 +719,19 @@ export default function CampaignOutreach() {
       <Dialog open={showSendConfirm} onOpenChange={setShowSendConfirm}>
         <DialogContent className="sm:max-w-[400px]">
           <DialogHeader>
-            <DialogTitle>Send Offers</DialogTitle>
+            <DialogTitle>Mark as sent</DialogTitle>
           </DialogHeader>
           <div className="py-2">
             <p className="text-sm text-rt-fg mb-4">
-              Send outreach DMs to <strong>{totalToSend}</strong> creator{totalToSend !== 1 ? "s" : ""} via ManyChat?
+              Mark outreach to <strong>{totalToMark}</strong> creator{totalToMark !== 1 ? "s" : ""} as sent?
             </p>
             <p className="text-xs text-rt-fg-tertiary mb-4">
-              Each creator will receive a personalized TikTok DM with their rate and campaign details.
+              The Hub does not send messages. This records that you already sent them outside the Hub.
             </p>
             <div className="flex gap-2 justify-end">
               <Button variant="outline" onClick={() => setShowSendConfirm(false)}>Cancel</Button>
-              <Button onClick={handleSend} disabled={sendOutreach.isPending} className="bg-rt-magenta hover:bg-rt-magenta">
-                <Send className="size-4 mr-1" /> Send DMs
+              <Button onClick={handleMarkSent} disabled={markSent.isPending} className="bg-rt-magenta hover:bg-rt-magenta">
+                <Check className="size-4 mr-1" /> Mark as sent
               </Button>
             </div>
           </div>

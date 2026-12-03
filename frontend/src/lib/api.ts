@@ -438,9 +438,9 @@ export const api = {
       body: JSON.stringify({ username }),
     }),
 
-  sendOutreach: (slug: string, data: { message_template: string; reference_post?: string }) =>
+  markOutreachSent: (slug: string, data: { usernames: string[]; message_template: string }) =>
     request<{ ok: boolean; sent: string[]; errors: Array<{ username: string; error: string }> }>(
-      `/api/campaign/${slug}/outreach/send`,
+      `/api/campaign/${slug}/outreach/mark-sent`,
       { method: "POST", body: JSON.stringify(data) }
     ),
 

@@ -728,11 +728,11 @@ export function useRemoveFromOutreach(slug: string) {
   })
 }
 
-export function useSendOutreach(slug: string) {
+export function useMarkOutreachSent(slug: string) {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (data: { message_template: string; reference_post?: string }) =>
-      api.sendOutreach(slug, data),
+    mutationFn: (data: { usernames: string[]; message_template: string }) =>
+      api.markOutreachSent(slug, data),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: keys.outreach(slug) })
       qc.invalidateQueries({ queryKey: keys.outreachStatus(slug) })
