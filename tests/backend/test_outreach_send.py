@@ -1,6 +1,10 @@
 """Outreach drafts are marked sent without any outbound request."""
-import httpx
 import requests
+
+try:  # httpx is not a project dependency; patch it only when installed.
+    import httpx
+except ImportError:  # pragma: no cover - depends on environment
+    httpx = None
 
 from campaign_manager.models import Campaign, NetworkCreator
 
@@ -30,9 +34,10 @@ def _forbid_http(monkeypatch):
     monkeypatch.setattr(requests, "post", fail)
     monkeypatch.setattr(requests, "request", fail)
     monkeypatch.setattr(requests.Session, "request", fail)
-    monkeypatch.setattr(httpx, "post", fail)
-    monkeypatch.setattr(httpx, "request", fail)
-    monkeypatch.setattr(httpx.Client, "request", fail)
+    if httpx is not None:
+        monkeypatch.setattr(httpx, "post", fail)
+        monkeypatch.setattr(httpx, "request", fail)
+        monkeypatch.setattr(httpx.Client, "request", fail)
     return calls
 
 
