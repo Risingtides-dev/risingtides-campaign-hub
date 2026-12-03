@@ -160,8 +160,13 @@ def mark_outreach_sent(slug):
         })
         sent.append(msg["username"])
 
-    if not sent and errors:
-        return jsonify({"ok": False, "sent": sent, "errors": errors}), 400
+    if not sent:
+        return jsonify({
+            "ok": False,
+            "error": "No draft messages to mark as sent",
+            "sent": sent,
+            "errors": errors,
+        }), 400
     return jsonify({"ok": True, "sent": sent, "errors": errors})
 
 
