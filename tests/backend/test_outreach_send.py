@@ -98,15 +98,40 @@ def test_mark_sent_rejects_non_drafts_and_unknown_users(db, client):
     assert unknown.get_json()["errors"][0]["username"] == "ghost"
 
 
+def test_mark_sent_reports_no_drafts(db, client):
+    _make_campaign(db, slug="no-drafts")
+
+    response = client.post(
+        "/api/campaign/no-drafts/outreach/mark-sent",
+        json={"usernames": ["alice"], "message_template": "Hey {creator}"},
+    )
+    assert response.status_code == 400
+    assert response.get_json() == {
+        "ok": False,
+        "error": "No draft messages to mark as sent",
+        "sent": [],
+        "errors": [{"username": "alice", "error": "No outreach message"}],
+    }
+
+
 def test_mark_sent_requires_usernames(db, client):
-    _make_campaign(db)
+    campaign_id = _make_campaign(db)
+    _add_draft(db, campaign_id)
     url = "/api/campaign/outreach-send/outreach/mark-sent"
     assert client.post(url, json={}).status_code == 400
     assert client.post(url, json={"usernames": []}).status_code == 400
+    assert client.post(url, json={"usernames": [" "]}).status_code == 400
+    assert db.get_outreach_message(campaign_id, "alice")["status"] == "draft"
     assert client.post("/api/campaign/missing/outreach/mark-sent", json={"usernames": ["a"]}).status_code == 404
 
 
 def test_send_and_webhook_routes_are_gone(db, client):
-    _make_campaign(db)
-    assert client.post("/api/campaign/outreach-send/outreach/send", json={}).status_code in (404, 405)
+    campaign_id = _make_campaign(db)
+    _add_draft(db, campaign_id)
+    response = client.post(
+        "/api/campaign/outreach-send/outreach/send",
+        json={"usernames": ["alice"], "message_template": "Hi {creator}"},
+    )
+    assert response.status_code in (404, 405)
     assert client.post("/api/manychat/webhook", json={"subscriber_id": "x"}).status_code in (404, 405)
+    assert db.get_outreach_message(campaign_id, "alice")["status"] == "draft"

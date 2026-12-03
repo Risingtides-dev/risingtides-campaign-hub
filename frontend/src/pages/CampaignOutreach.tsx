@@ -35,6 +35,7 @@ import {
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
@@ -725,9 +726,9 @@ export default function CampaignOutreach() {
             <p className="text-sm text-rt-fg mb-4">
               Mark outreach to <strong>{totalToMark}</strong> creator{totalToMark !== 1 ? "s" : ""} as sent?
             </p>
-            <p className="text-xs text-rt-fg-tertiary mb-4">
-              The Hub does not send messages. This records that you already sent them outside the Hub.
-            </p>
+            <DialogDescription className="text-xs text-rt-fg-tertiary mb-4">
+              Use Copy message on each draft, then send it outside the Hub before confirming here.
+            </DialogDescription>
             <div className="flex gap-2 justify-end">
               <Button variant="outline" onClick={() => setShowSendConfirm(false)}>Cancel</Button>
               <Button onClick={handleMarkSent} disabled={markSent.isPending} className="bg-rt-magenta hover:bg-rt-magenta">
