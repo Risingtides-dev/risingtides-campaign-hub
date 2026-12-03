@@ -210,15 +210,34 @@ def cloudflare_send(message: dict, cfg: EmailConfig) -> dict:
     except requests.RequestException as exc:
         # e.g. a truncated response body after Cloudflare took the POST.
         raise SendUncertain(f"request error, outcome unknown: {exc}") from exc
+    status = resp.status_code
     try:
         body = resp.json()
     except ValueError:
-        body = {}
-    if resp.status_code >= 400 or not body.get("success"):
-        errors = body.get("errors") or []
-        detail = "; ".join(str(e.get("message") or e) for e in errors) or resp.text[:300]
-        raise SendFailed(f"HTTP {resp.status_code}: {detail}")
-    return body.get("result") or {}
+        body = None
+    if not isinstance(body, dict):
+        body = None
+
+    if body is not None and body.get("success") is True and status < 400:
+        result = body.get("result")
+        return result if isinstance(result, dict) else {}
+
+    errors = (body or {}).get("errors") or []
+    if not isinstance(errors, list):
+        errors = [errors]
+    detail = "; ".join(
+        str(e.get("message") or e) if isinstance(e, dict) else str(e) for e in errors
+    ) or (resp.text or "")[:300]
+    # Only a clear rejection proves nothing went out: a 4xx (other than a
+    # request timeout), or a readable body that says success is false. A 5xx,
+    # a 408, or a reply we can't read may come after Cloudflare took the
+    # message, so it keeps the claim and is never resent.
+    rejected = (400 <= status < 500 and status != 408) or (
+        status < 400 and body is not None and body.get("success") is False
+    )
+    if rejected:
+        raise SendFailed(f"HTTP {status}: {detail}")
+    raise SendUncertain(f"HTTP {status}, outcome unknown: {detail}")
 
 
 def _never_connected(exc: requests.ConnectionError) -> bool:

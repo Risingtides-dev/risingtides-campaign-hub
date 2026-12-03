@@ -267,6 +267,24 @@ def test_cloudflare_send_request_shape_and_errors(monkeypatch):
     with pytest.raises(tce.SendUncertain):
         tce.cloudflare_send(msg, _cfg())
 
+    class _BadJson(_Resp):
+        def json(self):
+            raise ValueError("Expecting value")
+
+    for resp, expected in [
+        (_BadJson(200, "{\"succ"), tce.SendUncertain),
+        (_Resp(200, {"result": {}}), tce.SendUncertain),
+        (_Resp(200, {"success": False, "errors": [{"message": "bad from"}]}), tce.SendFailed),
+        (_Resp(502, {"success": False, "errors": [{"message": "bad gateway"}]}), tce.SendUncertain),
+        (_BadJson(503, "Service Unavailable"), tce.SendUncertain),
+        (_Resp(408, {"success": False}), tce.SendUncertain),
+        (_Resp(429, {"success": False, "errors": [{"message": "rate limited"}]}), tce.SendFailed),
+        (_BadJson(400, "bad request"), tce.SendFailed),
+    ]:
+        monkeypatch.setattr(tce.requests, "post", lambda *a, _r=resp, **k: _r)
+        with pytest.raises(expected):
+            tce.cloudflare_send(msg, _cfg())
+
     def truncated(*a, **k):
         raise requests.exceptions.ChunkedEncodingError("Response ended prematurely")
 
