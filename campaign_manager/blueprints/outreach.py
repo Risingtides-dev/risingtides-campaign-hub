@@ -120,7 +120,7 @@ def _personalize(template, username, campaign, msg):
         .replace("{creator}", username)
         .replace("{artist}", campaign.get("artist", "") or "")
         .replace("{song}", campaign.get("song", "") or "")
-        .replace("{rate}", str(int(msg["rate_offered"])))
+        .replace("{rate}", f"{msg['rate_offered']:.2f}")
         .replace("{posts}", str(msg["posts_offered"]))
     )
 

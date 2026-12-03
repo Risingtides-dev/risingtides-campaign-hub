@@ -60,8 +60,44 @@ def test_mark_sent_records_message_and_makes_no_http_request(db, client, monkeyp
 
     message = db.get_outreach_message(campaign_id, "alice")
     assert message["status"] == "sent"
-    assert message["message_text"] == "Hey alice, Artist - Song: $50 for 1 post(s)"
+    assert message["message_text"] == "Hey alice, Artist - Song: $50.00 for 1 post(s)"
     assert message["sent_at"] != ""
+
+
+def test_mark_sent_personalizes_offered_total_to_cents(db, client, monkeypatch):
+    campaign_id = _make_campaign(db, slug="outreach-cents")
+    _add_draft(db, campaign_id)
+    db.update_outreach_message(campaign_id, "alice", {"rate_offered": 125.75})
+    calls = _forbid_http(monkeypatch)
+
+    response = client.post(
+        "/api/campaign/outreach-cents/outreach/mark-sent",
+        json={"usernames": ["alice"], "message_template": "${rate}"},
+    )
+
+    assert response.status_code == 200
+    message = db.get_outreach_message(campaign_id, "alice")
+    assert message["message_text"] == "$125.75"
+    assert message["rate_offered"] == 125.75
+    assert calls == []
+
+
+def test_mark_sent_personalizes_whole_dollar_total_with_cents(db, client, monkeypatch):
+    campaign_id = _make_campaign(db, slug="outreach-whole-dollar")
+    _add_draft(db, campaign_id)
+    db.update_outreach_message(campaign_id, "alice", {"rate_offered": 125.00})
+    calls = _forbid_http(monkeypatch)
+
+    response = client.post(
+        "/api/campaign/outreach-whole-dollar/outreach/mark-sent",
+        json={"usernames": ["alice"], "message_template": "${rate}"},
+    )
+
+    assert response.status_code == 200
+    message = db.get_outreach_message(campaign_id, "alice")
+    assert message["message_text"] == "$125.00"
+    assert message["rate_offered"] == 125.00
+    assert calls == []
 
 
 def test_mark_sent_only_touches_selected_drafts(db, client, monkeypatch):
