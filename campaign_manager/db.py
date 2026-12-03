@@ -5,6 +5,7 @@ Falls back to file-based storage if DATABASE_URL is not set.
 """
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -2187,6 +2188,99 @@ def _network_creator_username(username: str) -> str:
     return (username or "").strip().lstrip("@").lower()
 
 
+class NetworkInputError(ValueError):
+    """A network or outreach payload failed validation.
+
+    The message is fixed text that is safe to return to API callers; it never
+    echoes the rejected value.
+    """
+
+
+_MAX_POSTS = 2_147_483_647  # largest value the INTEGER columns can hold
+
+
+def _clean_handle(value) -> str:
+    """Return the normalized handle, or raise if it is not a nonempty string."""
+    if not isinstance(value, str):
+        raise NetworkInputError("username must be a nonempty string")
+    handle = _network_creator_username(value)
+    if not handle:
+        raise NetworkInputError("username must not be empty")
+    return handle
+
+
+def _clean_money(value) -> float:
+    """Finite, nonnegative number. Booleans and numeric strings are rejected."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise NetworkInputError("rate must be a finite number of zero or more")
+    try:
+        number = float(value)
+    except OverflowError:
+        raise NetworkInputError("rate must be a finite number of zero or more")
+    if not math.isfinite(number) or number < 0:
+        raise NetworkInputError("rate must be a finite number of zero or more")
+    return number
+
+
+def _clean_posts(value) -> int:
+    """Positive integer post count. Booleans, fractions and strings are rejected."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _MAX_POSTS:
+        raise NetworkInputError("posts must be a whole number of one or more")
+    return value
+
+
+def _clean_text(value, field: str) -> str:
+    if not isinstance(value, str):
+        raise NetworkInputError(f"{field} must be a string")
+    return value
+
+
+def _clean_platform(value) -> str:
+    platform = _clean_text(value, "platform").strip().lower()
+    if not platform:
+        raise NetworkInputError("platform must not be empty")
+    return platform
+
+
+def _clean_niches(value) -> list:
+    if not isinstance(value, list) or not all(isinstance(n, str) for n in value):
+        raise NetworkInputError("niches must be a list of strings")
+    return list(value)
+
+
+def _validate_network_fields(data, *, full: bool) -> Dict:
+    """Validate a network creator payload and return the values to store.
+
+    ``full`` fills defaults for absent fields (create); otherwise only the
+    fields present are returned (update). Unknown fields are ignored.
+    """
+    if not isinstance(data, dict):
+        raise NetworkInputError("request body must be an object")
+    cleaners = {
+        "username": _clean_handle,
+        "platform": _clean_platform,
+        "default_rate": _clean_money,
+        "default_posts": _clean_posts,
+        "paypal_email": lambda v: _clean_text(v, "paypal_email"),
+        "manychat_subscriber_id": lambda v: _clean_text(v, "manychat_subscriber_id"),
+        "niches": _clean_niches,
+        "notes": lambda v: _clean_text(v, "notes"),
+    }
+    defaults = {
+        "platform": "tiktok", "default_rate": 0.0, "default_posts": 1,
+        "paypal_email": "", "manychat_subscriber_id": "", "niches": [], "notes": "",
+    }
+    out = {}
+    for field, clean in cleaners.items():
+        if field in data:
+            out[field] = clean(data[field])
+        elif full:
+            if field == "username":
+                raise NetworkInputError("username is required")
+            out[field] = defaults[field]
+    return out
+
+
 def get_network_creator(username: str) -> Optional[Dict]:
     """Get a single network creator by username.
 
@@ -2201,19 +2295,13 @@ def get_network_creator(username: str) -> Optional[Dict]:
 
 
 def add_network_creator(data: Dict) -> Dict:
-    """Add a creator to the network. Returns the created record."""
+    """Add a creator to the network. Returns the created record.
+
+    Raises ``NetworkInputError`` before any write when the payload is invalid.
+    """
+    values = _validate_network_fields(data, full=True)
     with get_session() as s:
-        c = NetworkCreator(
-            username=data["username"].strip().lstrip("@").lower(),
-            platform=data.get("platform", "tiktok"),
-            default_rate=float(data.get("default_rate", 0)),
-            default_posts=int(data.get("default_posts", 1)),
-            paypal_email=data.get("paypal_email", ""),
-            manychat_subscriber_id=data.get("manychat_subscriber_id", ""),
-            niches=data.get("niches", []),
-            notes=data.get("notes", ""),
-            added_at=datetime.now(),
-        )
+        c = NetworkCreator(**values, added_at=datetime.now())
         s.add(c)
         s.commit()
         s.refresh(c)
@@ -2221,16 +2309,19 @@ def add_network_creator(data: Dict) -> Dict:
 
 
 def update_network_creator(username: str, data: Dict) -> Optional[Dict]:
-    """Update a network creator's fields."""
+    """Update a network creator's fields.
+
+    Raises ``NetworkInputError`` before any write when the payload is invalid.
+    """
+    values = _validate_network_fields(data, full=False)
     with get_session() as s:
         c = s.query(NetworkCreator).filter(
             func.lower(NetworkCreator.username) == _network_creator_username(username)
         ).first()
         if not c:
             return None
-        for key, val in data.items():
-            if hasattr(c, key) and key not in ("id", "added_at"):
-                setattr(c, key, val)
+        for key, val in values.items():
+            setattr(c, key, val)
         s.commit()
         s.refresh(c)
         return c.to_dict()
@@ -2266,11 +2357,31 @@ def get_outreach_message(campaign_id: int, username: str) -> Optional[Dict]:
 
 
 def add_outreach_messages(campaign_id: int, creators: List[Dict]) -> List[Dict]:
-    """Add draft outreach messages for a list of creators."""
+    """Add draft outreach messages for a list of creators.
+
+    The whole batch is validated before anything is written, so one bad entry
+    rejects the batch with ``NetworkInputError`` and stores nothing.
+    """
+    if not isinstance(creators, list):
+        raise NetworkInputError("creators must be a list")
+    cleaned = []
+    for cr in creators:
+        if not isinstance(cr, dict):
+            raise NetworkInputError("each creator must be an object")
+        cleaned.append({
+            "username": _clean_handle(cr.get("username")),
+            "platform": (
+                "tiktok" if cr.get("platform") is None or cr["platform"] == "" or (
+                    isinstance(cr["platform"], str) and not cr["platform"].strip())
+                else _clean_platform(cr["platform"])
+            ),
+            "rate": _clean_money(cr["rate"]) if "rate" in cr else 0.0,
+            "posts": _clean_posts(cr["posts"]) if "posts" in cr else 1,
+        })
     added = []
     with get_session() as s:
-        for cr in creators:
-            username = cr["username"].strip().lstrip("@").lower()
+        for cr in cleaned:
+            username = cr["username"]
             existing = s.query(OutreachMessage).filter_by(
                 campaign_id=campaign_id, username=username
             ).first()
@@ -2279,9 +2390,9 @@ def add_outreach_messages(campaign_id: int, creators: List[Dict]) -> List[Dict]:
             m = OutreachMessage(
                 campaign_id=campaign_id,
                 username=username,
-                platform=str(cr.get("platform") or "tiktok").strip().lower() or "tiktok",
-                rate_offered=float(cr.get("rate", 0)),
-                posts_offered=int(cr.get("posts", 1)),
+                platform=cr["platform"],
+                rate_offered=cr["rate"],
+                posts_offered=cr["posts"],
                 status="draft",
             )
             s.add(m)

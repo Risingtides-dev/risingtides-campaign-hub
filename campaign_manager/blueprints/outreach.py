@@ -23,23 +23,26 @@ def list_network():
 @outreach_bp.route("/api/network", methods=["POST"])
 def add_to_network():
     """Add a creator to the network."""
-    data = request.get_json(force=True)
-    if not data.get("username"):
-        return jsonify({"error": "username is required"}), 400
+    data = request.get_json(force=True, silent=True)
     try:
         creator = db.add_network_creator(data)
         return jsonify({"ok": True, "creator": creator})
+    except db.NetworkInputError as e:
+        return jsonify({"error": str(e)}), 400
     except Exception as e:
         if "unique" in str(e).lower() or "duplicate" in str(e).lower():
-            return jsonify({"error": f"@{data['username']} is already in the network"}), 409
+            return jsonify({"error": f"@{data['username'].strip().lstrip('@')} is already in the network"}), 409
         raise
 
 
 @outreach_bp.route("/api/network/<username>", methods=["PUT"])
 def edit_network_creator(username):
     """Edit a network creator."""
-    data = request.get_json(force=True)
-    result = db.update_network_creator(username, data)
+    data = request.get_json(force=True, silent=True)
+    try:
+        result = db.update_network_creator(username, data)
+    except db.NetworkInputError as e:
+        return jsonify({"error": str(e)}), 400
     if not result:
         return jsonify({"error": "Creator not found"}), 404
     return jsonify({"ok": True, "creator": result})
@@ -88,9 +91,12 @@ def add_to_outreach(slug):
     if not campaign_id:
         return jsonify({"error": "Campaign not found"}), 404
 
-    data = request.get_json(force=True)
-    creators = data if isinstance(data, list) else data.get("creators", [])
-    added = db.add_outreach_messages(campaign_id, creators)
+    data = request.get_json(force=True, silent=True)
+    creators = data.get("creators") if isinstance(data, dict) else data
+    try:
+        added = db.add_outreach_messages(campaign_id, creators)
+    except db.NetworkInputError as e:
+        return jsonify({"error": str(e)}), 400
     return jsonify({"ok": True, "added": len(added), "messages": added})
 
 
