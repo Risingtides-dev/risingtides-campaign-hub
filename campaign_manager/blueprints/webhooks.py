@@ -1,4 +1,6 @@
 """Webhook endpoints for external integrations."""
+import hmac
+import os
 from datetime import datetime
 
 from flask import Blueprint, jsonify, request
@@ -7,6 +9,21 @@ from campaign_manager import db as _db
 from campaign_manager.utils.helpers import slugify, extract_sound_id
 
 webhooks_bp = Blueprint("webhooks", __name__, url_prefix="/api/webhooks")
+
+
+def _notion_webhook_denied():
+    """Return a denial response tuple if the Notion webhook secret check fails.
+
+    Returns (response, status_code) when the request should be rejected,
+    or None when it should proceed.
+    """
+    secret = (os.environ.get("NOTION_WEBHOOK_SECRET") or "").strip()
+    if len(secret) < 32:
+        return jsonify({"error": "Notion webhook not configured", "code": "notion_webhook_unconfigured"}), 503
+    caller = request.headers.get("X-Notion-Webhook-Secret", "")
+    if not hmac.compare_digest(secret.encode(), caller.encode()):
+        return jsonify({"error": "Unauthorized", "code": "unauthorized"}), 401
+    return None
 
 
 @webhooks_bp.post("/slack/sounds")
@@ -37,6 +54,10 @@ def notion_webhook():
     This endpoint receives pre-extracted campaign data and creates a new campaign.
     The caller is responsible for extracting fields from Notion's API format.
     """
+    denial = _notion_webhook_denied()
+    if denial is not None:
+        return denial
+
     data = request.get_json()
     if not data:
         return jsonify({"error": "JSON body required"}), 400

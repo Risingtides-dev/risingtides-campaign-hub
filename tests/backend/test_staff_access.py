@@ -149,14 +149,18 @@ def test_sessions_expire(staff_app, monkeypatch):
     assert client.get("/api/campaigns", base_url=HUB).status_code == 401
 
 
-def test_browser_writes_require_same_https_origin(staff_app):
+def test_browser_writes_require_same_https_origin(staff_app, monkeypatch):
+    _secret = "z" * 32
+    monkeypatch.setenv("NOTION_WEBHOOK_SECRET", _secret)
     client = staff_app.test_client()
     assert sign_in(client).status_code == 200
     for origin_header in (None, "https://other.example.test", "null"):
         headers = {} if origin_header is None else {"Origin": origin_header}
         denied = client.post("/api/webhooks/notion", headers=headers, json={}, base_url=HUB)
         assert denied.status_code == 403
-    accepted = client.post("/api/webhooks/notion", headers={"Origin": HUB}, json={}, base_url=HUB)
+    accepted = client.post("/api/webhooks/notion",
+                           headers={"Origin": HUB, "X-Notion-Webhook-Secret": _secret},
+                           json={}, base_url=HUB)
     assert accepted.status_code == 400
 
 

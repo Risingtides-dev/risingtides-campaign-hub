@@ -1,6 +1,7 @@
 """Integration tests for the /api/webhooks endpoints."""
 from __future__ import annotations
 
+import os
 from unittest.mock import patch
 
 import pytest
@@ -8,14 +9,23 @@ import pytest
 
 pytestmark = pytest.mark.integration
 
+_FAKE_SECRET = "a" * 32
+_NOTION_HEADER = {"X-Notion-Webhook-Secret": _FAKE_SECRET}
+
+
+@pytest.fixture(autouse=True)
+def _set_notion_webhook_secret(monkeypatch):
+    monkeypatch.setenv("NOTION_WEBHOOK_SECRET", _FAKE_SECRET)
+
 
 class TestNotionWebhook:
     def test_rejects_missing_body(self, client):
-        resp = client.post("/api/webhooks/notion", data="", content_type="application/json")
+        resp = client.post("/api/webhooks/notion", data="", content_type="application/json",
+                           headers=_NOTION_HEADER)
         assert resp.status_code == 400
 
     def test_requires_artist_or_song(self, client):
-        resp = client.post("/api/webhooks/notion", json={})
+        resp = client.post("/api/webhooks/notion", json={}, headers=_NOTION_HEADER)
         assert resp.status_code == 400
 
     def test_creates_campaign_from_artist_and_song(self, client, db):
@@ -27,6 +37,7 @@ class TestNotionWebhook:
                 "budget": "2500",
                 "tiktok_sound_link": "https://www.tiktok.com/music/X-1234567890",
             },
+            headers=_NOTION_HEADER,
         )
         assert resp.status_code == 201
         body = resp.get_json()
@@ -42,14 +53,15 @@ class TestNotionWebhook:
         resp = client.post(
             "/api/webhooks/notion",
             json={"title": "Custom Title", "artist": "A", "song": "B"},
+            headers=_NOTION_HEADER,
         )
         assert resp.status_code == 201
         assert db.get_campaign(resp.get_json()["slug"])["title"] == "Custom Title"
 
     def test_409_for_duplicate_slug(self, client):
         body = {"artist": "X", "song": "Y"}
-        client.post("/api/webhooks/notion", json=body)
-        resp = client.post("/api/webhooks/notion", json=body)
+        client.post("/api/webhooks/notion", json=body, headers=_NOTION_HEADER)
+        resp = client.post("/api/webhooks/notion", json=body, headers=_NOTION_HEADER)
         assert resp.status_code == 409
 
     def test_rejects_duplicate_official_sound_url(self, client):
@@ -57,11 +69,11 @@ class TestNotionWebhook:
             "artist": "A", "song": "One",
             "tiktok_sound_link": "https://www.tiktok.com/music/shared-1234567890123456789",
         }
-        assert client.post("/api/webhooks/notion", json=body).status_code == 201
+        assert client.post("/api/webhooks/notion", json=body, headers=_NOTION_HEADER).status_code == 201
         duplicate = client.post("/api/webhooks/notion", json={
             **body, "artist": "B", "song": "Two",
             "tiktok_sound_link": "HTTPS://WWW.TIKTOK.COM:443/music/shared-1234567890123456789#share",
-        })
+        }, headers=_NOTION_HEADER)
         assert duplicate.status_code == 409
         assert duplicate.get_json()["code"] == "duplicate"
 
@@ -76,7 +88,7 @@ class TestNotionWebhook:
         response = client.post("/api/webhooks/notion", json={
             "artist": "Concurrent", "song": "Track",
             "tiktok_sound_link": "https://www.tiktok.com/music/track-1234567890123456789",
-        })
+        }, headers=_NOTION_HEADER)
 
         assert response.status_code == 409
         assert response.get_json()["code"] == "conflict"
