@@ -5,10 +5,12 @@ from datetime import datetime
 from flask import Blueprint, jsonify, request
 
 from campaign_manager import db
+from campaign_manager.utils.hub_auth import guard_mutating_methods
 
 log = logging.getLogger(__name__)
 
 outreach_bp = Blueprint("outreach", __name__)
+outreach_bp.before_request(guard_mutating_methods)
 
 
 # ── Network CRUD ─────────────────────────────────────────────────────
