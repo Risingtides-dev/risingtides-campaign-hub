@@ -12,7 +12,7 @@ cat > "$TMP/secrets.env" <<S
 RAILWAY_TOKEN=fake-railway-token
 GITHUB_TOKEN=fake-github-token
 S
-WATCH="[{\"env\":\"e1\"},{\"env\":\"e2\",\"health\":{\"lab\":\"$M/health/lab\"}}]"
+WATCH="[{\"env\":\"e1\"},{\"env\":\"e2\",\"health\":{\"lab\":\"$M/health/lab\"}},{\"env\":\"e3\"}]"
 fails=0
 ok()   { echo "PASS $1"; }
 bad()  { echo "FAIL $1"; fails=$((fails+1)); }
@@ -101,6 +101,29 @@ expect "no actions while paused"            "$(calls_since "$n")" '[]'
 
 echo "== secrets never logged"
 grep -q -e fake-railway-token -e fake-github-token "$TMP/dev.log" && bad "a token appeared in the Worker log" || ok "no token in the Worker log"
+
+echo "== truncation guard: cut-off page keeps incident open; full view closes it"
+# Open a fixture incident in e3 using its fresh try history (untouched by earlier tests).
+set_ '{"services":{"pg3":{"latest":null,"active":[]},"app3":{"latest":null,"active":[]}}}'
+n=$(ncalls); tick
+expect "fixture incident: pg3 restored first (db-first order)" "$(calls_since "$n")" '[["redeploy","pg3-old"]]'
+issues_before=$(L | jq '.issues|length')
+# Activate truncation: e3's serviceInstances list now reports hasNextPage:true and hides Postgres3.
+# The watchdog sees app3 (down) but not pg3, and the view is marked truncated.
+set_ '{"truncatedEnvs":["e3"]}'
+n=$(ncalls); tick
+expect "no actions on a truncated view"  "$(calls_since "$n")" '[]'
+expect "incident stays open (not falsely closed)" "$(L | jq '.issues|last|.state')" open
+# Restore full view but leave services down; verify the watchdog resumes recovery.
+set_ '{"truncatedEnvs":[]}'
+set_ '{"services":{"pg3":{"latest":"SUCCESS","active":[["pg3-new","SUCCESS"]]}}}'
+n=$(ncalls); tick
+expect "app3 revived once full view is back" "$(calls_since "$n")" '[["redeploy","app3-old"]]'
+# Mark everything healthy; the incident opened for e3 should now close.
+set_ '{"services":{"app3":{"latest":"SUCCESS","active":[["app3-new","SUCCESS"]]}}}'
+n=$(ncalls); tick
+expect "no actions after recovery"  "$(calls_since "$n")" '[]'
+expect "incident closed after full healthy view" "$(L | jq '.issues|last|.state')" closed
 
 echo
 [ "$fails" -eq 0 ] && echo "ALL PASS" || { echo "$fails FAILED"; tail -40 "$TMP/dev.log"; exit 1; }

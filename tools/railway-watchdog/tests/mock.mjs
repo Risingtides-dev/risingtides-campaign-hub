@@ -13,13 +13,21 @@ const world = {
   envs: {
     e1: { project: "campaign-hub", name: "production" },
     e2: { project: "content-lab", name: "production" },
+    // e3: used only by the truncation fixture tests (clean try history)
+    e3: { project: "extra-project", name: "production" },
   },
   services: {
     pg: { env: "e1", name: "Postgres", image: true, cron: false, latest: "SUCCESS", active: [["pg-live", "SUCCESS"]], deployments: [["pg-old", "REMOVED"]] },
     app: { env: "e1", name: "app", image: false, cron: false, latest: "SUCCESS", active: [["app-live", "SUCCESS"]], deployments: [["f3", "FAILED"], ["f2", "FAILED"], ["app-old", "REMOVED"]] },
     bk: { env: "e1", name: "Backup CRON", image: false, cron: true, latest: "SUCCESS", active: [], deployments: [["bk-old", "REMOVED"]] },
     lab: { env: "e2", name: "lab", image: false, cron: false, latest: "SUCCESS", active: [["lab-live", "SUCCESS"]], deployments: [["lab-old", "REMOVED"]] },
+    // e3 services: app3 first, pg3 second so truncation hides the database
+    app3: { env: "e3", name: "app3", image: false, cron: false, latest: "SUCCESS", active: [["app3-live", "SUCCESS"]], deployments: [["app3-old", "REMOVED"]] },
+    pg3: { env: "e3", name: "Postgres3", image: true, cron: false, latest: "SUCCESS", active: [["pg3-live", "SUCCESS"]], deployments: [["pg3-old", "REMOVED"]] },
   },
+  // env ids whose serviceInstances list should appear truncated (hasNextPage:true, only first
+  // service returned).  Set via POST /__set {"truncatedEnvs": ["e3"]} to simulate a cut-off page.
+  truncatedEnvs: [],
 };
 const log = { calls: [], issues: [], comments: [], authFails: 0 };
 let nextIssue = 1;
@@ -38,7 +46,7 @@ const send = (res, code, obj) => {
 function projects() {
   const byProject = {};
   for (const [envId, e] of Object.entries(world.envs)) {
-    const sis = Object.entries(world.services)
+    const allSis = Object.entries(world.services)
       .filter(([, s]) => s.env === envId)
       .map(([id, s]) => ({
         node: {
@@ -50,11 +58,24 @@ function projects() {
           activeDeployments: s.active.map(([id, status]) => ({ id, status })),
         },
       }));
-    (byProject[e.project] ||= []).push({ node: { id: envId, name: e.name, serviceInstances: { edges: sis } } });
+    // When truncatedEnvs includes this env, return only the first service and signal hasNextPage.
+    const truncate = world.truncatedEnvs.includes(envId);
+    const edges = truncate ? allSis.slice(0, 1) : allSis;
+    const siPageInfo = { hasNextPage: truncate };
+    (byProject[e.project] ||= []).push({
+      node: {
+        id: envId,
+        name: e.name,
+        serviceInstances: { pageInfo: siPageInfo, edges },
+      },
+    });
   }
   return {
     projects: {
-      edges: Object.entries(byProject).map(([name, envs]) => ({ node: { name, environments: { edges: envs } } })),
+      pageInfo: { hasNextPage: false, endCursor: null },
+      edges: Object.entries(byProject).map(([name, envs]) => ({
+        node: { name, environments: { pageInfo: { hasNextPage: false }, edges: envs } },
+      })),
     },
   };
 }
@@ -97,6 +118,7 @@ http
     if (p === "/__set") {
       for (const [k, v] of Object.entries(json)) {
         if (k === "services") for (const [id, s] of Object.entries(v)) Object.assign(world.services[id], s);
+        else if (k === "truncatedEnvs") world.truncatedEnvs = v;
         else world[k] = v;
       }
       return send(res, 200, { ok: true });
