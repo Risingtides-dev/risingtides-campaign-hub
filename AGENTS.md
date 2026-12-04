@@ -9,6 +9,7 @@ Campaign CRM integration, campaign delivery reporting, and creator operations.
 - `campaign_manager/` owns the API and scheduled backend work.
 - `frontend/` owns the web interface.
 - `tests/backend/` owns backend verification.
+- `tools/railway-watchdog/` — Cloudflare Worker that monitors and auto-revives Railway services. Currently off (not deployed). Eric must approve any source merge, deployment, and enablement. See `tools/railway-watchdog/AGENTS.md` for rollout holds.
 
 ## Local Contracts
 

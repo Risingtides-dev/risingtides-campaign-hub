@@ -9,6 +9,8 @@ const world = {
   billing: { over: false, usage: 12.5, hard: 100 },
   failIds: [],
   health: {},
+  // Set to true to make /graphql return 503 (simulates Railway API being unreachable).
+  failRailway: false,
   // env id -> project/env names and services
   envs: {
     e1: { project: "campaign-hub", name: "production" },
@@ -111,6 +113,7 @@ http
         log.authFails++;
         return send(res, 401, { errors: [{ message: "Not Authorized" }] });
       }
+      if (world.failRailway) return send(res, 503, { errors: [{ message: "mock: Railway unavailable" }] });
       return send(res, 200, graphql(json.query));
     }
     // GitHub issues API

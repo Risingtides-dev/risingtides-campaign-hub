@@ -67,6 +67,19 @@ wrangler kv key delete paused --binding WATCHDOG --remote     # resume
 
 Or add the service to `skip` in `WATCH` for good.
 
+**Fail-closed:** the watchdog reads the `paused` KV key every tick. If the read fails (network
+error, KV unavailable), it treats the error the same as a nonblank value and skips recovery for
+that tick. A blank or absent value permits normal checks. This prevents a flaky KV read from
+accidentally re-enabling recovery during maintenance. While paused, the watchdog still drains
+queued alerts and closes an open incident if all services come back up on their own.
+
+## Railway read-failure alerts
+
+If the watchdog cannot reach the Railway API (or cannot parse its `WORKSPACE_ID` / `WATCH`
+configuration) for 5 ticks in a row, it posts one alert and keeps retrying. The streak resets
+the moment a successful read comes through. The missing-`RAILWAY_TOKEN` path is excluded from
+the count — a watchdog that hasn't been given a token yet is silent.
+
 ## Watch it
 
 ```sh

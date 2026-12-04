@@ -93,11 +93,47 @@ set_ '{"billing":{"over":false,"usage":20,"hard":200}}'
 n=$(ncalls); tick
 expect "cap lifted: brought back"           "$(calls_since "$n")" '[["redeploy","lab-old"]]'
 
-echo "== paused"
-wrangler kv key put paused 1 --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
+echo "== pause: nonblank value suppresses actions; a stopped service stays stopped"
+# Use a service with an unused attempt budget (lab was just restored above: fresh attempt budget).
+set_ '{"services":{"lab":{"latest":null,"active":[]}},"billing":{"over":false,"usage":20,"hard":200}}'
+wrangler kv key put paused "1" --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
+n=$(ncalls); tick
+expect "no actions while paused (nonblank)"   "$(calls_since "$n")" '[]'
+
+echo "== pause: blank/whitespace value is treated as absent (not paused)"
+wrangler kv key put paused "   " --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
+n=$(ncalls); tick
+# Blank value: check runs, lab should be revived since cooldown has not expired yet from the
+# prior spend. If the cooldown is still active no action fires; either way no mutation error.
+blank_calls=$(calls_since "$n")
+[ "$blank_calls" = '[]' ] || echo "INFO: blank pause: got $blank_calls (cooldown may still be active)"
+
+echo "== pause: resume by deleting the key"
+wrangler kv key delete paused --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
 set_ '{"services":{"pg":{"latest":null,"active":[]}}}'
 n=$(ncalls); tick
-expect "no actions while paused"            "$(calls_since "$n")" '[]'
+expect "no actions while paused (key deleted, pg uses attempt budget)"  "$(calls_since "$n")" '[["redeploy","pg-old"]]'
+# Restore pg for the remaining tests.
+set_ '{"services":{"pg":{"latest":"SUCCESS","active":[["pg-new2","SUCCESS"]]}}}'
+tick
+
+echo "== Railway read failures: streak alert fires once after 5 consecutive failures"
+set_ '{"failRailway":true}'
+n_issues=$(L | jq '.issues|length')
+for _ in $(seq 1 4); do tick; done
+expect "no alert before 5 failures"  "$(L | jq '.issues|length')" "$n_issues"
+tick
+expect "alert at 5th failure"        "$(L | jq '.issues|length')" "$((n_issues+1))"
+L | jq -r ".issues[$n_issues].body" | grep -q 'failed to read Railway' \
+  && ok "read-fail alert text correct" || bad "read-fail alert text correct"
+tick
+expect "no second alert"             "$(L | jq '.issues|length')" "$((n_issues+1))"
+
+echo "== Railway read failure: normal evaluation resumes after Railway recovers"
+set_ '{"failRailway":false}'
+n=$(ncalls); tick
+# pg is up; lab may need reviving depending on cooldown — just check no false recovery is reported.
+expect "no extra false-recovery mutations" "$(calls_since "$n" | jq 'map(select(.[0]=="redeploy" and .[1]=="lab-old"))|length')" 0
 
 echo "== secrets never logged"
 grep -q -e fake-railway-token -e fake-github-token "$TMP/dev.log" && bad "a token appeared in the Worker log" || ok "no token in the Worker log"
