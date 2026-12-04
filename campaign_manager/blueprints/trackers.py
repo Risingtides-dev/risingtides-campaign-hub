@@ -7,7 +7,9 @@ Trackers themselves live in TidesTracker (Supabase). This blueprint:
 """
 from __future__ import annotations
 
+import hmac
 import logging
+import os
 import re
 
 from flask import Blueprint, current_app, jsonify, request
@@ -16,18 +18,31 @@ _log = logging.getLogger(__name__)
 
 from campaign_manager import db as _db
 from campaign_manager.services.tidestracker import (
+    TidesTrackerError,
     create_tracker_campaign,
     list_tracker_campaigns,
+    set_tracker_display_name,
     tracker_url_for,
-    TidesTrackerError,
 )
 
 trackers_bp = Blueprint("trackers", __name__)
+
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _require_db():
     if not _db.is_active():
         return jsonify({"error": "Database not configured. Trackers require Postgres."}), 503
+    return None
+
+
+def _check_write_key():
+    key = (os.environ.get("HUB_WRITE_KEY") or "").strip()
+    if not key:
+        return jsonify({"error": "tracker rename not configured", "code": "rename_unconfigured"}), 503
+    supplied = request.headers.get("X-Hub-Write-Key", "")
+    if not hmac.compare_digest(supplied.encode("utf-8", errors="replace"), key.encode()):
+        return jsonify({"error": "X-Hub-Write-Key required", "code": "unauthorized"}), 401
     return None
 
 
@@ -276,13 +291,61 @@ def create_tracker():
 
 @trackers_bp.patch("/api/trackers/<tracker_id>")
 def update_tracker(tracker_id: str):
-    """Update local-only fields for a tracker (group_id, display name)."""
+    """Update local-only fields for a tracker (group_id, display name).
+
+    Renaming requires the server-only HUB_WRITE_KEY in X-Hub-Write-Key and
+    must not be mixed with group_id or campaign_slug changes.  The name is
+    written to TidesTracker via a CAS PATCH and confirmed by an authenticated
+    GET before the local cache is updated.  Browser rename remains unavailable.
+    """
     err = _require_db()
     if err:
         return err
     data = request.get_json(silent=True) or {}
     touched = False
     response: dict = {"ok": True, "id": tracker_id}
+
+    has_name = "name" in data
+    has_other = "group_id" in data or "campaign_slug" in data
+
+    if has_name:
+        if has_other:
+            return jsonify({"error": "name must not be combined with group_id or campaign_slug"}), 400
+        auth_err = _check_write_key()
+        if auth_err:
+            return auth_err
+
+        name_raw = data["name"]
+        if name_raw is None or (isinstance(name_raw, str) and not name_raw.strip()):
+            target_name: str | None = None
+        elif not isinstance(name_raw, str):
+            return jsonify({"error": "name must be a string or null"}), 400
+        elif len(name_raw.strip()) > 255:
+            return jsonify({"error": "name must be at most 255 characters"}), 400
+        elif _CTRL_RE.search(name_raw):
+            return jsonify({"error": "name contains control characters"}), 400
+        else:
+            target_name = name_raw.strip()
+
+        try:
+            confirmed = set_tracker_display_name(tracker_id, target_name)
+        except TidesTrackerError as e:
+            return jsonify({"error": str(e)}), e.status_code
+
+        confirmed_id = confirmed["uuid"]
+        cache_value = target_name if target_name is not None else confirmed["canonical_name"]
+        try:
+            _db.set_tracker_name(confirmed_id, cache_value)
+        except Exception as exc:
+            _log.error("tracker rename cache write failed for %s: %s", confirmed_id, exc)
+            return jsonify({
+                "error": "upstream rename succeeded but local cache write failed",
+                "code": "cache_write_failed",
+            }), 503
+
+        response["id"] = confirmed_id
+        response["name"] = confirmed["effective_name"]
+        return jsonify(response)
 
     if "group_id" in data:
         gid_raw = data["group_id"]
@@ -296,16 +359,6 @@ def update_tracker(tracker_id: str):
                 return jsonify({"error": "group_id must be an integer or null"}), 400
             _db.set_tracker_assignment(tracker_id, gid)
             response["group_id"] = gid
-        touched = True
-
-    if "name" in data:
-        name_raw = data["name"]
-        if name_raw is None or (isinstance(name_raw, str) and not name_raw.strip()):
-            _db.set_tracker_name(tracker_id, None)
-            response["name"] = None
-        else:
-            _db.set_tracker_name(tracker_id, str(name_raw))
-            response["name"] = str(name_raw).strip()
         touched = True
 
     if "campaign_slug" in data:

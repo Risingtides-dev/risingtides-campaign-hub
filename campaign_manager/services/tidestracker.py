@@ -319,6 +319,96 @@ def tracker_status_for(completion_status: str) -> str:
     )
 
 
+def _campaign_detail(tracker_id: str) -> dict:
+    """GET /campaigns/<uuid> and validate the response.
+
+    Returns {uuid, canonical_name, display_name_override, effective_name, revision}.
+    Raises TidesTrackerError on bad input, HTTP error, redirect, or validation failure.
+    """
+    tid = (tracker_id or "").strip()
+    try:
+        from uuid import UUID as _UUID
+        canonical_id = str(_UUID(tid)).lower()
+    except (ValueError, AttributeError):
+        raise TidesTrackerError(f"invalid tracker UUID: {tid!r}", status_code=400)
+
+    api, key, _base = _config()
+    try:
+        resp = _requests.get(f"{api}/campaigns/{canonical_id}",
+                             headers={"x-service-key": key}, timeout=15,
+                             allow_redirects=False)
+        if resp.is_redirect:
+            raise TidesTrackerError("unexpected redirect from tracker API", status_code=502)
+        resp.raise_for_status()
+        c = (resp.json().get("campaign") or resp.json() or {})
+    except TidesTrackerError:
+        raise
+    except _requests.RequestException as e:
+        raise TidesTrackerError(f"tracker detail failed: {e}", status_code=502)
+
+    if (c.get("id") or "").strip().lower() != canonical_id:
+        raise TidesTrackerError("tracker API: UUID mismatch", status_code=502)
+    canonical_name = (c.get("name") or "").strip()
+    if not canonical_name:
+        raise TidesTrackerError("tracker API: blank canonical name", status_code=502)
+    raw_ov = c.get("display_name_override")
+    override = (str(raw_ov).strip() or None) if raw_ov is not None else None
+    try:
+        revision = int(c.get("revision"))  # type: ignore[arg-type]
+        if revision < 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise TidesTrackerError("tracker API: invalid revision", status_code=502)
+    return {"uuid": canonical_id, "canonical_name": canonical_name,
+            "display_name_override": override,
+            "effective_name": override or canonical_name, "revision": revision}
+
+
+def set_tracker_display_name(tracker_id: str, name: Optional[str]) -> dict:
+    """Set or clear display_name_override via CAS PATCH + confirm GET.
+
+    Returns the confirmed state dict. Raises TidesTrackerError(409) on conflict.
+    Never replays the PATCH; ambiguous outcomes are reconciled and fail closed.
+    """
+    before = _campaign_detail(tracker_id)
+    canonical_id = before["uuid"]
+    target: Optional[str] = (name or "").strip() or None
+    if target == before["display_name_override"]:
+        return before
+
+    api, key, _base = _config()
+    ambiguous = False
+    try:
+        resp = _requests.patch(
+            f"{api}/campaigns/{canonical_id}",
+            json={"display_name_override": target, "expected_revision": before["revision"]},
+            headers={"Content-Type": "application/json", "x-service-key": key},
+            timeout=15, allow_redirects=False,
+        )
+        if resp.is_redirect:
+            raise TidesTrackerError("unexpected redirect on PATCH", status_code=502)
+        if resp.status_code == 409:
+            raise TidesTrackerError("tracker rename conflict", status_code=409)
+        ambiguous = resp.status_code >= 500
+        if not ambiguous:
+            resp.raise_for_status()
+    except TidesTrackerError:
+        raise
+    except _requests.Timeout:
+        ambiguous = True
+    except _requests.RequestException as e:
+        raise TidesTrackerError(f"tracker PATCH failed: {e}", status_code=502)
+
+    after = _campaign_detail(canonical_id)
+    if ambiguous and after["display_name_override"] != target:
+        raise TidesTrackerError("tracker rename: ambiguous outcome unconfirmed", status_code=502)
+    if after["revision"] <= before["revision"]:
+        raise TidesTrackerError("tracker rename: revision did not advance", status_code=502)
+    if after["effective_name"] != (target or after["canonical_name"]):
+        raise TidesTrackerError("tracker rename: effective name mismatch", status_code=502)
+    return after
+
+
 def set_tracker_status(tracker_id: str, status: Optional[str]) -> bool:
     """PATCH a tracker's delivery status. Returns True when it landed.
 
