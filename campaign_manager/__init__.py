@@ -210,4 +210,13 @@ def create_app(config=None):
     from campaign_manager.utils import staff_access
     staff_access.install(app)
 
+    # App-wide auth gate (security-fix-1112): registered AFTER staff_access so
+    # that staff auth's before_request hook fires first — this preserves staff
+    # auth's 401 shape (X-Hub-Auth: sign-in) for unauthenticated browser
+    # requests to ALWAYS_KEYED reads. staff_auth.* endpoints are also listed in
+    # SELF_AUTHENTICATED_PREFIXES so the gate never blocks login/logout.
+    # Every POST/PUT/PATCH/DELETE (outside exempt prefixes) needs X-Hub-Write-Key.
+    from campaign_manager.utils import hub_auth
+    hub_auth.install_write_gate(app)
+
     return app
