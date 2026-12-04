@@ -2401,6 +2401,42 @@ def add_outreach_messages(campaign_id: int, creators: List[Dict]) -> List[Dict]:
         return [m.to_dict() for m in added]
 
 
+def claim_outreach_delivery(campaign_id: int, username: str, message_text: str) -> bool:
+    """Atomically claim a draft for delivery.
+
+    Moves status draft→sending, stores message_text, and commits BEFORE any
+    outbound HTTP call. Returns False when the row is not in draft state so
+    concurrent callers safely race; the one that commits zero rows must skip.
+    """
+    with get_session() as s:
+        count = (
+            s.query(OutreachMessage)
+            .filter_by(campaign_id=campaign_id, username=username.lower(), status="draft")
+            .update({"status": "sending", "message_text": message_text}, synchronize_session=False)
+        )
+        s.commit()
+        return count > 0
+
+
+def finish_outreach_delivery(campaign_id: int, username: str, confirmed: bool) -> None:
+    """Record the outcome of a delivery attempt.
+
+    Confirmed success: sending→sent (stamps sent_at).
+    Any other outcome: sending→unknown.
+    Unknown and sending rows are never automatically retried or returned to draft.
+    """
+    with get_session() as s:
+        if confirmed:
+            s.query(OutreachMessage).filter_by(
+                campaign_id=campaign_id, username=username.lower(), status="sending"
+            ).update({"status": "sent", "sent_at": datetime.now()}, synchronize_session=False)
+        else:
+            s.query(OutreachMessage).filter_by(
+                campaign_id=campaign_id, username=username.lower(), status="sending"
+            ).update({"status": "unknown"}, synchronize_session=False)
+        s.commit()
+
+
 def remove_outreach_message(campaign_id: int, username: str) -> bool:
     """Remove a draft outreach message."""
     with get_session() as s:
