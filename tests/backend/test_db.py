@@ -148,6 +148,39 @@ class TestCampaignCrud:
         assert db.campaign_exists("a")
         assert db.campaign_exists("b")
 
+    def test_create_only_refuses_existing_slug(self, db):
+        _make_campaign(db, slug="taken")
+        result = db.save_campaign("taken", {"title": "New"}, create_only=True)
+        assert result == "exists"
+        # Original title untouched
+        assert db.get_campaign("taken")["title"] == "My Campaign"
+
+    def test_create_only_creates_when_slug_is_new(self, db):
+        result = db.save_campaign("fresh", {"title": "Fresh"}, create_only=True)
+        assert result is None
+        assert db.campaign_exists("fresh")
+
+    def test_create_only_refuses_already_linked_notion_page_id(self, db):
+        _make_campaign(db, slug="linked", notion_page_id="page-abc")
+        # Same page_id under a different slug
+        result = db.save_campaign(
+            "new_slug", {"title": "New", "notion_page_id": "page-abc"}, create_only=True,
+        )
+        assert result == "linked"
+        assert not db.campaign_exists("new_slug")
+
+    def test_create_only_allows_null_notion_page_id_on_multiple_campaigns(self, db):
+        r1 = db.save_campaign("x", {"title": "X", "notion_page_id": ""}, create_only=True)
+        r2 = db.save_campaign("y", {"title": "Y", "notion_page_id": ""}, create_only=True)
+        assert r1 is None
+        assert r2 is None
+
+    def test_create_only_preserves_bookings_on_refused_slug(self, db):
+        """create_only refuses without touching any existing data."""
+        _make_campaign(db, slug="booked", budget=5000.0)
+        db.save_campaign("booked", {"title": "Overwrite", "budget": 0}, create_only=True)
+        assert db.get_campaign("booked")["budget"] == 5000.0
+
 
 class TestCreatorCrud:
     def test_save_and_get_creators(self, db):

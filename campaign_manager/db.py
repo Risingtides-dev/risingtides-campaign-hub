@@ -1127,10 +1127,11 @@ def save_campaign(slug: str, meta: Dict, *, expected_official_sound: Optional[st
     with get_session() as s:
         candidate_url = _canonical_sound_url(meta.get("official_sound") or "")
         guarded_sound_write = candidate_url is not None and expected_official_sound is not None
-        if (guarded_sound_write or create_only) and s.bind and s.bind.dialect.name == "postgresql":
+        needs_lock = guarded_sound_write or create_only
+        if needs_lock and s.bind and s.bind.dialect.name == "postgresql":
             s.execute(text("SELECT pg_advisory_xact_lock(hashtext('campaign-sound-url'))"))
         campaign_query = s.query(Campaign).filter_by(slug=slug)
-        if guarded_sound_write:
+        if needs_lock:
             campaign_query = campaign_query.with_for_update().populate_existing()
         c = campaign_query.first()
         if create_only:

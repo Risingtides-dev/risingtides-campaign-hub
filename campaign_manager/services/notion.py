@@ -388,6 +388,10 @@ def _query_all_client_pages(url: str) -> Optional[List[Dict]]:
 def query_new_clients(synced_page_ids: Set[str]) -> List[Dict]:
     """Query Notion CRM for entries with Pipeline Status = 'Client' not yet synced.
 
+    Follows all result pages (page_size=100, newest-edited first) up to
+    _CRM_QUERY_PAGE_LIMIT.  A failed request, malformed page or missing,
+    invalid or repeated cursor yields no entries rather than a partial list.
+
     Args:
         synced_page_ids: Set of Notion page IDs already imported to Campaign Hub.
 
