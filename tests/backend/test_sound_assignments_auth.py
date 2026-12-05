@@ -137,3 +137,45 @@ def test_redirect_cannot_forward_configured_key_to_another_origin(
             server.server_close()
         for thread in threads:
             thread.join(timeout=2)
+
+
+def test_anonymous_requests_are_refused_before_upstream(app, anon_client, monkeypatch):
+    # Operator access configured: no session and no service key answers 401.
+    monkeypatch.setenv("SOUND_ASSIGNMENTS_OPERATOR_PASSWORD", "operator-password-0123456789-abcdef")
+    app.config.update(CONTENT_LAB_URL="https://content-lab.invalid", CONTENT_LAB_HUB_API_KEY=KEY)
+    monkeypatch.setattr(
+        "campaign_manager.blueprints.sound_assignments.requests.request",
+        lambda *a, **k: pytest.fail("upstream must not be called"),
+    )
+    for method, path in (("GET", "/posters"), ("POST", "/sync"), ("DELETE", "/pages/p/playlist")):
+        response = anon_client.open("/api/sound-assignments" + path, method=method)
+        assert response.status_code == 401
+        assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_short_hub_key_is_not_a_service_key(app, client, monkeypatch):
+    # A short key never counts as the service key; with operator access
+    # unconfigured the gate fails closed with 503.
+    monkeypatch.setenv("HUB_WRITE_KEY", "too-short")
+    monkeypatch.setattr(
+        "campaign_manager.blueprints.sound_assignments.requests.request",
+        lambda *a, **k: pytest.fail("upstream must not be called"),
+    )
+    response = client.get("/api/sound-assignments/posters")
+    assert response.status_code == 503
+    assert response.json["code"] == "sound_operator_unconfigured"
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_authorized_response_is_not_cacheable(app, client, monkeypatch):
+    app.config.update(CONTENT_LAB_URL="https://content-lab.invalid")
+    response = requests.Response()
+    response.status_code = 200
+    response.headers["Content-Type"] = "application/json"
+    response._content = b"{}"
+    monkeypatch.setattr(
+        "campaign_manager.blueprints.sound_assignments.requests.request", lambda *a, **k: response
+    )
+    result = client.get("/api/sound-assignments/status")
+    assert result.status_code == 200
+    assert result.headers["Cache-Control"] == "no-store"
