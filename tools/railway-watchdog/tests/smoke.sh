@@ -147,13 +147,35 @@ expect "streak reset"                       "$(wrangler kv key get state --bindi
 expect "incident closed after a good read"  "$(L | jq -r '.issues[3].state')" closed
 L | jq -r '.comments[-1].body' | grep -q '^Everything is running again' && ok "resolved after a good read" || bad "resolved after a good read"
 
+echo "== unreadable spending cap: block recovery, alert once at three, then resume on a clear reading"
+set_ '{"billingFail":true}'
+n=$(ncalls); issues=$(L | jq '.issues|length'); c=$(L | jq '.comments|length')
+reads=$(L | jq '.billingReads')
+tick
+expect "healthy tick skips billing query"  "$(L | jq '.billingReads')" "$reads"
+expect "healthy tick opens no alert"       "$(L | jq '.issues|length')" "$issues"
+set_ '{"services":{"pg":{"latest":null,"active":[]}}}'
+saved_tries=$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null | jq -c '.tries')
+tick; tick
+expect "no alert before the third failure" "$(L | jq '.issues|length')" "$issues"
+tick; tick
+expect "no mutations on billing failure"   "$(calls_since "$n")" '[]'
+expect "no tries spent on billing failure" "$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null | jq -c '.tries')" "$saved_tries"
+expect "one billing issue"                 "$(L | jq '.issues|length')" "$((issues + 1))"
+expect "no duplicate billing alert"        "$(L | jq '.comments|length')" "$c"
+L | jq -r '.issues[-1].body' | grep -q 'could not verify the Railway spending cap' && ok "billing alert text" || bad "billing alert text"
+set_ '{"billingFail":false}'
+tick
+expect "clear billing allows recovery"     "$(calls_since "$n")" '[["deploy","pg"]]'
+expect "billing streak reset"              "$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null | jq '.billing_failures')" 0
+
 echo "== secrets never logged"
 grep -q -e fake-railway-token -e fake-github-token "$TMP/dev.log" && bad "a token appeared in the Worker log" || ok "no token in the Worker log"
 
 echo "== missing Railway token takes precedence over either configuration failure"
 stop_dev
 printf '%s\n' 'GITHUB_TOKEN=fake-github-token' > "$TMP/unarmed.env"
-state='{"read_failures":4,"tries":{"e2/wk":[1]},"health_fails":{"e2/lab":2}}'
+state='{"read_failures":4,"billing_failures":2,"tries":{"e2/wk":[1]},"health_fails":{"e2/lab":2}}'
 for invalid in WORKSPACE_ID WATCH; do
   ws=abc-123; watch=$WATCH
   if [ "$invalid" = WORKSPACE_ID ]; then ws='bad id'; else watch='invalid JSON'; fi

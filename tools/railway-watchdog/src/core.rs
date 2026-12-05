@@ -22,6 +22,8 @@ pub const MAX_OUTBOX: usize = 20;
 /// Page a person once Railway (or the watch configuration) has been unreadable this many
 /// ticks in a row.
 pub const READ_FAILURE_ALERT_AT: u32 = 5;
+/// Alert once after this many recovery ticks with unknown billing.
+const BILLING_FAILURE_ALERT_AT: u32 = 3;
 /// Every alert issue carries this exact line, so later updates find the same issue.
 pub const ISSUE_KEY_LINE: &str = "key: RAILWAY-WATCHDOG";
 
@@ -274,17 +276,25 @@ pub struct Billing {
     pub hard_limit: Option<f64>,
 }
 
+#[cfg(test)]
+const CLEAR_BILLING: Option<Billing> = Some(Billing {
+    over_limit: false,
+    usage: Some(12.5),
+    hard_limit: Some(100.0),
+});
+
 /// Read `workspace { customer { currentUsage usageLimit { hardLimit isOverLimit } } }`.
 pub fn parse_billing(data: &Value) -> Option<Billing> {
     let c = data.get("workspace")?.get("customer")?;
-    let lim = c.get("usageLimit");
+    let lim = c.get("usageLimit")?;
+    let over_limit = match lim {
+        Value::Null => false,
+        _ => lim.get("isOverLimit")?.as_bool()?,
+    };
     Some(Billing {
-        over_limit: lim
-            .and_then(|l| l.get("isOverLimit"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        over_limit,
         usage: c.get("currentUsage").and_then(Value::as_f64),
-        hard_limit: lim.and_then(|l| l.get("hardLimit")).and_then(Value::as_f64),
+        hard_limit: lim.get("hardLimit").and_then(Value::as_f64),
     })
 }
 
@@ -310,6 +320,9 @@ pub struct State {
     /// Ticks in a row that Railway's inventory (or the watch configuration) could not be read.
     #[serde(default)]
     pub read_failures: u32,
+    /// Recovery ticks in a row on which Railway's spending cap could not be read.
+    #[serde(default)]
+    pub billing_failures: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -473,6 +486,7 @@ pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>)
         .iter()
         .all(|s| phases[s.key.as_str()] == Phase::Up && fails(&st, &s.key) == 0);
     if all_ok {
+        st.billing_failures = 0;
         if let Some(inc) = st.incident.take() {
             st.push(
                 MsgKind::Close,
@@ -496,14 +510,32 @@ pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>)
         .collect();
     if sick.is_empty() {
         // Only deploys in flight or a short health blip: wait.
+        st.billing_failures = 0;
         return (st, vec![]);
     }
 
+    let Some(billing) = inp.billing else {
+        st.billing_failures = st.billing_failures.saturating_add(1);
+        if st.billing_failures == BILLING_FAILURE_ALERT_AT {
+            st.report(
+                now,
+                format!(
+                    "The watchdog could not verify the Railway spending cap for \
+                     {BILLING_FAILURE_ALERT_AT} consecutive recovery checks. Automatic recovery \
+                     is paused until Railway confirms the workspace can spend. Check the Railway \
+                     token's access to workspace billing and the Railway API status."
+                ),
+            );
+        }
+        return (st, vec![]);
+    };
+    st.billing_failures = 0;
+
     // Never fight a spending cap: redeploying would only be stopped again or run up the bill.
-    if let Some(b) = inp.billing.filter(|b| b.over_limit) {
+    if billing.over_limit {
         let noted = st.incident.as_ref().map(|i| i.cap_noted).unwrap_or(false);
         if !noted {
-            st.report(now, cap_text(b, sick.len()));
+            st.report(now, cap_text(billing, sick.len()));
             if let Some(i) = st.incident.as_mut() {
                 i.cap_noted = true;
             }
@@ -896,7 +928,7 @@ mod tests {
             down("app", false),
             down("Backup CRON", false),
         ];
-        let (st, a) = run(T0, &s0, &[], None, State::default());
+        let (st, a) = run(T0, &s0, &[], CLEAR_BILLING, State::default());
         assert_eq!(
             names(&a),
             ["revive:Postgres:restore"],
@@ -914,7 +946,7 @@ mod tests {
             down("app", false),
             down("Backup CRON", false),
         ];
-        let (st, a) = run(T0 + 60, &s1, &[], None, st);
+        let (st, a) = run(T0 + 60, &s1, &[], CLEAR_BILLING, st);
         assert!(a.is_empty());
 
         // Database up -> both code services come back in one tick, one comment.
@@ -923,7 +955,7 @@ mod tests {
             down("app", false),
             down("Backup CRON", false),
         ];
-        let (st, a) = run(T0 + 120, &s2, &[], None, st);
+        let (st, a) = run(T0 + 120, &s2, &[], CLEAR_BILLING, st);
         assert_eq!(
             names(&a),
             ["revive:app:restore", "revive:Backup CRON:restore"]
@@ -937,7 +969,7 @@ mod tests {
             up("app", false),
             up("Backup CRON", false),
         ];
-        let (st, a) = run(T0 + 300, &s3, &[], None, st);
+        let (st, a) = run(T0 + 300, &s3, &[], CLEAR_BILLING, st);
         assert!(a.is_empty());
         assert!(st.incident.is_none());
         let last = st.outbox.last().unwrap();
@@ -949,18 +981,18 @@ mod tests {
     fn retries_are_spaced_then_fresh_build_then_pages_a_person() {
         let lim = Limits::default();
         let s = [down("app", false)];
-        let (st, a) = run(T0, &s, &[], None, State::default());
+        let (st, a) = run(T0, &s, &[], CLEAR_BILLING, State::default());
         assert_eq!(names(&a), ["revive:app:restore"]);
         // Inside the cooldown: nothing.
-        let (st, a) = run(T0 + lim.cooldown_s - 1, &s, &[], None, st);
+        let (st, a) = run(T0 + lim.cooldown_s - 1, &s, &[], CLEAR_BILLING, st);
         assert!(a.is_empty());
         // Second try is a fresh build of the latest code.
-        let (st, a) = run(T0 + lim.cooldown_s, &s, &[], None, st);
+        let (st, a) = run(T0 + lim.cooldown_s, &s, &[], CLEAR_BILLING, st);
         assert_eq!(names(&a), ["revive:app:fresh"]);
-        let (st, a) = run(T0 + 2 * lim.cooldown_s, &s, &[], None, st);
+        let (st, a) = run(T0 + 2 * lim.cooldown_s, &s, &[], CLEAR_BILLING, st);
         assert_eq!(names(&a), ["revive:app:fresh"]);
         // Out of tries: no action, one page.
-        let (st, a) = run(T0 + 3 * lim.cooldown_s, &s, &[], None, st);
+        let (st, a) = run(T0 + 3 * lim.cooldown_s, &s, &[], CLEAR_BILLING, st);
         assert!(a.is_empty());
         assert!(st
             .outbox
@@ -969,18 +1001,18 @@ mod tests {
             .text
             .contains("A person needs to look"));
         let n = st.outbox.len();
-        let (st, a) = run(T0 + 4 * lim.cooldown_s, &s, &[], None, st);
+        let (st, a) = run(T0 + 4 * lim.cooldown_s, &s, &[], CLEAR_BILLING, st);
         assert!(a.is_empty());
         assert_eq!(st.outbox.len(), n, "paged once, not every minute");
         // The window rolls: as the oldest try ages out, one more try is allowed.
-        let (st, a) = run(T0 + lim.window_s, &s, &[], None, st);
+        let (st, a) = run(T0 + lim.window_s, &s, &[], CLEAR_BILLING, st);
         assert_eq!(names(&a), ["revive:app:fresh"]);
         // Once every try has aged out, it starts over with a restore.
         let (_, a) = run(
             T0 + 2 * lim.cooldown_s + 2 * lim.window_s,
             &s,
             &[],
-            None,
+            CLEAR_BILLING,
             st,
         );
         assert_eq!(names(&a), ["revive:app:restore"]);
@@ -994,8 +1026,11 @@ mod tests {
             hard_limit: Some(100.0),
         };
         let s = [down("Postgres", true), down("app", false)];
-        let (st, a) = run(T0, &s, &[], Some(b), State::default());
+        let (st, _) = run(T0 - 60, &s, &[], None, State::default());
+        assert_eq!(st.billing_failures, 1);
+        let (st, a) = run(T0, &s, &[], Some(b), st);
         assert!(a.is_empty());
+        assert_eq!(st.billing_failures, 0);
         assert_eq!(st.outbox.len(), 1);
         assert!(
             st.outbox[0]
@@ -1018,22 +1053,73 @@ mod tests {
     }
 
     #[test]
+    fn unknown_billing_blocks_revive_and_restart_and_alerts_once_per_streak() {
+        let services = [down("app", false), up("lab", false)];
+        let health = [("lab", false)];
+        let mut st = State::default();
+        st.health_fails
+            .insert("env1/lab".into(), DEFAULT_HEALTH_FAILS - 1);
+        for tick in 1..=5 {
+            let (next, actions) = run(T0 + i64::from(tick), &services, &health, None, st);
+            st = next;
+            assert!(actions.is_empty());
+            assert!(st.tries.is_empty());
+            assert!(st.restored.is_empty());
+            assert_eq!(st.billing_failures, tick);
+            assert_eq!(st.outbox.len(), usize::from(tick >= 3));
+        }
+        assert_eq!(st.outbox[0].kind, MsgKind::Open);
+        assert!(st.outbox[0]
+            .text
+            .contains("could not verify the Railway spending cap"));
+
+        let no_limit = parse_billing(&json!({"workspace": {"customer": {"usageLimit": null}}}));
+        let (mut st, actions) = run(T0 + 60, &services, &health, no_limit, st);
+        assert_eq!(names(&actions), ["revive:app:restore", "restart:lab"]);
+        assert_eq!(st.tries["env1/app"], [T0 + 60]);
+        assert_eq!(st.tries["env1/lab"], [T0 + 60]);
+        assert_eq!(st.billing_failures, 0);
+
+        let notes = st.outbox.len();
+        for tick in 1..=4 {
+            st = run(T0 + 60 + i64::from(tick), &services, &health, None, st).0;
+            assert_eq!(st.outbox.len(), notes + usize::from(tick >= 3));
+        }
+        assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Comment);
+    }
+
+    #[test]
+    fn ticks_without_recovery_need_reset_billing_streak_quietly() {
+        let (st, _) = run(T0, &[down("app", false)], &[], None, State::default());
+        let up_services = [up("app", false)];
+        let (st, actions) = run(T0 + 60, &up_services, &[("app", false)], None, st);
+        assert!(actions.is_empty());
+        assert_eq!(st.billing_failures, 0);
+        assert!(st.outbox.is_empty());
+
+        let (st, _) = run(T0 + 120, &[down("app", false)], &[], None, st);
+        let (st, actions) = run(T0 + 180, &up_services, &[("app", true)], None, st);
+        assert!(actions.is_empty());
+        assert_eq!(st, State::default());
+    }
+
+    #[test]
     fn failing_health_check_restarts_after_a_streak() {
         let s = [up("Postgres", true), up("app", false)];
         let mut st = State::default();
         for i in 0..(DEFAULT_HEALTH_FAILS as i64 - 1) {
-            let (n, a) = run(T0 + 60 * i, &s, &[("app", false)], None, st);
+            let (n, a) = run(T0 + 60 * i, &s, &[("app", false)], CLEAR_BILLING, st);
             assert!(a.is_empty(), "no restart on a short blip");
             st = n;
         }
         assert!(st.outbox.is_empty(), "a short blip pages nobody");
-        let (st, a) = run(T0 + 600, &s, &[("app", false)], None, st);
+        let (st, a) = run(T0 + 600, &s, &[("app", false)], CLEAR_BILLING, st);
         assert_eq!(names(&a), ["restart:app"]);
         assert!(st.outbox[0]
             .text
             .contains("health check failed 3 times in a row"));
         // Recovers: incident closes.
-        let (st, _) = run(T0 + 660, &s, &[("app", true)], None, st);
+        let (st, _) = run(T0 + 660, &s, &[("app", true)], CLEAR_BILLING, st);
         assert!(st.incident.is_none());
         assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Close);
     }
@@ -1044,7 +1130,7 @@ mod tests {
         let mut st = State::default();
         let s = [up("app", false)];
         for i in 0..DEFAULT_HEALTH_FAILS as i64 {
-            st = run(T0 + 60 * i, &s, &[("app", false)], None, st).0;
+            st = run(T0 + 60 * i, &s, &[("app", false)], CLEAR_BILLING, st).0;
         }
         assert_eq!(
             st.tries.get("env1/app").map(Vec::len),
@@ -1055,7 +1141,7 @@ mod tests {
             T0 + lim.cooldown_s + 200,
             &[down("app", false)],
             &[],
-            None,
+            CLEAR_BILLING,
             st,
         );
         assert_eq!(names(&a), ["revive:app:restore"]);
@@ -1077,14 +1163,14 @@ mod tests {
         let mut st = State::default();
         let mut t = T0;
         for _ in 0..lim.max_tries {
-            let (n, a) = run(t, &s, &[], None, st);
+            let (n, a) = run(t, &s, &[], CLEAR_BILLING, st);
             assert_eq!(a.len(), 1);
             st = n;
             t += lim.cooldown_s;
         }
-        let (st, a) = run(t, &s, &[], None, st);
+        let (st, a) = run(t, &s, &[], CLEAR_BILLING, st);
         assert!(a.is_empty(), "this tick records the give-up");
-        let (_, a) = run(t + 60, &s, &[], None, st);
+        let (_, a) = run(t + 60, &s, &[], CLEAR_BILLING, st);
         assert_eq!(names(&a), ["revive:app:restore"]);
     }
 
@@ -1101,7 +1187,7 @@ mod tests {
                 now: T0,
                 services: &s,
                 health: &h,
-                billing: None,
+                billing: CLEAR_BILLING,
             },
             &lim,
             State::default(),
@@ -1117,7 +1203,7 @@ mod tests {
                 now: T0 + 60,
                 services: &s,
                 health: &h,
-                billing: None,
+                billing: CLEAR_BILLING,
             },
             &lim,
             st,
@@ -1129,9 +1215,9 @@ mod tests {
     #[test]
     fn one_run_never_does_more_than_ten_actions() {
         let many: Vec<Svc> = (0..15).map(|i| down(&format!("db{i}"), true)).collect();
-        let (st, a) = run(T0, &many, &[], None, State::default());
+        let (st, a) = run(T0, &many, &[], CLEAR_BILLING, State::default());
         assert_eq!(a.len(), MAX_ACTIONS_PER_TICK);
-        let (_, a) = run(T0 + 60, &many, &[], None, st);
+        let (_, a) = run(T0 + 60, &many, &[], CLEAR_BILLING, st);
         assert_eq!(a.len(), 5, "the rest go a minute later");
     }
 
@@ -1245,12 +1331,40 @@ mod tests {
                 hard_limit: Some(100.0)
             }
         );
-        let none = parse_billing(
+        let no_limit = parse_billing(
             &json!({"workspace": {"customer": {"currentUsage": 0, "usageLimit": null}}}),
         )
         .unwrap();
-        assert!(!none.over_limit);
-        assert!(parse_billing(&json!({})).is_none());
+        assert_eq!(
+            no_limit,
+            Billing {
+                over_limit: false,
+                usage: Some(0.0),
+                hard_limit: None,
+            }
+        );
+        assert_eq!(
+            parse_billing(&json!({"workspace": {"customer": {"currentUsage": 12.5,
+                "usageLimit": {"hardLimit": 100, "isOverLimit": false}}}})),
+            CLEAR_BILLING
+        );
+    }
+
+    #[test]
+    fn billing_parse_rejects_incomplete_and_malformed_answers() {
+        for data in [json!({}), json!({"workspace": {"customer": null}})] {
+            assert_eq!(parse_billing(&data), None, "{data}");
+        }
+        for customer in [
+            json!({"currentUsage": 12.5}),
+            json!({"usageLimit": 100}),
+            json!({"usageLimit": {"hardLimit": 100}}),
+            json!({"usageLimit": {"isOverLimit": null}}),
+            json!({"usageLimit": {"isOverLimit": "false"}}),
+        ] {
+            let data = json!({"workspace": {"customer": customer}});
+            assert_eq!(parse_billing(&data), None, "{data}");
+        }
     }
 
     #[test]
@@ -1279,11 +1393,11 @@ mod tests {
         // A paused tick never calls decide, so the saved state is untouched; after the pause
         // clears, the service still has its tries and is acted on only within its budget.
         let svcs = [up("db", true), down("app", false)];
-        let (saved, a) = run(T0, &svcs, &[], None, State::default());
+        let (saved, a) = run(T0, &svcs, &[], CLEAR_BILLING, State::default());
         assert_eq!(names(&a), ["revive:app:restore"]);
         let paused = actions_paused(&Err::<Option<String>, _>("kv down"));
         assert!(paused);
-        let (after, a) = run(T0 + 700, &svcs, &[], None, saved.clone());
+        let (after, a) = run(T0 + 700, &svcs, &[], CLEAR_BILLING, saved.clone());
         assert_eq!(names(&a), ["revive:app:fresh"]);
         assert_eq!(after.tries["env1/app"].len(), 2);
         assert_eq!(saved.tries["env1/app"].len(), 1);
@@ -1292,7 +1406,7 @@ mod tests {
     #[test]
     fn read_failures_alert_once_at_five_and_keep_state() {
         let svcs = [up("db", true), down("app", false)];
-        let (mut st, _) = run(T0, &svcs, &[], None, State::default());
+        let (mut st, _) = run(T0, &svcs, &[], CLEAR_BILLING, State::default());
         let tries = st.tries.clone();
         let incident = st.incident.clone();
         let outbox = st.outbox.len();
@@ -1339,9 +1453,10 @@ mod tests {
     }
 
     #[test]
-    fn old_saved_state_without_read_failures_still_loads() {
+    fn old_saved_state_without_failure_streaks_still_loads() {
         let st: State = serde_json::from_str(r#"{"tries":{},"outbox":[]}"#).unwrap();
         assert_eq!(st.read_failures, 0);
+        assert_eq!(st.billing_failures, 0);
     }
 }
 
@@ -1377,7 +1492,7 @@ mod dry_run {
                 now: 0,
                 services: &svcs,
                 health: &h,
-                billing: None,
+                billing: CLEAR_BILLING,
             },
             &Limits::default(),
             State::default(),

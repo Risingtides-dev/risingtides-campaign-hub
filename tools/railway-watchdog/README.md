@@ -15,9 +15,13 @@ anything inside Railway is stopped along with everything else.
 1. Asks Railway (one API call) for the state of every service in the watched environments.
 2. Checks the health URLs it was given (Campaign Hub: `/health`).
 3. If something is down:
-   - **Spending cap first.** If Railway says the workspace is over its cap, it restarts
-     **nothing** and opens one alert with the numbers (used $X of a $Y limit). Restarting
-     would only be stopped again or run up the bill. Once the cap is raised, it carries on.
+   - **Spending cap first.** Recovery requires Railway to explicitly report no cap or a cap
+     the workspace is under. A confirmed cap breach blocks recovery and opens one alert
+     with the available numbers (used $X of a $Y limit). Failed or incomplete billing reads
+     also block recovery without spending any retry attempts. The watchdog queues one
+     alert at the third consecutive recovery check with unreadable billing. A readable
+     result or a check that needs no recovery resets the streak. A clear reading lets
+     recovery resume within the usual retry limits.
    - **Databases first.** Code services wait until the databases (image-based services such
      as Postgres) in their environment are up.
    - **First try: restore.** It redeploys the exact deployment that was running, from the
@@ -50,11 +54,13 @@ wrangler secret put RAILWAY_TOKEN              # see below
 wrangler secret put GITHUB_TOKEN               # optional: the token fleet-deadman uses for fleet-alerts
 ```
 
-`RAILWAY_TOKEN` must be a **workspace token** for risingtides-dev, or an account token of a
-member (Railway: Account settings, Tokens). A project token cannot see other projects. A
-member's token can read the spending cap (checked 2026-10-06). If a token ever cannot, the
-watchdog still restores services; it just cannot tell a cap from other stops, and the
-3-try limit is the backstop.
+`RAILWAY_TOKEN` must be a **workspace token** for risingtides-dev or a workspace member's
+account token (Railway: Account settings, Tokens). It must be able to list watched services,
+read the workspace's billing status, and perform recovery mutations. A project token cannot
+see other projects. Verify billing access with the chosen token before enablement. Keep the
+watchdog off until authorized. Eric must approve the source merge and resulting Campaign Hub
+redeployment. Token provisioning, watchdog deployment, and enablement each require separate
+authorization.
 
 ## Pause it (planned maintenance)
 
@@ -88,7 +94,7 @@ preserving the saved streak and continuing to deliver queued alerts.
 
 ```sh
 wrangler tail railway-watchdog
-wrangler kv key get state --binding WATCHDOG --remote         # tries, open incident, unsent alerts, read_failures
+wrangler kv key get state --binding WATCHDOG --remote         # tries, incident, outbox, read_failures, billing_failures
 ```
 
 ## Layout and tests
@@ -98,7 +104,7 @@ wrangler kv key get state --binding WATCHDOG --remote         # tries, open inci
 - `bash tests/smoke.sh`: end-to-end against `wrangler dev` and `tests/mock.mjs` (a fake Railway,
   health URL and GitHub). Fake secrets only. Needs wrangler, node, jq, worker-build. ~4 min.
   Covers pause and resume (a stopped service with an unused attempt budget) and a streak of
-  failed Railway reads. Also checks that invalid watch configuration leaves an unarmed worker's
-  saved state intact and sends no new alerts.
-- Dry run against the real Railway (read-only): save the Worker's `projects` query answer to a
-  file, then `SNAPSHOT=file.json WATCH="..." cargo test dry_run -- --ignored --nocapture`.
+  failed Railway inventory or billing reads. Also checks that invalid watch configuration leaves
+  an unarmed worker's saved state intact and sends no new alerts.
+- Run `SNAPSHOT=file.json WATCH="..." cargo test dry_run -- --ignored --nocapture` to replay a
+  saved Railway inventory snapshot. The replay uses a clear billing fixture and makes no API calls.

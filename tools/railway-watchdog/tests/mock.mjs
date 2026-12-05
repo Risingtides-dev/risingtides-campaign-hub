@@ -1,12 +1,13 @@
 // Local stand-in for the Railway GraphQL API, a health URL, and the GitHub issues API.
 // Test-only: driven by tests/smoke.sh. Usage: node tests/mock.mjs <port>
-//   POST /__set     merge JSON into the fake world (services, billing, failIds, health, readFail)
+//   POST /__set     merge JSON into the fake world (services, billing, billingFail, failIds, health, readFail)
 //   GET  /__log     {calls: [...railway mutations...], issues: [...], comments: [...], authFails}
 import http from "node:http";
 
 const port = Number(process.argv[2] || 18797);
 const world = {
   billing: { over: false, usage: 12.5, hard: 100 },
+  billingFail: false,
   failIds: [],
   health: {},
   readFail: false, // true: the Railway inventory (projects) query answers with an error
@@ -82,6 +83,8 @@ function graphql(q) {
     return { data: { deployments: { edges: (s?.deployments || []).map(([id, status]) => ({ node: { id, status } })) } } };
   }
   if (q.includes("workspace(")) {
+    log.billingReads = (log.billingReads || 0) + 1;
+    if (world.billingFail) return { errors: [{ message: "mock: billing read failure" }] };
     const b = world.billing;
     return { data: { workspace: { customer: { currentUsage: b.usage, usageLimit: { softLimit: b.hard, hardLimit: b.hard, isOverLimit: b.over } } } } };
   }
