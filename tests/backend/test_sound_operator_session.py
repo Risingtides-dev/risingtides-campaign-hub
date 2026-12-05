@@ -105,9 +105,44 @@ def test_wrong_password_returns_401(app, client):
 
 def test_session_endpoint_reflects_auth_state(app, client):
     _full_config(app)
-    assert client.get("/api/sound-assignments/session").get_json()["authenticated"] is False
+    anonymous = client.get("/api/sound-assignments/session").get_json()
+    assert anonymous["authenticated"] is False
+    assert "csrf_token" not in anonymous
     _login(client)
     assert client.get("/api/sound-assignments/session").get_json()["authenticated"] is True
+
+
+def test_session_endpoint_restores_csrf_token(app, client, monkeypatch):
+    """A reload or new tab keeps the cookie but loses the page's in-memory token."""
+    _full_config(app)
+    _fake_lab(monkeypatch)
+    login_token = _login(client).get_json()["csrf_token"]
+
+    # The page reloads: it has no token in memory and only re-reads /session.
+    restored = client.get("/api/sound-assignments/session").get_json()
+    assert restored["authenticated"] is True
+    assert restored["csrf_token"] == login_token
+
+    # With that token the resumed session can perform a protected mutation.
+    resp = client.post("/api/sound-assignments/pages/p1/playlist/songs",
+                       json={"sound_id": "s1"},
+                       headers={"X-CSRF-Token": restored["csrf_token"], "Sec-Fetch-Site": "same-origin"})
+    assert resp.status_code == 200
+
+
+def test_session_token_not_cached_and_cleared_on_logout(app, client):
+    _full_config(app)
+    resp = client.get("/api/sound-assignments/session")
+    assert resp.headers["Cache-Control"] == "no-store"
+    login_token = _login(client).get_json()["csrf_token"]
+    resp = client.get("/api/sound-assignments/session")
+    assert resp.headers["Cache-Control"] == "no-store"
+
+    client.post("/api/sound-assignments/logout",
+                headers={"X-CSRF-Token": login_token, "Sec-Fetch-Site": "same-origin"})
+    after = client.get("/api/sound-assignments/session").get_json()
+    assert after["authenticated"] is False
+    assert "csrf_token" not in after
 
 
 # ── CSRF enforcement ────────────────────────────────────────────────────────

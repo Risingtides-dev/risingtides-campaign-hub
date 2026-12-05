@@ -89,6 +89,23 @@ describe("Sound Assignments operator client", () => {
     await expect(client.operatorSession()).resolves.toBe(false)
   })
 
+  it("resumes a valid session after a reload and keeps its token on a later poll", async () => {
+    // A reload or second tab still has the cookie but no token in module memory.
+    respond({ authenticated: true, csrf_token: "cookie-token" })
+    await expect(client.operatorSession()).resolves.toBe(true)
+
+    respond({})
+    await client.soundOperatorApi("/sync", { method: "POST" })
+    expect(csrfHeader()).toBe("cookie-token")
+
+    // A later poll against an older Hub that omits the token keeps the resumed one.
+    respond({ authenticated: true })
+    await expect(client.operatorSession()).resolves.toBe(true)
+    respond({})
+    await client.soundOperatorApi("/pages/1/playlist/songs/2", { method: "DELETE" })
+    expect(csrfHeader()).toBe("cookie-token")
+  })
+
   it("keeps the token when logout fails", async () => {
     respond({ authenticated: true, csrf_token: "session-token" })
     await client.operatorSession()

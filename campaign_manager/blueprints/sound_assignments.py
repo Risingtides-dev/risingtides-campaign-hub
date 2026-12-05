@@ -254,9 +254,19 @@ def login():
 
 @sound_assignments_bp.get("/session")
 def operator_session():
-    """Return current operator session status."""
-    authenticated = bool(session.get("sound_operator") and session.get("sound_csrf"))
-    return jsonify({"authenticated": authenticated})
+    """Return the current operator session status.
+
+    A live session returns its CSRF token too: the token lives only in the
+    HttpOnly cookie and the page's memory, so a reload or a new tab must be
+    able to resume the valid session without asking for the password again.
+    """
+    token = session.get("sound_csrf", "")
+    authenticated = bool(session.get("sound_operator") and token)
+    payload = {"authenticated": authenticated}
+    if authenticated:
+        payload["csrf_token"] = token
+    # Per-session GET body that carries the token: keep it out of shared caches.
+    return jsonify(payload), 200, {"Cache-Control": "no-store"}
 
 
 @sound_assignments_bp.post("/logout")
