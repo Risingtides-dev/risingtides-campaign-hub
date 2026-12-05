@@ -113,4 +113,4 @@ Campaign CRM integration, campaign delivery reporting, and creator operations.
 ## Child devlog Index
 
 - `events/` — append-only repository work history and unique event-file rules; governed by `events/AGENTS.md`.
-- `tools/railway-watchdog/` — Cloudflare Worker that revives stopped Railway services; fail-closed pause, Railway read-failure streak and rollout holds (watchdog stays off; Eric approves merge and redeploy; token, deploy and enablement are separately authorized); governed by `tools/railway-watchdog/AGENTS.md`.
+- `tools/railway-watchdog/` — Cloudflare Worker that revives stopped Railway services; fail-closed pause, Railway read-failure streak and rollout holds (watchdog stays off; Eric approved the source merge; token provisioning, human deployment and enablement stay separately authorized); governed by `tools/railway-watchdog/AGENTS.md`.

@@ -82,9 +82,14 @@ wrangler kv key delete paused --binding WATCHDOG --remote     # resume
 
 Any value that is not blank pauses it. A missing key, or a value of only spaces, does not.
 If the watchdog cannot read the `paused` key at all, it pauses itself for that minute (fail
-closed): it checks nothing, changes nothing on Railway and keeps its saved tries and health
-counters as they were. Alerts already queued still go out. Checks resume on their own once the
-key reads as missing or blank.
+closed), so a KV outage cannot turn recovery on during maintenance.
+
+A paused tick only reads Railway's inventory. It runs no health checks or billing calls and
+takes no recovery action, and it keeps saved tries, health counters, restore state and the
+read-failure streak as they were. A failed inventory read changes nothing. An open incident is
+closed (the usual "running again" note) only when the configured inventory shows every watched
+service up; a missing watched environment is not enough evidence. Alerts already queued still
+go out. Checks resume on their own once the key reads as missing or blank.
 
 Or add the service to `skip` in `WATCH` for good.
 
@@ -126,7 +131,7 @@ wrangler kv key get state --binding WATCHDOG --remote         # tries, incident,
 - `cargo test`: unit tests, including a replay of the 2026-10-06 outage.
 - `bash tests/smoke.sh`: end-to-end against `wrangler dev` and `tests/mock.mjs` (a fake Railway,
   health URL and GitHub). Fake secrets only. Needs wrangler, node, jq, worker-build. ~4 min.
-  Covers pause and resume (a stopped service with an unused attempt budget) and a streak of
+  Covers pause, blank pause value and resume (a stopped service with an unused attempt budget), closing an incident while paused, and a streak of
   failed Railway inventory or billing reads. Two overlapping ticks against a delayed Railway
   inventory check share one attempt. Invalid watch configuration leaves an unarmed worker's
   saved state intact and sends no new alerts.

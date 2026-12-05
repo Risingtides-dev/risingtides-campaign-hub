@@ -141,16 +141,15 @@ mod worker_glue {
         let old: State = begun.json().await?;
         let kv = env.kv("WATCHDOG")?;
         let paused_read = kv.get("paused").text().await;
-        if let Err(e) = &paused_read {
-            console_error!("watchdog: could not read KV key 'paused' ({e}); failing closed");
+        if paused_read.is_err() {
+            console_warn!("watchdog: could not read KV key 'paused'; failing closed");
         }
         let rw = Railway::new(env);
-        let (st, actions) = if core::actions_paused(&paused_read) {
+        let paused = core::actions_paused(&paused_read);
+        if paused {
             console_log!("watchdog paused (KV key 'paused' is set or unreadable): no actions");
-            (old.clone(), vec![])
-        } else {
-            check(env, rw.as_ref(), old.clone()).await
-        };
+        }
+        let (st, actions) = check(env, rw.as_ref(), old.clone(), paused).await;
 
         if brain_request(&stub, "/commit", &owner, Some(&st))
             .await?
@@ -193,33 +192,54 @@ mod worker_glue {
     }
 
     /// Read Railway and propose a decision. Failure to read Railway or the watch settings counts toward
-    /// the read-failure streak and changes nothing else. A missing token is not counted.
-    async fn check(env: &Env, rw: Option<&Railway>, st: State) -> (State, Vec<Action>) {
+    /// the read-failure streak and changes nothing else. A missing token is not counted. When `paused`,
+    /// only the read-only inventory is read (no health checks, billing or actions), read failures are
+    /// not counted, and an open incident closes only if every watched service is up.
+    async fn check(
+        env: &Env,
+        rw: Option<&Railway>,
+        st: State,
+        paused: bool,
+    ) -> (State, Vec<Action>) {
+        let unread = |st: State| {
+            if paused {
+                st
+            } else {
+                core::record_read_failure(now_s(), st)
+            }
+        };
         let Some(rw) = rw else {
             console_warn!("watchdog: RAILWAY_TOKEN is not set; watching nothing");
             return (st, vec![]);
         };
         let Some(ws) = var(env, "WORKSPACE_ID").filter(|w| core::is_id(w)) else {
             console_error!("watchdog: WORKSPACE_ID is missing or malformed");
-            return (core::record_read_failure(now_s(), st), vec![]);
+            return (unread(st), vec![]);
         };
         let watch = match core::parse_watch(&var(env, "WATCH").unwrap_or_default()) {
             Ok(w) => w,
             Err(e) => {
                 console_error!("watchdog: {e}");
-                return (core::record_read_failure(now_s(), st), vec![]);
+                return (unread(st), vec![]);
             }
         };
         let data = match rw.query(&services_query(&ws)).await {
             Ok(d) => d,
             Err(e) => {
                 console_warn!("watchdog: could not read Railway: {e}");
-                return (core::record_read_failure(now_s(), st), vec![]);
+                return (unread(st), vec![]);
             }
         };
         let (services, missing) = core::collect(&data, &watch);
         if !missing.is_empty() {
             console_error!("watchdog: Railway does not list watched environment(s) {missing:?}");
+        }
+
+        if paused {
+            return (
+                core::paused_tick(now_s(), &services, !missing.is_empty(), st),
+                vec![],
+            );
         }
 
         let mut health = BTreeMap::new();

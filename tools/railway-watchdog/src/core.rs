@@ -454,6 +454,26 @@ pub fn actions_paused<E>(read: &Result<Option<String>, E>) -> bool {
     }
 }
 
+/// A paused tick that read Railway's inventory. It never acts, and keeps tries, health
+/// counters, restore bookkeeping and the read-failure streak as they were. An open incident is
+/// closed (through the usual Close message) only when the inventory lists at least one watched
+/// service, every watched environment was found, and every service is up. Missing environments
+/// are insufficient evidence.
+pub fn paused_tick(now: i64, services: &[Svc], missing_env: bool, mut st: State) -> State {
+    let all_up =
+        !missing_env && !services.is_empty() && services.iter().all(|s| phase(s) == Phase::Up);
+    if all_up {
+        if let Some(inc) = st.incident.take() {
+            st.push(
+                MsgKind::Close,
+                String::new(),
+                resolved_text(inc.opened_at, now),
+            );
+        }
+    }
+    st
+}
+
 /// Railway's inventory (or the watch configuration) could not be read this tick. Keep the
 /// incident, tries and health counters exactly as they were: an unreadable Railway proves
 /// nothing about recovery. Page once when the streak reaches `READ_FAILURE_ALERT_AT`.
@@ -1517,14 +1537,14 @@ mod tests {
         // State serialized before the streak existed must deserialize with read_failures=0.
         let legacy = r#"{"tries":{},"health_fails":{},"restored":[],"incident":null,"outbox":[]}"#;
         let st: State = serde_json::from_str(legacy).unwrap();
-        assert_eq!(st.read_failures, 0);
+        assert_eq!(st.read_fail_streak, 0);
         let with_streak = State {
-            read_failures: 3,
+            read_fail_streak: 3,
             ..State::default()
         };
         let round: State =
             serde_json::from_str(&serde_json::to_string(&with_streak).unwrap()).unwrap();
-        assert_eq!(round.read_failures, 3);
+        assert_eq!(round.read_fail_streak, 3);
     }
 
     #[test]
@@ -1537,7 +1557,7 @@ mod tests {
             st = record_read_failure(T0 + 10 + i, st);
         }
         assert!(st.incident.is_some(), "existing incident is preserved");
-        assert_eq!(st.read_failures, 5);
+        assert_eq!(st.read_fail_streak, 5);
         assert_eq!(st.outbox.len(), n_outbox + 1);
         assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Comment);
     }
@@ -1590,6 +1610,52 @@ mod tests {
         assert_eq!(names(&a), ["revive:app:fresh"]);
         assert_eq!(after.tries["env1/app"].len(), 2);
         assert_eq!(saved.tries["env1/app"].len(), 1);
+    }
+
+    #[test]
+    fn paused_tick_never_acts_and_keeps_bookkeeping() {
+        let svcs = [up("db", true), down("app", false)];
+        let (mut saved, _) = run(T0, &svcs, &[], CLEAR_BILLING, State::default());
+        saved.health_fails.insert("env1/db".into(), 2);
+        saved.read_fail_streak = 3;
+        let after = paused_tick(T0 + 700, &svcs, false, saved.clone());
+        assert_eq!(after, saved);
+        // The same stopped services, once resumed, are still within their saved budget.
+        let (resumed, a) = run(T0 + 700, &svcs, &[], CLEAR_BILLING, after);
+        assert_eq!(names(&a), ["revive:app:fresh"]);
+        assert_eq!(resumed.tries["env1/app"].len(), 2);
+    }
+
+    #[test]
+    fn paused_tick_closes_an_incident_only_when_everything_is_up() {
+        let (open, _) = run(
+            T0,
+            &[up("db", true), down("app", false)],
+            &[],
+            CLEAR_BILLING,
+            State::default(),
+        );
+        assert!(open.incident.is_some());
+        let all_up = [up("db", true), up("app", false)];
+        let kept = paused_tick(
+            T0 + 60,
+            &[up("db", true), down("app", false)],
+            false,
+            open.clone(),
+        );
+        assert_eq!(kept, open);
+        let missing = paused_tick(T0 + 60, &all_up, true, open.clone());
+        assert_eq!(missing, open);
+        let empty = paused_tick(T0 + 60, &[], false, open.clone());
+        assert_eq!(empty, open);
+        let closed = paused_tick(T0 + 60, &all_up, false, open.clone());
+        assert!(closed.incident.is_none());
+        assert_eq!(closed.outbox.last().unwrap().kind, MsgKind::Close);
+        assert_eq!(closed.outbox.len(), open.outbox.len() + 1);
+        assert_eq!(closed.tries, open.tries);
+        // No incident: nothing to close.
+        let none = paused_tick(T0 + 60, &all_up, false, State::default());
+        assert_eq!(none, State::default());
     }
 
     #[test]

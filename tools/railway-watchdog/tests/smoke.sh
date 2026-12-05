@@ -102,8 +102,8 @@ expect "one cap issue"                      "$(L | jq '.issues|length')" 3
 L | jq -r '.issues[2].body' | grep -q 'used \$123.45 of a \$100.00 hard limit' && ok "cap numbers in the alert" || bad "cap numbers in the alert"
 echo "waiting 60 s for the lab's restart cooldown..."; sleep 60
 set_ "$(jq -nc '{billing: {over: false, usage: 20, hard: 200}, services: {lab: {deployments:
-  [["lab-old", "REMOVED", "2026-10-06T12:00:00Z"]] +
-  [range(19) | ["failed-\(.)", "FAILED", "2026-10-06T11:00:00Z"]]}}}')"
+  ([["lab-old", "REMOVED", "2026-10-06T12:00:00Z"]] +
+  [range(19) | ["failed-\(.)", "FAILED", "2026-10-06T11:00:00Z"]])}}}')"
 n=$(ncalls); tick
 expect "cap lifted: full reversed history falls back to a fresh build" "$(calls_since "$n")" \
   '[["deploy","lab"]]'
@@ -206,6 +206,22 @@ set_ '{"inventoryDelayMs":0}'
 tick
 expect "next tick acquired the lease"       "$(L | jq '.inventoryReads')" "$((reads + 2))"
 expect "saved attempt enforces cooldown"    "$(calls_since "$n")" '[["redeploy","race-old"]]'
+
+echo "== paused: an open incident closes only once every watched service is up"
+open_issues() { L | jq '[.issues[]|select(.state=="open")]|length'; }
+wrangler kv key put paused 1 --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
+set_ '{"services":{"race":{"latest":null,"active":[]}}}'
+n=$(ncalls); tick
+expect "stopped service keeps the incident open" "$(open_issues)" 1
+expect "no actions while paused and stopped"      "$(calls_since "$n")" '[]'
+set_ '{"services":{"race":{"latest":"SUCCESS","active":[["race-live","SUCCESS"]]}}}'
+tick
+expect "all up while paused: incident closed"     "$(open_issues)" 0
+expect "closing makes no Railway calls"           "$(calls_since "$n")" '[]'
+L | jq -r '.comments[-1].body' | grep -q '^Everything is running again' && ok "paused close text" || bad "paused close text"
+wrangler kv key delete paused --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
+tick
+expect "resumed on a healthy world: no actions"   "$(calls_since "$n")" '[]'
 
 echo "== secrets never logged"
 grep -q -e fake-railway-token -e fake-github-token "$TMP/dev.log" && bad "a token appeared in the Worker log" || ok "no token in the Worker log"
