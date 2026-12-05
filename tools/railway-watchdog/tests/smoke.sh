@@ -17,20 +17,30 @@ fails=0
 ok()   { echo "PASS $1"; }
 bad()  { echo "FAIL $1"; fails=$((fails+1)); }
 expect() { [ "$2" = "$3" ] && ok "$1" || bad "$1 (want $3, got $2)"; }
-tick() { curl -s -o /dev/null "$W/__scheduled?cron=*+*+*+*+*"; sleep 1; }
+tick() { curl -fsS -o /dev/null "$W/__scheduled?cron=*+*+*+*+*" || exit 1; sleep 1; }
 set_() { curl -s -o /dev/null -X POST -H 'Content-Type: application/json' -d "$1" "$M/__set"; }
-L() { curl -s "$M/__log"; }
+L() { curl -fsS "$M/__log"; }
 ncalls() { L | jq '.calls|length'; }
 calls_since() { L | jq -c --argjson n "$1" '[.calls[$n:][]|[.op,(.id//.service)]]'; }
 
+start_dev() {
+  env -u RAILWAY_TOKEN wrangler dev --port "$DEV_PORT" --ip 127.0.0.1 --test-scheduled --persist-to "$TMP/state" \
+    --env-file "$1" \
+    --var "RAILWAY_API:$M/graphql" --var "GITHUB_API_BASE:$M" --var "WORKSPACE_ID:$2" \
+    --var "COOLDOWN_S:60" --var "WATCH:$3" \
+    > "$TMP/dev.log" 2>&1 & DEV_PID=$!
+  for _ in $(seq 1 240); do
+    curl -s -o /dev/null "$W/" && return
+    kill -0 "$DEV_PID" 2>/dev/null || break
+    sleep 1
+  done
+  echo "wrangler dev did not start"; tail -30 "$TMP/dev.log"; exit 1
+}
+
+stop_dev() { kill "$DEV_PID" 2>/dev/null; wait "$DEV_PID" 2>/dev/null; DEV_PID=; }
+
 node tests/mock.mjs "$MOCK_PORT" > "$TMP/mock.log" 2>&1 & MOCK_PID=$!
-wrangler dev --port "$DEV_PORT" --ip 127.0.0.1 --test-scheduled --persist-to "$TMP/state" \
-  --env-file "$TMP/secrets.env" \
-  --var "RAILWAY_API:$M/graphql" --var "GITHUB_API_BASE:$M" --var "WORKSPACE_ID:abc-123" \
-  --var "COOLDOWN_S:60" --var "WATCH:$WATCH" \
-  > "$TMP/dev.log" 2>&1 & DEV_PID=$!
-for _ in $(seq 1 240); do curl -s -o /dev/null "$W/" && break; sleep 1; done
-curl -s -o /dev/null "$W/" || { echo "wrangler dev did not start"; tail -30 "$TMP/dev.log"; exit 1; }
+start_dev "$TMP/secrets.env" abc-123 "$WATCH"
 
 echo "== everything running"
 tick
@@ -139,6 +149,23 @@ L | jq -r '.comments[-1].body' | grep -q '^Everything is running again' && ok "r
 
 echo "== secrets never logged"
 grep -q -e fake-railway-token -e fake-github-token "$TMP/dev.log" && bad "a token appeared in the Worker log" || ok "no token in the Worker log"
+
+echo "== missing Railway token takes precedence over either configuration failure"
+stop_dev
+printf '%s\n' 'GITHUB_TOKEN=fake-github-token' > "$TMP/unarmed.env"
+state='{"read_failures":4,"tries":{"e2/wk":[1]},"health_fails":{"e2/lab":2}}'
+for invalid in WORKSPACE_ID WATCH; do
+  ws=abc-123; watch=$WATCH
+  if [ "$invalid" = WORKSPACE_ID ]; then ws='bad id'; else watch='invalid JSON'; fi
+  wrangler kv key put state "$state" --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null || exit 1
+  before=$(L) || exit 1
+  start_dev "$TMP/unarmed.env" "$ws" "$watch"
+  tick
+  saved=$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null)
+  expect "unarmed with invalid $invalid preserves saved state" "$(jq -cS . <<< "$saved")" "$(jq -cS . <<< "$state")"
+  expect "unarmed with invalid $invalid makes no calls or alerts" "$(L)" "$before"
+  stop_dev
+done
 
 echo
 [ "$fails" -eq 0 ] && echo "ALL PASS" || { echo "$fails FAILED"; tail -40 "$TMP/dev.log"; exit 1; }

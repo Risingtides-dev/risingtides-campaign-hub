@@ -81,7 +81,8 @@ incident is never closed (an unreadable Railway proves nothing about recovery). 
 and health counters are kept. The worker counts these failures in a row (`read_failures` in
 `state`) and, at the fifth, adds one note to the alert issue (opening one if needed). The count
 goes back to zero on the first good read, and an incident that is really over is then closed as
-usual. A missing `RAILWAY_TOKEN` is not counted: the watchdog stays unarmed and watches nothing.
+usual. Without `RAILWAY_TOKEN`, the watchdog stays unarmed and skips configuration validation,
+preserving the saved streak and continuing to deliver queued alerts.
 
 ## Watch it
 
@@ -97,6 +98,7 @@ wrangler kv key get state --binding WATCHDOG --remote         # tries, open inci
 - `bash tests/smoke.sh`: end-to-end against `wrangler dev` and `tests/mock.mjs` (a fake Railway,
   health URL and GitHub). Fake secrets only. Needs wrangler, node, jq, worker-build. ~4 min.
   Covers pause and resume (a stopped service with an unused attempt budget) and a streak of
-  failed Railway reads.
+  failed Railway reads. Also checks that invalid watch configuration leaves an unarmed worker's
+  saved state intact and sends no new alerts.
 - Dry run against the real Railway (read-only): save the Worker's `projects` query answer to a
   file, then `SNAPSHOT=file.json WATCH="..." cargo test dry_run -- --ignored --nocapture`.

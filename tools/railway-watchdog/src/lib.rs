@@ -87,6 +87,10 @@ mod worker_glue {
     /// Look at Railway, decide, act. A failure to read Railway or the watch settings counts toward
     /// the read-failure streak and changes nothing else. A missing token is not counted.
     async fn check(env: &Env, st: State) -> State {
+        let Some(rw) = Railway::new(env) else {
+            console_warn!("watchdog: RAILWAY_TOKEN is not set; watching nothing");
+            return st;
+        };
         let Some(ws) = var(env, "WORKSPACE_ID").filter(|w| core::is_id(w)) else {
             console_error!("watchdog: WORKSPACE_ID is missing or malformed");
             return core::record_read_failure(now_s(), st);
@@ -96,13 +100,6 @@ mod worker_glue {
             Err(e) => {
                 console_error!("watchdog: {e}");
                 return core::record_read_failure(now_s(), st);
-            }
-        };
-        let rw = match Railway::new(env) {
-            Some(r) => r,
-            None => {
-                console_warn!("watchdog: RAILWAY_TOKEN is not set; watching nothing");
-                return st;
             }
         };
         let data = match rw.query(&services_query(&ws)).await {
