@@ -1,6 +1,6 @@
 // Local stand-in for the Railway GraphQL API, a health URL, and the GitHub issues API.
 // Test-only: driven by tests/smoke.sh. Usage: node tests/mock.mjs <port>
-//   POST /__set     merge JSON into the fake world (services, billing, billingFail, failIds, health, readFail)
+//   POST /__set     merge JSON into the fake world (services, billing, billingFail, failIds, health, failRailway)
 //   GET  /__log     {calls: [...railway mutations...], issues: [...], comments: [...], authFails}
 import http from "node:http";
 
@@ -10,7 +10,7 @@ const world = {
   billingFail: false,
   failIds: [],
   health: {},
-  readFail: false, // true: the Railway inventory (projects) query answers with an error
+  failRailway: false, // true: the Railway inventory (projects) query returns HTTP 503
   inventoryDelayMs: 0,
   // env id -> project/env names and services
   envs: {
@@ -98,10 +98,6 @@ function graphql(q) {
     const b = world.billing;
     return { data: { workspace: { customer: { currentUsage: b.usage, usageLimit: { softLimit: b.hard, hardLimit: b.hard, isOverLimit: b.over } } } } };
   }
-  if (q.includes("projects(") && world.readFail) {
-    log.readFails = (log.readFails || 0) + 1;
-    return { errors: [{ message: "mock: inventory read failure" }] };
-  }
   if (q.includes("projects(")) return { data: projects() };
   return { errors: [{ message: "mock: unknown query" }] };
 }
@@ -132,6 +128,7 @@ http
       }
       if (json.query.includes("projects(")) {
         log.inventoryReads++;
+        if (world.failRailway) return send(res, 503, { message: "mock: inventory unavailable" });
         if (world.inventoryDelayMs > 0) {
           await new Promise((resolve) => setTimeout(resolve, world.inventoryDelayMs));
         }

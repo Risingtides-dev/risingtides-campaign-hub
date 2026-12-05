@@ -88,11 +88,12 @@ Or add the service to `skip` in `WATCH` for good.
 If the Railway inventory cannot be read (network error, bad token, API error), or `WORKSPACE_ID`
 or `WATCH` is invalid, that minute does nothing on Railway: no restarts, no deploys, and an open
 incident is never closed (an unreadable Railway proves nothing about recovery). The saved tries
-and health counters are kept. The worker counts these failures in a row (`read_failures` in
-`state`) and, at the fifth, adds one note to the alert issue (opening one if needed). The count
-goes back to zero on the first good read, and an incident that is really over is then closed as
-usual. Without `RAILWAY_TOKEN`, the watchdog stays unarmed and skips configuration validation,
-preserving the saved streak and continuing to deliver queued alerts.
+and health counters are kept. The worker counts one failure per tick in `state.read_fail_streak`.
+The fifth consecutive failure queues one alert on the open incident, or opens an incident if
+needed. Further failures in that streak queue no additional alert. The first successful inventory
+read resets the streak before normal recovery evaluation. Without `RAILWAY_TOKEN`, the watchdog
+stays unarmed and skips configuration validation, preserving the saved streak and continuing to
+deliver queued alerts.
 
 ## State and tick lease
 
@@ -111,7 +112,7 @@ Object starts with empty state on first use. Editing the KV mirror cannot seed o
 
 ```sh
 wrangler tail railway-watchdog
-wrangler kv key get state --binding WATCHDOG --remote         # tries, incident, outbox, read_failures, billing_failures
+wrangler kv key get state --binding WATCHDOG --remote         # tries, incident, outbox, read_fail_streak, billing_failures
 ```
 
 ## Layout and tests
