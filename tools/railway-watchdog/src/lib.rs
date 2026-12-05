@@ -147,7 +147,7 @@ mod worker_glue {
         let rw = Railway::new(env);
         let (st, actions) = if core::actions_paused(&paused_read) {
             console_log!("watchdog paused (KV key 'paused' is set or unreadable): no actions");
-            (old.clone(), vec![])
+            (check_paused(rw.as_ref(), env, old.clone()).await, vec![])
         } else {
             check(env, rw.as_ref(), old.clone()).await
         };
@@ -192,7 +192,40 @@ mod worker_glue {
         Ok(())
     }
 
-    /// Read Railway and propose a decision. Failure to read Railway or the watch settings counts toward
+    /// Paused tick: read the Railway inventory only (no health checks, billing calls or
+    /// recovery actions) and close an open incident when every watched service is up and no
+    /// watched environment is missing. Read failures here leave the state, streak included, as is.
+    async fn check_paused(rw: Option<&Railway>, env: &Env, st: State) -> State {
+        let Some(rw) = rw else {
+            console_warn!("watchdog: RAILWAY_TOKEN is not set; watching nothing");
+            return st;
+        };
+        let Some(ws) = var(env, "WORKSPACE_ID").filter(|w| core::is_id(w)) else {
+            console_error!("watchdog: WORKSPACE_ID is missing or malformed");
+            return st;
+        };
+        let watch = match core::parse_watch(&var(env, "WATCH").unwrap_or_default()) {
+            Ok(w) => w,
+            Err(e) => {
+                console_error!("watchdog: {e}");
+                return st;
+            }
+        };
+        let data = match rw.query(&services_query(&ws)).await {
+            Ok(d) => d,
+            Err(e) => {
+                console_warn!("watchdog: could not read Railway: {e}");
+                return st;
+            }
+        };
+        let (services, missing) = core::collect(&data, &watch);
+        if !missing.is_empty() {
+            console_error!("watchdog: Railway does not list watched environment(s) {missing:?}");
+        }
+        core::paused_tick(now_s(), &services, &missing, st)
+    }
+
+    /// Read Railway and propose a decision. A failure to read Railway or the watch settings counts toward
     /// the read-failure streak and changes nothing else. A missing token is not counted.
     async fn check(env: &Env, rw: Option<&Railway>, st: State) -> (State, Vec<Action>) {
         let Some(rw) = rw else {

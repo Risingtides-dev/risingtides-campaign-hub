@@ -82,9 +82,20 @@ wrangler kv key delete paused --binding WATCHDOG --remote     # resume
 
 Any value that is not blank pauses it. A missing key, or a value of only spaces, does not.
 If the watchdog cannot read the `paused` key at all, it pauses itself for that minute (fail
-closed): it checks nothing, changes nothing on Railway and keeps its saved tries and health
-counters as they were. Alerts already queued still go out. Checks resume on their own once the
+closed): it changes nothing on Railway and keeps its saved tries and health counters as they
+were. Alerts already queued still go out. Checks resume on their own once the
 key reads as missing or blank.
+
+During a paused minute the watchdog still:
+
+1. Reads the Railway inventory once (read-only: no health checks, billing calls or restarts).
+2. Delivers alerts already queued.
+3. Closes an open incident if every watched service is back up **and** every watched
+   environment is listed by Railway. A missing environment is not enough evidence to close.
+
+So a maintenance window that ends with everything up closes the alert issue without waiting
+for you to unpause. A failed Railway read while paused changes nothing, including the
+read-failure count below.
 
 Or add the service to `skip` in `WATCH` for good.
 
