@@ -33,6 +33,9 @@ _OPERATOR_AUTH_ENDPOINTS = frozenset({
     "sound_assignments.operator_logout",
 })
 
+_SESSION_KEY = "sound_operator"
+_CSRF_KEY = "sound_csrf"
+
 _MAX_OPERATOR_LOGIN_SOURCES = 10_000
 _OPERATOR_SOURCE_INSERT_LOCK = 0x6F70657261746F72
 
@@ -206,8 +209,8 @@ def _same_origin() -> bool:
 
 
 def _live_session() -> bool:
-    token = session.get("sound_csrf")
-    return session.get("sound_operator") is True and isinstance(token, str) and bool(token)
+    token = session.get(_CSRF_KEY)
+    return session.get(_SESSION_KEY) is True and isinstance(token, str) and bool(token)
 
 
 @sound_assignments_bp.before_request
@@ -226,7 +229,7 @@ def operator_gate():
         return _operator_error("Operator login required.", 401)
     if request.method not in SAFE_METHODS:
         supplied = request.headers.get("X-CSRF-Token", "")
-        if not _same_origin() or not hmac.compare_digest(supplied.encode(), session["sound_csrf"].encode()):
+        if not _same_origin() or not hmac.compare_digest(supplied.encode(), session[_CSRF_KEY].encode()):
             return _operator_error("Same-origin request with a valid CSRF token is required.", 403)
     return None
 
@@ -247,16 +250,16 @@ def operator_login():
         return _operator_error("Invalid password.", 401)
     session.clear()
     session.permanent = True
-    session["sound_operator"] = True
-    session["sound_csrf"] = secrets.token_urlsafe(32)
-    return _no_store(jsonify(authenticated=True, csrf_token=session["sound_csrf"]))
+    session[_SESSION_KEY] = True
+    session[_CSRF_KEY] = secrets.token_urlsafe(32)
+    return _no_store(jsonify(authenticated=True, csrf_token=session[_CSRF_KEY]))
 
 
 @sound_assignments_bp.get("/session")
 def operator_session():
     """Resume a live session without the password; anonymous callers get no token."""
     if _live_session():
-        return _no_store(jsonify(authenticated=True, csrf_token=session["sound_csrf"]))
+        return _no_store(jsonify(authenticated=True, csrf_token=session[_CSRF_KEY]))
     return _no_store(jsonify(authenticated=False))
 
 
