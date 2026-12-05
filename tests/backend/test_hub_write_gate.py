@@ -34,6 +34,7 @@ EXEMPT = {
     "payout_batches.remove_item", "payout_batches.sync_batch",
     "slack_events.slack_events", "webhooks.notion_webhook",
     "staff_auth.login", "staff_auth.logout",
+    "sound_assignments.operator_login", "sound_assignments.operator_logout",
 }
 
 
@@ -117,7 +118,8 @@ def test_exempt_mutations_never_see_the_gate(app, monkeypatch):
     monkeypatch.delenv("HUB_WRITE_KEY")
     client = app.test_client()
     for endpoint, method, path in _mutations(app):
-        if endpoint in EXEMPT:
+        # Operator login/logout skip this gate; their blueprint gate has its own tests.
+        if endpoint in EXEMPT and not endpoint.startswith("sound_assignments."):
             response = client.open(path, method=method, json={})
             assert response.get_json() == {"sentinel": endpoint}, endpoint
 
@@ -189,7 +191,7 @@ def staff_app(db):
     ("POST", "/api/campaign/x/edit", {"completion_status": "completed"}),
     ("POST", "/api/campaign/x/creator/add", {}), ("POST", "/api/inbox", {}),
     ("PATCH", "/api/library/creators/x", {}), ("POST", "/api/campaign/x/outreach/add", {}),
-    ("POST", "/api/sound-assignments/pages/x/playlist/songs", {}), ("POST", "/api/tracker-groups", {}),
+    ("POST", "/api/tracker-groups", {}),
     ("PATCH", "/api/trackers/x", {"group_id": 1}),
     ("PATCH", "/api/trackers/x", {"campaign_slug": "x"}),
 ])

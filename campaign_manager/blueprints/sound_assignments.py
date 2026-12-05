@@ -12,20 +12,26 @@ import hashlib
 import hmac
 import ipaddress
 import os
+import secrets
 import time
 from urllib.parse import urlencode
 
 import requests
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request, session
 from sqlalchemy import func, select, text
 
 from campaign_manager import db
 from campaign_manager.models import SoundOperatorLoginState
 
-from campaign_manager.utils.hub_auth import guard_mutating_methods
+from campaign_manager.utils.hub_auth import MIN_KEY_LENGTH, SAFE_METHODS, WRITE_KEY_HEADER, configured_key
 
 sound_assignments_bp = Blueprint("sound_assignments", __name__, url_prefix="/api/sound-assignments")
-sound_assignments_bp.before_request(guard_mutating_methods)
+
+_OPERATOR_AUTH_ENDPOINTS = frozenset({
+    "sound_assignments.operator_login",
+    "sound_assignments.operator_session",
+    "sound_assignments.operator_logout",
+})
 
 _MAX_OPERATOR_LOGIN_SOURCES = 10_000
 _OPERATOR_SOURCE_INSERT_LOCK = 0x6F70657261746F72
@@ -155,6 +161,111 @@ def prune_sound_operator_login_state(*, now: int | None = None, max_seconds: flo
         if count < 500:
             break
     return removed
+
+
+# ── Operator session gate ──────────────────────────────────────────────────
+
+
+def _no_store(response):
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _operator_error(message: str, status: int, code: str | None = None):
+    body = {"error": message}
+    if code:
+        body["code"] = code
+    return _no_store(jsonify(body)), status
+
+
+def _operator_configured() -> bool:
+    password = _operator_password()
+    if len(password) < MIN_KEY_LENGTH or hmac.compare_digest(password.encode(), configured_key().encode()):
+        return False
+    secret = current_app.secret_key
+    if not current_app.config.get("TESTING") and not (isinstance(secret, str) and secret.strip()):
+        return False
+    return bool((current_app.config.get("CONTENT_LAB_HUB_API_KEY") or "").strip())
+
+
+def _service_key_presented() -> bool:
+    """A configured Hub key sent by a server-side caller, not one a staff session lent a browser."""
+    key = configured_key()
+    supplied = request.headers.get(WRITE_KEY_HEADER)
+    return (len(key) >= MIN_KEY_LENGTH and supplied is not None and not getattr(g, "hub_staff_email", None)
+            and hmac.compare_digest(supplied.encode(), key.encode()))
+
+
+def _same_origin() -> bool:
+    if request.headers.get("Sec-Fetch-Site") not in (None, "same-origin"):
+        return False
+    allowed = {f"https://{request.host}"}
+    if current_app.config.get("TESTING") or current_app.debug:
+        allowed.add(f"http://{request.host}")
+    return request.headers.get("Origin") in allowed
+
+
+def _live_session() -> bool:
+    token = session.get("sound_csrf")
+    return session.get("sound_operator") is True and isinstance(token, str) and bool(token)
+
+
+@sound_assignments_bp.before_request
+def operator_gate():
+    endpoint = request.endpoint
+    auth_route = endpoint in _OPERATOR_AUTH_ENDPOINTS
+    if request.method == "OPTIONS":
+        return None
+    if not auth_route and _service_key_presented():
+        return None
+    if not _operator_configured():
+        return _operator_error("Operator access is not configured.", 503, "sound_operator_unconfigured")
+    if auth_route:
+        return None
+    if not _live_session():
+        return _operator_error("Operator login required.", 401)
+    if request.method not in SAFE_METHODS:
+        supplied = request.headers.get("X-CSRF-Token", "")
+        if not _same_origin() or not hmac.compare_digest(supplied.encode(), session["sound_csrf"].encode()):
+            return _operator_error("Same-origin request with a valid CSRF token is required.", 403)
+    return None
+
+
+@sound_assignments_bp.post("/login")
+def operator_login():
+    if not _same_origin():
+        return _operator_error("Same-origin request required.", 403)
+    body = request.get_json(silent=True)
+    password = body.get("password") if isinstance(body, dict) else None
+    # Non-ASCII text cannot match and would break the constant-time comparison.
+    outcome = _check_operator_login(password if isinstance(password, str) and password.isascii() else "")
+    if outcome == "limited":
+        return _operator_error("Too many attempts. Try again later.", 429)
+    if outcome == "unavailable":
+        return _operator_error("Operator login is unavailable.", 503, "sound_operator_unavailable")
+    if outcome != "ok":
+        return _operator_error("Invalid password.", 401)
+    session.clear()
+    session.permanent = True
+    session["sound_operator"] = True
+    session["sound_csrf"] = secrets.token_urlsafe(32)
+    return _no_store(jsonify(authenticated=True, csrf_token=session["sound_csrf"]))
+
+
+@sound_assignments_bp.get("/session")
+def operator_session():
+    """Resume a live session without the password; anonymous callers get no token."""
+    if _live_session():
+        return _no_store(jsonify(authenticated=True, csrf_token=session["sound_csrf"]))
+    return _no_store(jsonify(authenticated=False))
+
+
+@sound_assignments_bp.post("/logout")
+def operator_logout():
+    if not _same_origin():
+        return _operator_error("Same-origin request required.", 403)
+    session.clear()
+    return _no_store(jsonify(authenticated=False))
 
 
 def _lab_url(path: str, query: dict | None = None) -> str:

@@ -230,7 +230,8 @@ class TestSafeMethodsUnguarded:
         assert r.status_code != 503
 
     def test_sound_assignments_get(self, anon_client):
-        # GET /api/sound-assignments/status proxies to the lab; in tests
-        # the lab is not configured — we just verify the guard doesn't fire.
+        # Reads need an operator session (or the service key), not the write key.
+        # Operator access is unconfigured in tests, so the gate answers 503.
         r = anon_client.get("/api/sound-assignments/status")
-        assert r.status_code not in (401, 503)
+        assert r.status_code == 503
+        assert r.get_json()["code"] == "sound_operator_unconfigured"
