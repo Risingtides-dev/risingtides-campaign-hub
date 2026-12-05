@@ -221,8 +221,10 @@ def send_outreach(slug):
     if not isinstance(manychat_key, str) or not manychat_key.strip():
         return jsonify({"ok": False, "error": "Outreach delivery is not configured", "sent": [], "errors": []}), 503
 
-    data = request.get_json(force=True, silent=True) or {}
-    message_template = data.get("message_template", "") or ""
+    data = request.get_json(force=True, silent=True)
+    message_template = data.get("message_template") if isinstance(data, dict) else None
+    if not isinstance(message_template, str) or not message_template.strip():
+        return jsonify({"ok": False, "error": "message_template is required", "sent": [], "errors": []}), 400
     campaign = db.get_campaign(slug) or {}
 
     messages = db.get_outreach_messages(campaign_id)

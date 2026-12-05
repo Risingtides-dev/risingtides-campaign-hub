@@ -95,3 +95,19 @@ def test_send_requires_write_key(db, anon_client, delivery):
         assert anon_client.post(SEND_URL, json=SEND_PAYLOAD).status_code == 401
         post.assert_not_called()
     assert db.get_outreach_message(delivery, "alice")["status"] == "draft"
+
+
+@pytest.mark.parametrize("body", [
+    {"json": {}}, {"json": {"message_template": "  "}}, {"json": {"message_template": 5}},
+    {"json": ["x"]}, {"data": "not json", "content_type": "application/json"},
+])
+def test_invalid_template_rejected_before_claim(db, client, delivery, body):
+    with patch("requests.post") as post, patch.object(db, "get_outreach_messages") as read:
+        response = client.post(SEND_URL, **body)
+        assert response.status_code == 400
+        assert response.get_json() == {
+            "ok": False, "error": "message_template is required", "sent": [], "errors": [],
+        }
+        post.assert_not_called()
+        read.assert_not_called()
+    assert db.get_outreach_message(delivery, "alice")["status"] == "draft"
