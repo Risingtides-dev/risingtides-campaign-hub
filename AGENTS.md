@@ -94,7 +94,7 @@ Campaign CRM integration, campaign delivery reporting, and creator operations.
 
 ## Verification
 
-- Run `python -m pytest -q tests/backend/test_hub_write_gate.py tests/backend/test_staff_access.py` for mutation inventory, staff browser delegation, explicit credentials, key-only operations, staff hostname parity, session sign-in/expiry/rotation, sign-in limits, service scope, open operations, origin enforcement, health, creator routing and Slack signatures.
+- Run `python -m pytest -q tests/backend/test_hub_write_gate.py tests/backend/test_blueprints_campaigns.py tests/backend/test_blueprints_migrate.py tests/backend/test_staff_access.py` for mutation inventory, staff browser delegation, explicit credentials, key-only operations, concurrent-create serialization, migration auth, staff hostname parity, session sign-in/expiry/rotation, sign-in limits, service scope, open operations, origin enforcement, health, creator routing and Slack signatures.
 
 - Run `python -m pytest -q tests/backend/test_client_campaign_autolink.py` for partner rule parsing, CRM attribution, release matching and the add-only job.
 - Run `python -m pytest -q tests/backend/test_client_campaigns.py tests/test_round_report_isolation.py` for credential and ownership checks, idempotent submission, staff review, and report boundaries. Set `TEST_POSTGRES_DATABASE_URL` to a disposable PostgreSQL database for the concurrent replay test.
