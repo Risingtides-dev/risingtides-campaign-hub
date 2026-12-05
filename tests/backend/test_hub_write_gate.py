@@ -243,3 +243,77 @@ def test_service_grants_still_need_the_key_and_stay_scoped(staff_app):
     assert ungranted.status_code == 401 and ungranted.headers["X-Hub-Auth"] == "sign-in"
     opened = client.post("/api/inbox/x/dismiss", base_url=HUB)
     assert (opened.status_code, _code(opened)) == (401, "unauthorized")
+
+
+def _make_sig(secret: str, ts: str, body: bytes) -> str:
+    base = b"v0:" + ts.encode() + b":" + body
+    return "v0=" + hmac.new(secret.encode(), base, hashlib.sha256).hexdigest()
+
+
+class TestStaffAuthPrecedence:
+    """Staff login and logout answer for themselves; the write gate never intercepts them."""
+
+    def test_login_and_logout_ignore_unconfigured_write_key(self, staff_app, monkeypatch):
+        monkeypatch.delenv("HUB_WRITE_KEY")
+        client = staff_app.test_client()
+        bad = client.post("/api/auth/login", base_url=HUB, headers={"Origin": HUB},
+                          json={"email": "john@risingtidesent.com", "password": "wrong-password"})
+        assert bad.status_code != 503 and _code(bad) != "hub_write_unconfigured"
+        good = client.post("/api/auth/login", base_url=HUB, headers={"Origin": HUB},
+                           json={"email": "john@risingtidesent.com", "password": PASSWORD})
+        assert good.status_code == 200
+        assert _code(good) != "hub_write_unconfigured"
+        out = client.post("/api/auth/logout", base_url=HUB, headers={"Origin": HUB})
+        assert out.status_code == 200
+        assert _code(out) != "hub_write_unconfigured"
+
+
+class TestSlackEventsExempt:
+    """Slack events authenticate by signature, not by the Hub write key."""
+
+    def _post(self, app, body, headers):
+        return app.test_client().post("/api/webhooks/slack/events", data=body,
+                                      content_type="application/json", headers=headers)
+
+    def test_unconfigured_write_key_does_not_block_signed_events(self, app, monkeypatch):
+        monkeypatch.delenv("HUB_WRITE_KEY")
+        app.config["SLACK_SIGNING_SECRET"] = SLACK_SECRET
+        body = json.dumps({"type": "url_verification", "challenge": "c-2"}).encode()
+        ts = str(int(time.time()))
+        response = self._post(app, body, {"X-Slack-Request-Timestamp": ts,
+                                          "X-Slack-Signature": _make_sig(SLACK_SECRET, ts, body)})
+        assert response.status_code == 200 and "c-2" in response.get_data(as_text=True)
+
+    def test_bad_signature_returns_slack_error_not_gate_error(self, app, monkeypatch):
+        monkeypatch.delenv("HUB_WRITE_KEY")
+        app.config["SLACK_SIGNING_SECRET"] = SLACK_SECRET
+        body = json.dumps({"type": "event_callback"}).encode()
+        ts = str(int(time.time()))
+        response = self._post(app, body, {"X-Slack-Request-Timestamp": ts,
+                                          "X-Slack-Signature": _make_sig("other-secret", ts, body)})
+        assert response.status_code == 401
+        assert response.get_json() == {"error": "Invalid Slack signature"}
+        assert _code(response) is None
+
+
+class TestNotionWebhookExempt:
+    """The Notion webhook keeps its own shared-secret check, independent of the write gate."""
+
+    def test_not_blocked_by_write_gate(self, app, monkeypatch):
+        monkeypatch.setenv("NOTION_WEBHOOK_SECRET", "n" * 40)
+        response = app.test_client().post("/api/webhooks/notion", json={},
+                                          headers={"X-Notion-Webhook-Secret": "wrong"})
+        assert (response.status_code, _code(response)) == (401, "unauthorized")
+        assert response.get_json().get("error") != "hub_write_unconfigured"
+
+    def test_unconfigured_write_key_still_enforces_notion_secret(self, app, monkeypatch):
+        monkeypatch.delenv("HUB_WRITE_KEY")
+        monkeypatch.setenv("NOTION_WEBHOOK_SECRET", "n" * 40)
+        client = app.test_client()
+        missing = client.post("/api/webhooks/notion", json={})
+        assert (missing.status_code, _code(missing)) == (401, "unauthorized")
+        wrong = client.post("/api/webhooks/notion", json={}, headers={"X-Notion-Webhook-Secret": "bad"})
+        assert (wrong.status_code, _code(wrong)) == (401, "unauthorized")
+        monkeypatch.delenv("NOTION_WEBHOOK_SECRET")
+        unconfigured = client.post("/api/webhooks/notion", json={})
+        assert (unconfigured.status_code, _code(unconfigured)) == (503, "notion_webhook_unconfigured")
