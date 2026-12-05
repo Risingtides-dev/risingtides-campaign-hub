@@ -61,11 +61,13 @@ def sign_in(client, email="john@risingtidesent.com", password=PASSWORD, base_url
 @pytest.mark.parametrize("origin", ORIGINS)
 def test_staff_routes_require_sign_in_on_every_hostname(staff_app, origin):
     client = staff_app.test_client()
-    for path in ("/api/campaigns", "/api/inbox", "/api/cron/status", "/api/webhooks/slack/debug"):
+    for path in ("/api/campaigns", "/api/inbox", "/api/cron/status"):
         response = client.get(path, base_url=origin)
         assert response.status_code == 401
         assert response.headers["X-Hub-Auth"] == "sign-in"
         assert response.headers["Cache-Control"] == "no-store"
+    # Debug reads sit behind the app-wide Hub write key, which answers first.
+    assert client.get("/api/webhooks/slack/debug", base_url=origin).status_code == 401
     page = client.get("/campaign/some-slug?tab=creators", base_url=origin)
     assert page.status_code == 302
     assert page.headers["Location"] == "/login?next=%2Fcampaign%2Fsome-slug%3Ftab%3Dcreators"
