@@ -78,7 +78,7 @@ def _resolve_tracker_display_name(tracker_id: str, campaign_slug: str) -> str:
     try:
         for t in list_tracker_campaigns():
             if (t.get("id") or "") == tid:
-                name = (t.get("name") or "").strip()
+                name = (t.get("display_name") or "").strip() or (t.get("name") or "").strip()
                 if name:
                     return name
                 break
@@ -125,13 +125,18 @@ def _hydrate(
     """
     tid = tracker.get("id") or ""
     original_name = tracker.get("name") or ""
-    override = names.get(tid) or ""
+    revision = tracker.get("display_name_override_revision")
+    upstream_override = tracker.get("display_name_override")
+    display_name = names.get(tid) or original_name
+    # A positive revision also covers a cleared override.
+    if (type(revision) is int and revision > 0) or (revision is None and upstream_override):
+        display_name = tracker.get("display_name") or upstream_override or original_name
     linked_slug = campaign_links.get(tid)
     campaign_obj = campaigns_by_slug.get(linked_slug) if linked_slug else None
     archived_at = archives.get(tid)
     return {
         "id": tid,
-        "name": override or original_name,
+        "name": display_name,
         "original_name": original_name,
         "slug": tracker.get("slug") or "",
         "cobrand_share_url": tracker.get("cobrand_share_link") or "",
