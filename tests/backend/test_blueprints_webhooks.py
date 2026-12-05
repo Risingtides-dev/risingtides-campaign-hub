@@ -384,3 +384,107 @@ class TestSlackSoundsHook:
         monkeypatch.delenv("SLACK_SOUNDS_CHANNEL", raising=False)
         resp = client.post("/api/webhooks/slack/sounds")
         assert resp.status_code == 500
+
+
+def _crm_entry(page_id="page-new", slug="new_track", **extra):
+    return {
+        "notion_page_id": page_id, "title": "New - Track", "slug": slug, "artist": "New",
+        "song": "Track", "official_sound": "", "sound_id": "", "start_date": "",
+        "budget": 750, "content_types": ["Trucktok"], "internal_captions": "line one",
+        **extra,
+    }
+
+
+class TestScheduledCrmSync:
+    @pytest.fixture(autouse=True)
+    def _reset_rotation(self, monkeypatch):
+        from campaign_manager.blueprints import webhooks
+        monkeypatch.setattr(webhooks, "_crm_followup_cursor", "")
+
+    def _seed_links(self, db, count):
+        for i in range(count):
+            db.save_campaign(f"c{i:02d}", {"title": f"C{i}", "notion_page_id": f"page-{i:02d}"})
+
+    def test_request_free_tick_creates_campaign_visible_to_posting(self, db, monkeypatch):
+        from campaign_manager.services import scheduler
+        monkeypatch.setenv("NOTION_API_KEY", "test-key")
+        with patch("campaign_manager.services.notion.query_new_clients", return_value=[_crm_entry()]), patch(
+            "campaign_manager.services.notion.fetch_page_campaign_fields", return_value=None,
+        ):
+            scheduler.run_notion_crm_sync()
+        meta = db.get_campaign("new_track")
+        assert meta["budget"] == 750
+        assert meta["content_types"] == ["Trucktok"]
+        assert [c["slug"] for c in db.list_campaign_captions()] == ["new_track"]
+
+    def test_repeat_poll_preserves_budget_and_creators(self, db):
+        from campaign_manager.blueprints.webhooks import sync_crm_campaigns
+        with patch("campaign_manager.services.notion.query_new_clients", return_value=[_crm_entry()]), patch(
+            "campaign_manager.services.notion.fetch_page_campaign_fields", return_value=None,
+        ):
+            sync_crm_campaigns(scheduled=True)
+            db.update_campaign_fields("new_track", {"budget": 900})
+            db.save_creators("new_track", [{"username": "someone", "rate": 50, "posts_owed": 1}])
+            result = sync_crm_campaigns(scheduled=True)
+        assert result["created"] == []
+        assert db.get_campaign("new_track")["budget"] == 900
+        assert [c["username"] for c in db.get_creators("new_track")] == ["someone"]
+
+    def test_skips_without_credentials_or_storage(self, monkeypatch):
+        from campaign_manager import db as _db
+        from campaign_manager.services import scheduler
+        monkeypatch.delenv("NOTION_API_KEY", raising=False)
+        with patch("campaign_manager.blueprints.webhooks.sync_crm_campaigns") as sync:
+            scheduler.run_notion_crm_sync()
+            monkeypatch.setenv("NOTION_API_KEY", "test-key")
+            monkeypatch.setattr(_db, "is_active", lambda: False)
+            scheduler.run_notion_crm_sync()
+        sync.assert_not_called()
+
+    def test_rotation_advances_through_failures_and_wraps(self, db):
+        from campaign_manager.blueprints.webhooks import sync_crm_campaigns
+        self._seed_links(db, 45)
+        reads = []
+
+        def fake_fetch(page_id):
+            reads.append(page_id)
+            return None  # every page unreadable: the cursor still advances
+
+        with patch("campaign_manager.services.notion.query_new_clients", return_value=[]), patch(
+            "campaign_manager.services.notion.fetch_page_campaign_fields", side_effect=fake_fetch,
+        ):
+            for _ in range(3):
+                sync_crm_campaigns(scheduled=True)
+        ids = [f"page-{i:02d}" for i in range(45)]
+        assert reads == ids[:20] + ids[20:40] + ids[40:] + ids[:15]
+
+    def test_time_budget_stops_new_reads(self, db, monkeypatch):
+        from campaign_manager.blueprints import webhooks
+        self._seed_links(db, 10)
+        now = [0.0]
+        monkeypatch.setattr(webhooks, "_crm_clock", lambda: now[0])
+        reads = []
+
+        def slow_fetch(page_id):
+            reads.append(page_id)
+            now[0] += 10  # three reads exhaust the 30-second budget
+            return None
+
+        with patch("campaign_manager.services.notion.query_new_clients", return_value=[]), patch(
+            "campaign_manager.services.notion.fetch_page_campaign_fields", side_effect=slow_fetch,
+        ):
+            webhooks.sync_crm_campaigns(scheduled=True)
+            assert reads == ["page-00", "page-01", "page-02"]
+            webhooks.sync_crm_campaigns(scheduled=True)
+        assert reads[3:6] == ["page-03", "page-04", "page-05"]
+
+    def test_manual_sync_walks_the_whole_roster(self, client, db):
+        self._seed_links(db, 45)
+        reads = []
+        with patch("campaign_manager.services.notion.query_new_clients", return_value=[]), patch(
+            "campaign_manager.services.notion.fetch_page_campaign_fields",
+            side_effect=lambda page_id: reads.append(page_id),
+        ):
+            resp = client.post("/api/webhooks/notion/sync")
+        assert resp.status_code == 200
+        assert len(reads) == 45

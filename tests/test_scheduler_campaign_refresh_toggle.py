@@ -97,6 +97,13 @@ def test_disabled_campaign_refresh_removes_persisted_due_job_before_resume(tmp_p
         scheduler.init_scheduler(database_url, campaign_refresh_enabled=False)
         assert scheduler._scheduler.running
         assert scheduler._scheduler.get_job("campaign_refresh") is None
+        crm = scheduler._scheduler.get_job("notion_crm_sync")
+        assert crm.func is scheduler.run_notion_crm_sync
+        assert crm.trigger.interval == timedelta(minutes=1)
+        assert crm.coalesce is True and crm.max_instances == 1
+        assert crm.misfire_grace_time == 60
+        # First run is one interval out, so boot never fires it.
+        assert crm.next_run_time > datetime.now(scheduler.EST) + timedelta(seconds=30)
         for retained in ("internal_scrape", "notion_sync", "campaign_niche_refresh",
                          "tides_tracker_pull", "library_stats", "cron_log_janitor",
                          "sound_operator_login_janitor"):

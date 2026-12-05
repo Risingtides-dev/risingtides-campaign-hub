@@ -381,6 +381,15 @@ def init_scheduler(
         misfire_grace_time=300,
     )
 
+    # Shared CRM intake: new Client campaigns and a bounded slice of linked-page
+    # follow-ups every minute, independent of the campaign scraping toggle.
+    # First run is one interval after boot.
+    _scheduler.add_job(
+        run_notion_crm_sync, "interval", minutes=1,
+        id="notion_crm_sync", replace_existing=True,
+        coalesce=True, max_instances=1, misfire_grace_time=60,
+    )
+
     # Conservative Chartmetric campaign linking. Delayed on boot and omitted
     # entirely when credentials are unavailable.
     if os.environ.get("CHARTMETRIC_REFRESH_TOKEN"):
@@ -530,6 +539,28 @@ def init_scheduler(
         "cron_log_janitor every 5 minutes (threshold=%d min)",
         campaign_refresh_enabled, hour, minute, internal_hour, internal_minute, notion_interval,
         tides_interval, reap_threshold,
+    )
+
+
+def run_notion_crm_sync() -> None:
+    """One scheduled CRM intake tick; the same callable as the manual route.
+
+    Skips without Notion credentials or active database storage. Never raises,
+    and logs counts only (no credentials, captions or page content).
+    """
+    if not os.environ.get("NOTION_API_KEY") or not _db.is_active():
+        log.info("CRON: notion_crm_sync skipped (no Notion credentials or database)")
+        return
+    try:
+        from campaign_manager.blueprints.webhooks import sync_crm_campaigns
+        result = sync_crm_campaigns(scheduled=True)
+    except Exception as exc:
+        log.error("CRON: notion_crm_sync failed (%s)", type(exc).__name__)
+        return
+    log.info(
+        "CRON: notion_crm_sync done — created=%d refreshed=%d skipped=%d errors=%d",
+        len(result["created"]), len(result["refreshed"]),
+        len(result["skipped"]), len(result["errors"]),
     )
 
 
