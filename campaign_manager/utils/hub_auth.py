@@ -15,7 +15,7 @@ import logging
 import os
 from functools import wraps
 
-from flask import g, jsonify, request
+from flask import g, jsonify, request, session
 
 from campaign_manager.utils.rate_limit import SlidingWindowLimiter, client_ip
 
@@ -81,6 +81,8 @@ WRITE_GATE_EXEMPT_ENDPOINTS = frozenset({
     "payouts.payout_submit",    # creator link token
     "slack_events.slack_events",  # Slack v0 signature
     "webhooks.notion_webhook",  # NOTION_WEBHOOK_SECRET
+    "sound_assignments.operator_login",   # own session credential
+    "sound_assignments.operator_logout",  # own session credential
 })
 # Payout admin key and staff sign-in/sign-out.
 WRITE_GATE_EXEMPT_PREFIXES = ("payouts.admin_", "payout_batches.", "staff_auth.")
@@ -143,6 +145,14 @@ def install_write_gate(app) -> None:
                     isinstance(body, dict) and body and body.keys() <= {"group_id", "campaign_slug"}
                 ):
                     request.environ["HTTP_X_HUB_WRITE_KEY"] = key
+        # Operator-authenticated sound_assignments mutations: inject the write key so
+        # hub_write_guard passes. CSRF and same-origin are enforced by the blueprint gate.
+        if (endpoint.startswith("sound_assignments.")
+                and WRITE_KEY_HEADER not in request.headers
+                and session.get("sound_operator")):
+            key = configured_key()
+            if len(key) >= MIN_KEY_LENGTH:
+                request.environ["HTTP_X_HUB_WRITE_KEY"] = key
         return hub_write_guard()
 
 
