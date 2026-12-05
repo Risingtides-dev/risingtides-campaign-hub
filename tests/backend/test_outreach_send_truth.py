@@ -105,8 +105,9 @@ def test_200_with_success_body_marks_sent(db, app):
     {"status": None},
     [],
     "success",
+    ValueError("private-provider-body"),
 ])
-def test_200_with_non_success_body_goes_to_unknown_with_reconcile_error(db, app, mc_body):
+def test_200_with_non_success_body_goes_to_unknown_with_reconcile_error(db, app, mc_body, caplog):
     slug = f"truth-200-bad-{abs(hash(str(mc_body))) % 10000}"
     campaign_id = _make_campaign(db, slug=slug)
     _add_draft(db, campaign_id, subscriber_id="sub_bad")
@@ -114,7 +115,10 @@ def test_200_with_non_success_body_goes_to_unknown_with_reconcile_error(db, app,
 
     mock_resp = MagicMock()
     mock_resp.status_code = 200
-    mock_resp.json.return_value = mc_body
+    if isinstance(mc_body, Exception):
+        mock_resp.json.side_effect = mc_body
+    else:
+        mock_resp.json.return_value = mc_body
 
     with patch("campaign_manager.blueprints.outreach.requests.post", return_value=mock_resp):
         with app.test_client() as c:
@@ -122,9 +126,12 @@ def test_200_with_non_success_body_goes_to_unknown_with_reconcile_error(db, app,
             resp = c.post(f"/api/campaign/{slug}/outreach/send", json={"message_template": "Hi"})
 
     body = resp.get_json()
-    assert body["sent"] == []
-    assert any("reconcile" in e["error"] for e in body["errors"])
-    assert db.get_outreach_message(campaign_id, "alice")["status"] == "unknown"
+    assert body == {"ok": False, "sent": [], "errors": [
+        {"username": "alice", "error": "Delivery outcome unknown; reconcile before retry"}]}
+    row = db.get_outreach_message(campaign_id, "alice")
+    assert row["status"] == "unknown"
+    assert not row["sent_at"]
+    assert "private-provider-body" not in resp.get_data(as_text=True) + caplog.text
 
 
 # ── Rate formatting ───────────────────────────────────────────────────
