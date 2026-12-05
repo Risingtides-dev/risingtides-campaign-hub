@@ -256,15 +256,15 @@ mod worker_glue {
             let q = format!(
                 r#"{{ workspace(workspaceId: "{ws}") {{ customer {{ currentUsage usageLimit {{ hardLimit isOverLimit }} }} }} }}"#
             );
-            match self.query(&q).await {
-                Ok(d) => core::parse_billing(&d),
-                Err(e) => {
-                    console_warn!(
-                        "watchdog: could not read the spending cap ({e}); assuming not capped"
-                    );
-                    None
-                }
+            let Ok(data) = self.query(&q).await else {
+                console_warn!("watchdog: spending cap query failed");
+                return None;
+            };
+            let billing = core::parse_billing(&data);
+            if billing.is_none() {
+                console_warn!("watchdog: spending cap response was incomplete");
             }
+            billing
         }
 
         async fn last_ran(&self, env_id: &str, service_id: &str) -> Option<String> {
