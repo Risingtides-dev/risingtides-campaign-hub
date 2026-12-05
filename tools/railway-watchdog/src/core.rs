@@ -377,8 +377,8 @@ pub struct State {
     #[serde(default)]
     pub outbox: Vec<Msg>,
     /// Ticks in a row that Railway's inventory (or the watch configuration) could not be read.
-    #[serde(default)]
-    pub read_failures: u32,
+    #[serde(default, alias = "read_failures")]
+    pub read_fail_streak: u32,
     /// Recovery ticks in a row on which Railway's spending cap could not be read.
     #[serde(default)]
     pub billing_failures: u32,
@@ -458,9 +458,9 @@ pub fn actions_paused<E>(read: &Result<Option<String>, E>) -> bool {
 /// incident, tries and health counters exactly as they were: an unreadable Railway proves
 /// nothing about recovery. Page once when the streak reaches `READ_FAILURE_ALERT_AT`.
 pub fn record_read_failure(now: i64, mut st: State) -> State {
-    st.read_failures = st.read_failures.saturating_add(1);
-    if st.read_failures == READ_FAILURE_ALERT_AT {
-        st.report(now, read_failure_text(st.read_failures));
+    st.read_fail_streak = st.read_fail_streak.saturating_add(1);
+    if st.read_fail_streak == READ_FAILURE_ALERT_AT {
+        st.report(now, read_failure_text(st.read_fail_streak));
     }
     st
 }
@@ -510,7 +510,7 @@ enum Why {
 pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>) {
     let now = inp.now;
     // Reaching `decide` means Railway's inventory was read this tick.
-    st.read_failures = 0;
+    st.read_fail_streak = 0;
     for v in st.tries.values_mut() {
         v.retain(|t| now - *t < lim.window_s);
     }
@@ -1596,25 +1596,31 @@ mod tests {
     fn read_failures_alert_once_at_five_and_keep_state() {
         let svcs = [up("db", true), down("app", false)];
         let (mut st, _) = run(T0, &svcs, &[], CLEAR_BILLING, State::default());
-        let tries = st.tries.clone();
-        let incident = st.incident.clone();
-        let outbox = st.outbox.len();
+        st.health_fails.insert("env1/db".into(), 2);
+        st.billing_failures = 2;
+        let incident = st.incident.as_mut().unwrap();
+        incident.gave_up.insert("env1/other".into());
+        incident.cap_noted = true;
+        incident.budget_noted = true;
+        st.outbox[0].tries = 1;
+        let mut expected = st.clone();
         for i in 1..=4 {
             st = record_read_failure(T0 + i, st);
-            assert_eq!(st.read_failures, i as u32);
-            assert_eq!(st.outbox.len(), outbox);
+            expected.read_fail_streak = i as u32;
+            assert_eq!(st, expected);
         }
         st = record_read_failure(T0 + 5, st);
-        assert_eq!(st.outbox.len(), outbox + 1);
-        assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Comment);
+        let alert = st.outbox.last().unwrap();
+        assert_eq!(alert.kind, MsgKind::Comment);
+        assert!(alert.text.contains("could not read Railway"));
+        expected.outbox.push(alert.clone());
+        expected.read_fail_streak = 5;
+        assert_eq!(st, expected);
         for i in 6..=9 {
             st = record_read_failure(T0 + i, st);
+            expected.read_fail_streak = i as u32;
+            assert_eq!(st, expected);
         }
-        assert_eq!(st.outbox.len(), outbox + 1);
-        assert_eq!(st.read_failures, 9);
-        assert_eq!(st.tries, tries);
-        assert_eq!(st.incident, incident);
-        assert!(!st.outbox.iter().any(|m| m.kind == MsgKind::Close));
     }
 
     #[test]
@@ -1627,7 +1633,7 @@ mod tests {
         assert!(st.incident.is_some());
         let (st, a) = run(T0 + 60, &[up("db", true), up("app", false)], &[], None, st);
         assert!(a.is_empty());
-        assert_eq!(st.read_failures, 0);
+        assert_eq!(st.read_fail_streak, 0);
         assert!(st.incident.is_none());
         assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Close);
         // A new streak counts from zero and alerts again at five.
@@ -1644,8 +1650,19 @@ mod tests {
     #[test]
     fn old_saved_state_without_failure_streaks_still_loads() {
         let st: State = serde_json::from_str(r#"{"tries":{},"outbox":[]}"#).unwrap();
-        assert_eq!(st.read_failures, 0);
+        assert_eq!(st.read_fail_streak, 0);
         assert_eq!(st.billing_failures, 0);
+    }
+
+    #[test]
+    fn saved_read_failure_streak_round_trips() {
+        let legacy: State = serde_json::from_value(json!({ "read_failures": 4 })).unwrap();
+        assert_eq!(legacy.read_fail_streak, 4);
+        let st = record_read_failure(T0, legacy);
+        assert_eq!(st.outbox[0].kind, MsgKind::Open);
+        let saved = serde_json::to_value(&st).unwrap();
+        assert_eq!(saved["read_fail_streak"], 5);
+        assert_eq!(serde_json::from_value::<State>(saved).unwrap(), st);
     }
 }
 

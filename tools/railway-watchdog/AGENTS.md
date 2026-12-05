@@ -13,7 +13,7 @@ Cloudflare Worker (Rust, workers-rs) that revives stopped Railway services from 
 ## Local Contracts
 
 - The KV `paused` key fails closed: a read error or any nonblank value skips every check and Railway action and leaves tries, health counters, incident and read-failure streak unchanged; queued alerts still drain. Only an absent or whitespace-only value allows normal checks.
-- Failure to read the Railway inventory, or an invalid `WORKSPACE_ID` or `WATCH`, increments `State.read_failures` (defaulted, so older saved state loads), keeps the incident and attempts, performs no action and never reports recovery. The fifth consecutive failure alerts once; the first successful inventory read resets the streak. A missing `RAILWAY_TOKEN` stays unarmed and is not counted.
+- Failure to read the Railway inventory, or an invalid `WORKSPACE_ID` or `WATCH`, increments `State.read_fail_streak` (defaulted, with `read_failures` accepted from older saved state), keeps the incident and attempts, performs no action and never reports recovery. The fifth consecutive failure alerts once; the first successful inventory read resets the streak. A missing `RAILWAY_TOKEN` stays unarmed and is not counted.
 - The `WatchdogBrain` Durable Object owns state and a 90-second tick lease. Commit attempts before starting Railway actions or delivering queued alerts, stop starting work after 40 seconds, and save delivery results before releasing the lease. KV `state` is a diagnostic mirror.
 
 ## Work Guidance
