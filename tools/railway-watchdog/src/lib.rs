@@ -92,11 +92,16 @@ mod worker_glue {
         Ok(())
     }
 
-    /// Look at Railway, decide, act. Any failure to read Railway leaves the state untouched.
+    /// Look at Railway, decide, act. Read failures update the alert streak without recovery.
     /// When `actions_paused` is true (KV read error or nonblank pause key) the watchdog skips
     /// recovery and preserves saved attempts; it still closes an open incident if all services
     /// appear up (the normal lease-release path).
     async fn check(env: &Env, mut st: State, actions_paused: bool) -> State {
+        let Some(rw) = Railway::new(env) else {
+            // Missing token: unarmed — do not increment the read-fail streak.
+            console_warn!("watchdog: RAILWAY_TOKEN is not set; watching nothing");
+            return st;
+        };
         let Some(ws) = var(env, "WORKSPACE_ID").filter(|w| core::is_id(w)) else {
             console_error!("watchdog: WORKSPACE_ID is missing or malformed");
             core::record_read_failure(&mut st, now_s());
@@ -107,14 +112,6 @@ mod worker_glue {
             Err(e) => {
                 console_error!("watchdog: {e}");
                 core::record_read_failure(&mut st, now_s());
-                return st;
-            }
-        };
-        let rw = match Railway::new(env) {
-            Some(r) => r,
-            None => {
-                // Missing token: unarmed — do not increment the read-fail streak.
-                console_warn!("watchdog: RAILWAY_TOKEN is not set; watching nothing");
                 return st;
             }
         };
