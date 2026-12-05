@@ -1,7 +1,7 @@
 """Network and outreach quotes: cent-precise rates, integral post counts, literal handles."""
 import pytest
 
-from campaign_manager.models import Campaign, OutreachMessage
+from campaign_manager.models import Campaign, NetworkCreator, OutreachMessage
 
 
 def _campaign(db, slug="truth"):
@@ -84,3 +84,130 @@ def test_literal_identity_for_read_update_remove(db):
     assert db.remove_network_creator("a_") is False
     assert db.remove_network_creator("a_b") is True
     assert db.get_network_creator("axb")["default_rate"] == 2
+
+
+# ── ManyChat delivery key guard ──────────────────────────────────────
+
+
+def _send_url(slug="truth"):
+    return f"/api/campaign/{slug}/outreach/send"
+
+
+def _setup_send(db, slug="truth-send"):
+    with db.get_session() as s:
+        c = Campaign(slug=slug, title="Send", artist="A", song="S")
+        s.add(c)
+        s.commit()
+        cid = c.id
+    with db.get_session() as s:
+        s.add(NetworkCreator(username="alice", manychat_subscriber_id="sub-001"))
+        s.commit()
+    db.add_outreach_messages(cid, [{"username": "alice", "rate": 50, "posts": 1}])
+    return cid
+
+
+@pytest.mark.parametrize("bad_key", [None, "", "   ", 5])
+def test_bad_manychat_key_returns_503_before_drafts(db, client, bad_key, monkeypatch):
+    cid = _setup_send(db)
+    client.application.config["MANYCHAT_API_KEY"] = bad_key
+
+    import requests as req_mod
+    calls = []
+    monkeypatch.setattr(req_mod, "post", lambda *a, **kw: calls.append((a, kw)))
+
+    resp = client.post(_send_url("truth-send"), json={"message_template": "hi"})
+    assert resp.status_code == 503
+    assert resp.get_json() == {"ok": False, "error": "Outreach delivery is not configured", "sent": [], "errors": []}
+    assert calls == []
+    assert db.get_outreach_message(cid, "alice")["status"] == "draft"
+
+
+def test_503_exact_shape(db, client):
+    _setup_send(db, slug="truth-shape")
+    client.application.config["MANYCHAT_API_KEY"] = None
+    resp = client.post(_send_url("truth-shape"), json={})
+    assert resp.status_code == 503
+    body = resp.get_json()
+    assert set(body.keys()) == {"ok", "error", "sent", "errors"}
+    assert body["ok"] is False
+    assert body["sent"] == []
+    assert body["errors"] == []
+
+
+def _mock_post(monkeypatch, status_code=200, json_body=None, raise_exc=None):
+    import requests as req_mod
+
+    class FakeResponse:
+        def __init__(self):
+            self.status_code = status_code
+
+        def json(self):
+            if json_body is None:
+                raise ValueError("no json")
+            return json_body
+
+    def fake_post(*args, **kwargs):
+        if raise_exc:
+            raise raise_exc
+        return FakeResponse()
+
+    monkeypatch.setattr(req_mod, "post", fake_post)
+
+
+def test_confirmed_200_success_moves_to_sent(db, client, monkeypatch):
+    cid = _setup_send(db, slug="truth-confirmed")
+    client.application.config["MANYCHAT_API_KEY"] = "valid-key-xxxxxxxxxxxxxxxxxxxxxxxx"
+    _mock_post(monkeypatch, status_code=200, json_body={"status": "success"})
+
+    resp = client.post(_send_url("truth-confirmed"), json={"message_template": "hi {creator}"})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["ok"] is True
+    assert body["sent"] == ["alice"]
+    assert body["errors"] == []
+    assert db.get_outreach_message(cid, "alice")["status"] == "sent"
+
+
+def test_unconfirmed_200_body_moves_to_unknown(db, client, monkeypatch):
+    cid = _setup_send(db, slug="truth-unconfirmed")
+    client.application.config["MANYCHAT_API_KEY"] = "valid-key-xxxxxxxxxxxxxxxxxxxxxxxx"
+    _mock_post(monkeypatch, status_code=200, json_body={"status": "failed"})
+
+    resp = client.post(_send_url("truth-unconfirmed"), json={"message_template": "hi"})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["sent"] == []
+    assert body["errors"][0]["username"] == "alice"
+    assert db.get_outreach_message(cid, "alice")["status"] == "unknown"
+
+
+@pytest.mark.parametrize("rate,expected", [
+    (125.75, "$125.75"),
+    (125.00, "$125.00"),
+    (50.00, "$50.00"),
+    (0.50, "$0.50"),
+])
+def test_send_personalizes_rate_format(db, client, monkeypatch, rate, expected):
+    slug = f"truth-rate-{int(rate * 100)}"
+    cid = _setup_send(db, slug=slug)
+    db.update_outreach_message(cid, "alice", {"rate_offered": rate})
+    client.application.config["MANYCHAT_API_KEY"] = "valid-key-xxxxxxxxxxxxxxxxxxxxxxxx"
+
+    captured = {}
+
+    import requests as req_mod
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"status": "success"}
+
+    def capture_post(url, headers=None, json=None, timeout=None):
+        captured["text"] = json["data"]["content"]["messages"][0]["text"]
+        return FakeResponse()
+
+    monkeypatch.setattr(req_mod, "post", capture_post)
+
+    client.post(_send_url(slug), json={"message_template": "${rate}"})
+    assert captured["text"] == expected
