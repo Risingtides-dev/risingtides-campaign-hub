@@ -92,3 +92,12 @@ def _fresh_campaign_list_cache():
     clear_campaign_list_cache()
     yield
     clear_campaign_list_cache()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_hub_write_failure_limiter():
+    """The write-key failure limiter is process-wide; failures must not leak between tests."""
+    from campaign_manager.utils.hub_auth import _failure_limiter
+    _failure_limiter.reset()
+    yield
+    _failure_limiter.reset()
