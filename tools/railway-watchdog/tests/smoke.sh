@@ -67,6 +67,8 @@ n=$(ncalls); tick
 expect "nothing while the database starts"  "$(calls_since "$n")" '[]'
 
 echo "== database up: code services come back; a lost image falls back to a fresh build"
+# mock.mjs serves app's deployment history oldest-first (app-older → app-old → f2 → f3);
+# the watchdog must sort by createdAt to pick app-old over the older eligible deployment.
 set_ '{"services":{"pg":{"latest":"SUCCESS","active":[["pg-new","SUCCESS"]]}},"failIds":["bk-old"]}'
 n=$(ncalls); tick
 expect "newest app image restored from reversed history, cron falls back" "$(calls_since "$n")" \

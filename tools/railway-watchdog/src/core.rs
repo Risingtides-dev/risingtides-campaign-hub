@@ -1466,6 +1466,23 @@ mod tests {
     }
 
     #[test]
+    fn last_ran_compares_fractional_and_whole_timestamps() {
+        // Exercise the PR's fractional timestamp cases through the shared RFC3339 parser.
+        let rows = [
+            ("whole", "REMOVED", "2026-10-06T07:43:27Z"),
+            ("tenths", "REMOVED", "2026-10-06T07:43:27.1Z"),
+            ("hundredths", "REMOVED", "2026-10-06T07:43:27.12Z"),
+            ("milliseconds", "REMOVED", "2026-10-06T07:43:27.123+00:00"),
+        ];
+        assert_eq!(last_ran(&deployment_history(&rows)), Some("milliseconds"));
+        assert_eq!(
+            last_ran(&deployment_history(&rows[..3])),
+            Some("hundredths")
+        );
+        assert_eq!(last_ran(&deployment_history(&rows[..2])), Some("tenths"));
+    }
+
+    #[test]
     fn config_parsing() {
         assert!(parse_watch("[]").is_err());
         assert!(parse_watch("nope").is_err());
