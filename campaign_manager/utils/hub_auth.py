@@ -15,7 +15,7 @@ import logging
 import os
 from functools import wraps
 
-from flask import g, jsonify, request
+from flask import g, jsonify, request, session
 
 from campaign_manager.utils.rate_limit import SlidingWindowLimiter, client_ip
 
@@ -152,6 +152,14 @@ def install_write_gate(app) -> None:
                     isinstance(body, dict) and body and body.keys() <= {"group_id", "campaign_slug"}
                 ):
                     request.environ["HTTP_X_HUB_WRITE_KEY"] = key
+        elif (endpoint.startswith("sound_assignments.") and WRITE_KEY_HEADER not in request.headers
+                and session.get("sound_operator")):
+            # An operator session lends the key to this gate only. The blueprint
+            # gate still demands the live session, same Origin and CSRF token.
+            key = configured_key()
+            if len(key) >= MIN_KEY_LENGTH:
+                request.environ["HTTP_X_HUB_WRITE_KEY"] = key
+                g.hub_operator_delegated = True
         return hub_write_guard()
 
 
