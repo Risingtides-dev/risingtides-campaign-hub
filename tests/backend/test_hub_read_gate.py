@@ -36,6 +36,9 @@ def _env(monkeypatch):
 
 def _reads(app):
     """(endpoint, path) for every GET rule; views become sentinels so nothing leaves the process."""
+    # Isolate the app-wide read gate from blueprint auth, covered by the operator
+    # session tests. Keep every read in the inventory and the app-wide hooks active.
+    app.before_request_funcs["sound_assignments"] = []
     out = []
     for rule in app.url_map.iter_rules():
         if "GET" in (rule.methods or ()) and rule.endpoint not in ("static", "serve_frontend"):
@@ -129,6 +132,27 @@ def test_exempt_paths_and_methods_with_flag_on(app, monkeypatch):
         assert client.get(path).get_json() == {"sentinel": endpoint}, endpoint
     assert client.options("/api/paypal/someone").status_code == 200
     assert client.options("/api/library/creators").status_code == 200
+
+
+def test_operator_session_keeps_own_auth_with_read_gate_enabled(app, monkeypatch):
+    # Use the real handler and blueprint guard, without the sentinel helper.
+    monkeypatch.setenv("HUB_READ_KEY_REQUIRED", "1")
+    monkeypatch.delenv("SOUND_ASSIGNMENTS_OPERATOR_PASSWORD", raising=False)
+    app.config["CONTENT_LAB_HUB_API_KEY"] = ""
+    client = app.test_client()
+    path = "/api/sound-assignments/session"
+    for headers in ({}, HDR):
+        response = client.get(path, headers=headers)
+        assert (response.status_code, _code(response)) == (503, "sound_operator_unconfigured")
+        assert response.headers["Cache-Control"] == "no-store"
+
+    monkeypatch.setenv("SOUND_ASSIGNMENTS_OPERATOR_PASSWORD", "operator-password-distinct-from-hub-key")
+    app.config["CONTENT_LAB_HUB_API_KEY"] = "synthetic-lab-key"
+    for headers in ({}, HDR):
+        response = client.get(path, headers=headers)
+        assert response.status_code == 200
+        assert response.get_json() == {"authenticated": False}
+        assert response.headers["Cache-Control"] == "no-store"
 
 
 def test_rate_limit_applies_to_reads(app):
