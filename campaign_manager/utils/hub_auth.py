@@ -144,3 +144,40 @@ def install_write_gate(app) -> None:
                 ):
                     request.environ["HTTP_X_HUB_WRITE_KEY"] = key
         return hub_write_guard()
+
+
+# Sensitive reads that always require the Hub key.
+READ_GATE_ALWAYS_ENDPOINTS = frozenset({
+    "campaigns.api_paypal",          # /api/paypal/<username>
+    "campaigns.get_cobrand_raw",     # /api/campaign/<slug>/cobrand/raw
+    "slack_events.slack_debug",      # /api/webhooks/slack/debug
+})
+# Exact paths read by the Worker; exempt from the Hub key only, not from staff auth.
+READ_GATE_OPEN_PATHS = frozenset({"/api/campaigns", "/api/campaigns/captions"})
+READ_GATE_METHODS = frozenset({"GET", "HEAD"})
+
+
+def read_key_required() -> bool:
+    """True when HUB_READ_KEY_REQUIRED opts other /api/ reads into the Hub key."""
+    return (os.environ.get("HUB_READ_KEY_REQUIRED") or "").strip().lower() in {"1", "true", "yes"}
+
+
+def install_read_gate(app) -> None:
+    """Require the Hub key on sensitive GET/HEAD reads, and on all /api/ reads when opted in.
+
+    Register after staff access so sign-in, grants and redaction answer first.
+    Own-auth endpoints, health, OPTIONS and non-read methods are untouched.
+    """
+
+    @app.before_request
+    def require_hub_key_for_reads():
+        endpoint = request.endpoint
+        if request.method not in READ_GATE_METHODS or not endpoint:
+            return None
+        if endpoint in READ_GATE_ALWAYS_ENDPOINTS:
+            return hub_write_guard()
+        if (not read_key_required() or not request.path.startswith("/api/")
+                or request.path in READ_GATE_OPEN_PATHS
+                or endpoint == "health.health" or write_gate_exempt(endpoint)):
+            return None
+        return hub_write_guard()
