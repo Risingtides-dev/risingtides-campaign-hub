@@ -11,6 +11,7 @@ _SCRIPT = (
     "from campaign_manager.config import Config\n"
     "app = Flask(__name__)\n"
     "app.config.from_object(Config)\n"
+    "print(repr(Config.MANYCHAT_API_KEY))\n"
     "print(repr(app.config['MANYCHAT_API_KEY']))\n"
 )
 
@@ -37,7 +38,7 @@ def test_unset_manychat_key_defaults_to_empty_string():
     result = _load_flask_value()
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "''\n"
+    assert result.stdout == "''\n''\n"
 
 
 def test_configured_manychat_key_is_preserved_verbatim():
@@ -45,4 +46,12 @@ def test_configured_manychat_key_is_preserved_verbatim():
     result = _load_flask_value(manychat_key=key)
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout == repr(key) + "\n"
+    assert result.stdout == (repr(key) + "\n") * 2
+
+
+def test_configured_manychat_key_reaches_flask_config():
+    key = "synthetic-test-manychat-key"
+    result = _load_flask_value(manychat_key=key)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (repr(key) + "\n") * 2
