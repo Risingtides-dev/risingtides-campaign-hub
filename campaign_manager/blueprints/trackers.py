@@ -11,6 +11,7 @@ import hmac
 import logging
 import os
 import re
+from uuid import UUID
 
 from flask import Blueprint, current_app, jsonify, request
 
@@ -291,7 +292,7 @@ def create_tracker():
 
 @trackers_bp.patch("/api/trackers/<tracker_id>")
 def update_tracker(tracker_id: str):
-    """Update local-only fields for a tracker (group_id, display name).
+    """Update a tracker's local group or campaign link, or rename it upstream.
 
     Renaming requires the server-only HUB_WRITE_KEY in X-Hub-Write-Key and
     must not be mixed with group_id or campaign_slug changes.  The name is
@@ -301,8 +302,9 @@ def update_tracker(tracker_id: str):
     err = _require_db()
     if err:
         return err
-    data = request.get_json(silent=True) or {}
-    touched = False
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Expected a JSON object"}), 400
     response: dict = {"ok": True, "id": tracker_id}
 
     has_name = "name" in data
@@ -347,39 +349,48 @@ def update_tracker(tracker_id: str):
         response["name"] = confirmed["effective_name"]
         return jsonify(response)
 
+    if not has_other:
+        return jsonify({"error": "No updatable fields supplied"}), 400
+    try:
+        tracker_id = str(UUID(tracker_id.strip()))
+    except ValueError:
+        return jsonify({"error": "tracker_id must be a UUID"}), 400
+
+    # Stage the normalized response fields before applying either overlay.
+    response["id"] = tracker_id
     if "group_id" in data:
         gid_raw = data["group_id"]
         if gid_raw in (None, "", "null"):
-            _db.set_tracker_assignment(tracker_id, None)
             response["group_id"] = None
         else:
             try:
+                if type(gid_raw) not in (int, str):
+                    raise ValueError
                 gid = int(gid_raw)
-            except (TypeError, ValueError):
+                if not -(2**31) <= gid < 2**31:
+                    raise ValueError
+            except ValueError:
                 return jsonify({"error": "group_id must be an integer or null"}), 400
-            _db.set_tracker_assignment(tracker_id, gid)
             response["group_id"] = gid
-        touched = True
 
     if "campaign_slug" in data:
         slug_raw = data["campaign_slug"]
         if slug_raw in (None, "", "null"):
-            _db.set_tracker_campaign_link(tracker_id, None)
             response["campaign_slug"] = None
         else:
-            slug = str(slug_raw).strip()
-            # Resolve a default display name so tracker_names is populated
-            # atomically with the link (RTA-41). Prefer the live TidesTracker
-            # name; fall back to the linked campaign's title. Either source
-            # is fine — the column just needs to be non-null so name-based
-            # lookups (RTA-40) resolve without falling back to slug match.
-            display_name = _resolve_tracker_display_name(tracker_id, slug)
-            _db.set_tracker_campaign_link(tracker_id, slug, display_name=display_name)
-            response["campaign_slug"] = slug
-        touched = True
+            if not isinstance(slug_raw, str):
+                return jsonify({"error": "campaign_slug must be a string or null"}), 400
+            slug = slug_raw.strip()
+            if len(slug) > 255 or re.search(r"[\x00\ud800-\udfff]", slug):
+                return jsonify({"error": "invalid campaign_slug"}), 400
+            response["campaign_slug"] = slug or None
 
-    if not touched:
-        return jsonify({"error": "No updatable fields supplied"}), 400
+    if "group_id" in response:
+        _db.set_tracker_assignment(tracker_id, response["group_id"])
+    if "campaign_slug" in response:
+        slug = response["campaign_slug"]
+        display_name = _resolve_tracker_display_name(tracker_id, slug) if slug else None
+        _db.set_tracker_campaign_link(tracker_id, slug, display_name=display_name)
     return jsonify(response)
 
 
