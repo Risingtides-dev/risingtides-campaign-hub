@@ -1,5 +1,5 @@
 #!/bin/bash
-# Local end-to-end test: `wrangler dev` (local mode, local KV) + tests/mock.mjs standing in for
+# Local end-to-end test: `wrangler dev` (local KV and Durable Object) + tests/mock.mjs standing in for
 # Railway, a health URL and GitHub. FAKE secrets only; no real network call leaves this machine.
 # Replays the 2026-10-06 outage and the guard rails. ~2.5 min. Usage: bash tests/smoke.sh
 set -u
@@ -172,17 +172,38 @@ tick
 expect "clear billing allows recovery"     "$(calls_since "$n")" '[["deploy","pg"]]'
 expect "billing streak reset"              "$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null | jq '.billing_failures')" 0
 
+echo "== simultaneous ticks: only the lease owner reads and acts"
+set_ '{"services":{"pg":{"latest":"SUCCESS","active":[["pg-live","SUCCESS"]]},"race":{"latest":null,"active":[]}},"inventoryDelayMs":4000}'
+reads=$(L | jq '.inventoryReads'); n=$(ncalls)
+tick & first=$!
+for _ in $(seq 1 30); do
+  [ "$(L | jq '.inventoryReads')" -gt "$reads" ] && break
+  sleep 0.1
+done
+expect "first tick is in delayed inventory" "$(L | jq '.inventoryReads')" "$((reads + 1))"
+tick
+wait "$first" || exit 1
+expect "overlap denied before inventory"    "$(L | jq '.inventoryReads')" "$((reads + 1))"
+expect "one restore on a fresh budget"     "$(calls_since "$n")" '[["redeploy","race-old"]]'
+expect "one saved attempt"                  "$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null | jq '.tries["e2/race"]|length')" 1
+set_ '{"inventoryDelayMs":0}'
+tick
+expect "next tick acquired the lease"       "$(L | jq '.inventoryReads')" "$((reads + 2))"
+expect "saved attempt enforces cooldown"    "$(calls_since "$n")" '[["redeploy","race-old"]]'
+
 echo "== secrets never logged"
 grep -q -e fake-railway-token -e fake-github-token "$TMP/dev.log" && bad "a token appeared in the Worker log" || ok "no token in the Worker log"
 
 echo "== missing Railway token takes precedence over either configuration failure"
+set_ '{"readFail":true}'
+tick; tick; tick; tick
+state=$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null | jq -cS .)
+expect "armed ticks seeded the saved streak" "$(jq '.read_failures' <<< "$state")" 4
 stop_dev
 printf '%s\n' 'GITHUB_TOKEN=fake-github-token' > "$TMP/unarmed.env"
-state='{"read_failures":4,"billing_failures":2,"tries":{"e2/wk":[1]},"health_fails":{"e2/lab":2}}'
 for invalid in WORKSPACE_ID WATCH; do
   ws=abc-123; watch=$WATCH
   if [ "$invalid" = WORKSPACE_ID ]; then ws='bad id'; else watch='invalid JSON'; fi
-  wrangler kv key put state "$state" --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null || exit 1
   before=$(L) || exit 1
   start_dev "$TMP/unarmed.env" "$ws" "$watch"
   tick

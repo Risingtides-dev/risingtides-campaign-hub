@@ -12,6 +12,14 @@ command = "worker-build --release && (command -v wasm-opt >/dev/null 2>&1 && was
 [triggers]
 crons = ["* * * * *"]
 
+[[durable_objects.bindings]]
+name = "BRAIN"
+class_name = "WatchdogBrain"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WatchdogBrain"]
+
 [vars]
 WORKSPACE_ID = "d0001927-81c1-4f07-86c7-82c33ce57c78"   # risingtides-dev's Projects
 GITHUB_REPO = "ecfromthedc/fleet-alerts"                # same alert repo fleet-deadman uses

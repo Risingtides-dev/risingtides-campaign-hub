@@ -11,6 +11,7 @@ const world = {
   failIds: [],
   health: {},
   readFail: false, // true: the Railway inventory (projects) query answers with an error
+  inventoryDelayMs: 0,
   // env id -> project/env names and services
   envs: {
     e1: { project: "campaign-hub", name: "production" },
@@ -26,10 +27,11 @@ const world = {
     ] },
     bk: { env: "e1", name: "Backup CRON", image: false, cron: true, latest: "SUCCESS", active: [], deployments: [["bk-old", "REMOVED", "2026-10-06T12:00:00Z"]] },
     wk: { env: "e2", name: "wk", image: false, cron: false, latest: "SUCCESS", active: [["wk-live", "SUCCESS"]], deployments: [["wk-old", "REMOVED", "2026-10-06T12:00:00Z"]] },
+    race: { env: "e2", name: "race", image: false, cron: false, latest: "SUCCESS", active: [["race-live", "SUCCESS"]], deployments: [["race-old", "REMOVED", "2026-10-06T12:00:00Z"]] },
     lab: { env: "e2", name: "lab", image: false, cron: false, latest: "SUCCESS", active: [["lab-live", "SUCCESS"]], deployments: [["lab-old", "REMOVED", "2026-10-06T12:00:00Z"]] },
   },
 };
-const log = { calls: [], issues: [], comments: [], authFails: 0 };
+const log = { calls: [], issues: [], comments: [], authFails: 0, inventoryReads: 0 };
 let nextIssue = 1;
 
 const body = (req) =>
@@ -127,6 +129,12 @@ http
       if (req.headers.authorization !== "Bearer fake-railway-token") {
         log.authFails++;
         return send(res, 401, { errors: [{ message: "Not Authorized" }] });
+      }
+      if (json.query.includes("projects(")) {
+        log.inventoryReads++;
+        if (world.inventoryDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, world.inventoryDelayMs));
+        }
       }
       return send(res, 200, graphql(json.query));
     }
