@@ -7,6 +7,7 @@ import { keys, useSounds, useSoundFit, useNetwork, useLibrary } from "@/lib/quer
 import { api } from "@/lib/api"
 import { campaignRoundLabels } from "@/lib/soundLabels"
 import type { TargetSound, SoundFitCreator } from "@/lib/types"
+import { quoteCents } from "@/lib/quote"
 
 /* ============================================================
    BOOKING WIZARD (CAMP-83)
@@ -383,19 +384,6 @@ function WizardRow({
       </div>
     </button>
   )
-}
-
-// Outreach quotes must be whole cents (the API rejects sub-cent digits rather
-// than rounding). Multiply in integer cents so float noise such as
-// 99.99 * 3 = 299.96999999999997 becomes 29997 cents, while a genuinely
-// sub-cent rate (e.g. 10.005) stays unbookable.
-function quoteCents(rate: number, posts: number): number | null {
-  if (!Number.isFinite(rate)) return null
-  const scaled = rate * 100
-  const cents = Math.round(scaled)
-  if (Math.abs(scaled - cents) > 1e-6 * Math.max(1, Math.abs(scaled))) return null
-  const total = cents * posts
-  return Number.isSafeInteger(total) ? total : null
 }
 
 function handle(value: string): string {

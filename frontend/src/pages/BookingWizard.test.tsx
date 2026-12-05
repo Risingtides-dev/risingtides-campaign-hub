@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import BookingWizard from "./BookingWizard"
+import { quoteCents } from "@/lib/quote"
 import type { LibraryCreator, NetworkCreator, SoundFitCreator, SoundFitResponse, TargetSound } from "@/lib/types"
 
 const mocks = vi.hoisted(() => ({
@@ -102,6 +103,15 @@ describe("Booking Wizard", () => {
     renderWizard()
     await pick()
     expect(screen.getByRole("button", { name: /@Alice/ })).toBeDisabled()
+  })
+  it("rejects sub-cent rates at large magnitudes and keeps cent rates exact", () => {
+    expect(quoteCents(5000.005, 3)).toBeNull()
+    expect(quoteCents(123456.785, 1)).toBeNull()
+    expect(quoteCents(10.005, 1)).toBeNull()
+    expect(quoteCents(5000.01, 3)).toBe(1500003)
+    expect(quoteCents(99.99, 3)).toBe(29997)
+    expect(quoteCents(1234567.89, 2)).toBe(246913578)
+    expect(quoteCents(0, 1)).toBe(0)
   })
   it("preserves a network total quote instead of multiplying it by the post count", async () => {
     mocks.library.mockReturnValue(result({ creators: [] }))
