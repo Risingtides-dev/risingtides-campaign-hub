@@ -149,6 +149,38 @@ class TestQueryNewClients:
             query_new_clients(set())
         assert post.call_args[0][0].endswith("/data_sources/ds-crm-test/query")
 
+    def test_follows_every_page_newest_edited_first(self, monkeypatch):
+        monkeypatch.setenv("NOTION_API_KEY", "test-key")
+        pages = [
+            {"results": [{"id": "p1", "properties": {"Content Niche Targets": {"multi_select": []}}}],
+             "has_more": True, "next_cursor": "c2"},
+            {"results": [{"id": "p2", "properties": {"Types of Content Creators": {
+                "multi_select": [{"name": "Legacy"}]}}},
+                {"id": "p3", "properties": {"Content Niche Targets": {"multi_select": None},
+                                            "Types of Content Creators": {"multi_select": [{"name": "L"}]}}},
+                {"id": "p4", "properties": {}}],
+             "has_more": False, "next_cursor": None},
+        ]
+        resps = [MagicMock(status_code=200, **{"json.return_value": p}) for p in pages]
+        with patch("campaign_manager.services.notion.requests.post", side_effect=resps) as post:
+            out = query_new_clients(set())
+        assert [(e["notion_page_id"], e["content_types"]) for e in out] == [
+            ("p1", []), ("p2", ["Legacy"]), ("p3", None), ("p4", None)]
+        first, second = (c.kwargs["json"] for c in post.call_args_list)
+        assert first["page_size"] == 100 and "start_cursor" not in first
+        assert first["sorts"] == [{"timestamp": "last_edited_time", "direction": "descending"}]
+        assert second["start_cursor"] == "c2"
+        assert all(c.kwargs["timeout"] == 15 for c in post.call_args_list)
+
+    @pytest.mark.parametrize("cursor", [None, "", 7, "c1"])
+    def test_invalid_or_repeated_cursor_returns_nothing(self, monkeypatch, cursor):
+        monkeypatch.setenv("NOTION_API_KEY", "test-key")
+        body = {"results": [{"id": "p1", "properties": {}}], "has_more": True, "next_cursor": cursor}
+        resp = MagicMock(status_code=200, **{"json.return_value": body})
+        first = MagicMock(status_code=200, **{"json.return_value": {**body, "next_cursor": "c1"}})
+        with patch("campaign_manager.services.notion.requests.post", side_effect=[first, resp, resp]):
+            assert query_new_clients(set()) == []
+
     def test_returns_empty_on_non_200(self, monkeypatch):
         monkeypatch.setenv("NOTION_API_KEY", "test-key")
         resp = MagicMock(status_code=500)

@@ -50,6 +50,35 @@ class TestCampaignCrud:
         assert meta["artist"] == "Artist"
         assert meta["budget"] == 1000.0
 
+    def test_create_only_refuses_existing_slug_linked_page_and_duplicate_sound(self, db):
+        _make_campaign(db, notion_page_id="page-1")
+        db.save_creators("my_campaign", [{"username": "booked"}])
+        assert db.save_campaign("my_campaign", {"title": "X", "budget": 1}, create_only=True) == "exists"
+        assert db.save_campaign("other", {"title": "O", "notion_page_id": "page-1"},
+                                create_only=True) == "linked"
+        assert db.save_campaign("dupe", {"title": "D", "official_sound": "https://tiktok.com/music/X-1234567890"},
+                                expected_official_sound="", create_only=True) == "duplicate"
+        assert db.get_campaign("other") is None and db.get_campaign("dupe") is None
+        assert db.get_campaign("my_campaign")["budget"] == 1000.0
+        assert [c["username"] for c in db.get_creators("my_campaign")] == ["booked"]
+        assert db.save_campaign("fresh", {"title": "F"}, create_only=True) is None
+        assert db.save_campaign("my_campaign", {"title": "Updated"}) is None  # ordinary update
+
+    def test_create_only_reports_competing_insert_as_exists(self, db, monkeypatch):
+        from sqlalchemy.exc import IntegrityError
+        real = db.get_session
+
+        def racing_session():
+            s = real()
+            def commit():
+                raise IntegrityError("INSERT", {}, Exception("unique slug"))
+            s.commit = commit
+            return s
+        monkeypatch.setattr(db, "get_session", racing_session)
+        assert db.save_campaign("raced", {"title": "R"}, create_only=True) == "exists"
+        monkeypatch.setattr(db, "get_session", real)
+        assert db.get_campaign("raced") is None
+
     def test_get_missing_campaign_returns_none(self, db):
         assert db.get_campaign("doesnotexist") is None
 

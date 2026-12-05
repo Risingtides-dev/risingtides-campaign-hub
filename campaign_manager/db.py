@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 EST = ZoneInfo("America/New_York")
 
 from sqlalchemy import create_engine, desc, func, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from campaign_manager.utils.budget import rate_is_known
@@ -1115,17 +1116,29 @@ def get_campaign_obj(slug: str) -> Optional[Campaign]:
         return s.query(Campaign).filter_by(slug=slug).first()
 
 
-def save_campaign(slug: str, meta: Dict, *, expected_official_sound: Optional[str] = None):
-    """Create or update a campaign from a meta dict."""
+def save_campaign(slug: str, meta: Dict, *, expected_official_sound: Optional[str] = None,
+                  create_only: bool = False):
+    """Create or update a campaign from a meta dict.
+
+    ``create_only`` refuses an existing slug (``exists``) or a CRM page already
+    linked to a campaign (``linked``), and reports a competing insert as
+    ``exists`` instead of overwriting it.
+    """
     with get_session() as s:
         candidate_url = _canonical_sound_url(meta.get("official_sound") or "")
         guarded_sound_write = candidate_url is not None and expected_official_sound is not None
-        if guarded_sound_write and s.bind and s.bind.dialect.name == "postgresql":
+        if (guarded_sound_write or create_only) and s.bind and s.bind.dialect.name == "postgresql":
             s.execute(text("SELECT pg_advisory_xact_lock(hashtext('campaign-sound-url'))"))
         campaign_query = s.query(Campaign).filter_by(slug=slug)
         if guarded_sound_write:
             campaign_query = campaign_query.with_for_update().populate_existing()
         c = campaign_query.first()
+        if create_only:
+            if c is not None:
+                return "exists"
+            page_id = meta.get("notion_page_id")
+            if page_id and s.query(Campaign.id).filter_by(notion_page_id=page_id).first():
+                return "linked"
         if not c:
             if guarded_sound_write:
                 if expected_official_sound != "":
@@ -1202,7 +1215,14 @@ def save_campaign(slug: str, meta: Dict, *, expected_official_sound: Optional[st
                 pass
 
         c.updated_at = datetime.now()
-        s.commit()
+        if create_only:
+            try:
+                s.commit()
+            except IntegrityError:
+                s.rollback()
+                return "exists"
+        else:
+            s.commit()
         return "updated" if guarded_sound_write else None
 
 

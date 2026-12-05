@@ -124,8 +124,14 @@ def notion_webhook():
     sound_url = _db._canonical_sound_url(tiktok_sound)
     result = _db.save_campaign(
         slug, meta, expected_official_sound="" if sound_url is not None else None,
+        create_only=True,
     )
     if result not in (None, "updated"):
+        if result == "exists":
+            return jsonify({"error": f"Campaign '{slug}' already exists", "slug": slug}), 409
+        if result == "linked":
+            return jsonify({"error": "That CRM row already belongs to another campaign", "slug": slug,
+                            "code": "linked"}), 409
         if result == "duplicate":
             return jsonify({"error": "That link already belongs to another campaign", "slug": slug,
                             "code": "duplicate"}), 409
@@ -134,7 +140,6 @@ def notion_webhook():
                             "code": "conflict"}), 409
         return jsonify({"error": "Campaign could not be saved", "slug": slug,
                         "code": "save_failed"}), 500
-    _db.save_creators(slug, [])
 
     return jsonify({
         "ok": True,
@@ -172,19 +177,19 @@ def notion_sync():
         slug = entry["slug"]
 
         if _db.campaign_exists(slug):
-            entry_types = sorted(entry.get("content_types") or [])
+            # Niches and captions follow only the CRM row this campaign is
+            # linked to, and only when readable; a same-titled row never
+            # overwrites them.
             existing = _db.get_campaign(slug) or {}
-            existing_types = sorted(existing.get("content_types") or [])
             changes = {}
-            if entry_types != existing_types:
-                changes["content_types"] = entry.get("content_types") or []
-            # Captions follow the CRM row this campaign was imported from; a
-            # same-titled row that is not its row never overwrites them.
-            entry_captions = entry.get("internal_captions")
-            if (entry_captions is not None
-                    and existing.get("notion_page_id") == entry["notion_page_id"]
-                    and entry_captions != existing.get("internal_captions")):
-                changes["internal_captions"] = entry_captions
+            if existing.get("notion_page_id") == entry["notion_page_id"]:
+                entry_types = entry.get("content_types")
+                if (entry_types is not None
+                        and sorted(entry_types) != sorted(existing.get("content_types") or [])):
+                    changes["content_types"] = entry_types
+                entry_captions = entry.get("internal_captions")
+                if entry_captions is not None and entry_captions != existing.get("internal_captions"):
+                    changes["internal_captions"] = entry_captions
             if changes:
                 _db.update_campaign_fields(slug, changes)
                 refreshed.append({"slug": slug, **changes})
@@ -216,7 +221,7 @@ def notion_sync():
             "label": entry.get("label", ""),
             "project_lead": entry.get("project_lead", []),
             "client_email": entry.get("client_email", ""),
-            "content_types": entry.get("content_types", []),
+            "content_types": entry.get("content_types") or [],
             "internal_captions": entry.get("internal_captions"),
             "platform_split": entry.get("platform_split", {}),
         }
@@ -224,16 +229,20 @@ def notion_sync():
         sound_url = _db._canonical_sound_url(meta["official_sound"])
         result = _db.save_campaign(
             slug, meta, expected_official_sound="" if sound_url is not None else None,
+            create_only=True,
         )
         if result not in (None, "updated"):
-            if result == "duplicate":
+            if result == "exists":
+                skipped.append({"slug": slug, "reason": "already exists"})
+            elif result == "linked":
+                skipped.append({"slug": slug, "reason": "CRM row already linked"})
+            elif result == "duplicate":
                 skipped.append({"slug": slug, "reason": "duplicate sound URL"})
             elif result in ("conflict", "missing_revision"):
                 skipped.append({"slug": slug, "reason": "campaign changed during creation"})
             else:
                 errors.append({"slug": slug, "reason": "campaign save failed"})
             continue
-        _db.save_creators(slug, [])
         created.append({"slug": slug, "title": entry["title"]})
 
     # Refresh pass for the EXISTING fleet, keyed by stored notion_page_id —
