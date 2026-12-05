@@ -162,6 +162,7 @@ Tag `pre-migration-backup` on both remotes points to the old codebase.
 | `PORT` | Auto-set by Railway |
 | `CHARTMETRIC_REFRESH_TOKEN` | Required for the Pop Score / Song attribution card. If missing, the card shows a clear error. |
 | `CHARTMETRIC_AUTOLINK_INTERVAL_MINUTES` | Campaign Chartmetric auto-link interval in minutes (default 120, clamped 30–1440); job is disabled without `CHARTMETRIC_REFRESH_TOKEN`. |
+| `NOTION_WEBHOOK_SECRET` | Shared secret for `POST /api/webhooks/notion`. Must be at least 32 characters (stripped). Unset or too short → 503; missing/wrong `X-Notion-Webhook-Secret` header → 401. Set on Railway and in the Notion automation before the webhook goes live. |
 
 #### Decodo proxy
 
