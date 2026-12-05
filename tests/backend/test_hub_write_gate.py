@@ -245,6 +245,10 @@ def test_service_grants_still_need_the_key_and_stay_scoped(staff_app):
     assert (opened.status_code, _code(opened)) == (401, "unauthorized")
 
 
+# ---------------------------------------------------------------------------
+# Helper shared by the Slack exemption tests below
+# ---------------------------------------------------------------------------
+
 def _make_sig(secret: str, ts: str, body: bytes) -> str:
     base = b"v0:" + ts.encode() + b":" + body
     return "v0=" + hmac.new(secret.encode(), base, hashlib.sha256).hexdigest()
@@ -266,6 +270,28 @@ class TestStaffAuthPrecedence:
         out = client.post("/api/auth/logout", base_url=HUB, headers={"Origin": HUB})
         assert out.status_code == 200
         assert _code(out) != "hub_write_unconfigured"
+
+    def test_login_not_blocked_when_write_key_unset(self, app, monkeypatch):
+        monkeypatch.delenv("HUB_WRITE_KEY")
+        client = app.test_client()
+        resp = client.post("/api/auth/login", json={})
+        # Staff auth disabled in the base app fixture -> 404, never the gate's 503
+        assert resp.status_code == 404
+        assert _code(resp) != "hub_write_unconfigured"
+
+    def test_logout_not_blocked_when_write_key_unset(self, app, monkeypatch):
+        monkeypatch.delenv("HUB_WRITE_KEY")
+        client = app.test_client()
+        resp = client.post("/api/auth/logout")
+        assert resp.status_code == 200
+        assert _code(resp) != "hub_write_unconfigured"
+
+    def test_login_and_logout_never_return_gate_503_regardless_of_key(self, app, monkeypatch):
+        for configured in (None, "", "short"):
+            monkeypatch.setenv("HUB_WRITE_KEY", configured) if configured is not None else monkeypatch.delenv("HUB_WRITE_KEY")
+            client = app.test_client()
+            assert _code(client.post("/api/auth/login", json={})) != "hub_write_unconfigured"
+            assert _code(client.post("/api/auth/logout")) != "hub_write_unconfigured"
 
 
 class TestSlackEventsExempt:
@@ -295,6 +321,46 @@ class TestSlackEventsExempt:
         assert response.get_json() == {"error": "Invalid Slack signature"}
         assert _code(response) is None
 
+    def test_unconfigured_write_key_does_not_block_slack_events(self, app, monkeypatch):
+        monkeypatch.delenv("HUB_WRITE_KEY")
+        # SLACK_SIGNING_SECRET is already unset by _credentials; Slack returns its own 503
+        client = app.test_client()
+        resp = client.post("/api/webhooks/slack/events", json={})
+        assert resp.status_code == 503
+        data = resp.get_json()
+        assert data.get("error") == "Slack signing unavailable"
+        assert data.get("code") != "hub_write_unconfigured"
+
+    def test_bad_signature_returns_slack_401_not_gate_error(self, app, monkeypatch):
+        monkeypatch.delenv("HUB_WRITE_KEY")
+        monkeypatch.setenv("SLACK_SIGNING_SECRET", SLACK_SECRET)
+        client = app.test_client()
+        body = b'{"type":"event_callback"}'
+        ts = str(int(time.time()))
+        bad_sig = "v0=" + "a" * 64
+        resp = client.post(
+            "/api/webhooks/slack/events", data=body, content_type="application/json",
+            headers={"X-Slack-Request-Timestamp": ts, "X-Slack-Signature": bad_sig},
+        )
+        assert resp.status_code == 401
+        data = resp.get_json()
+        assert data.get("error") == "Invalid Slack signature"
+        assert data.get("code") != "hub_write_unconfigured"
+
+    def test_valid_signature_passes_gate_with_unconfigured_write_key(self, app, monkeypatch):
+        monkeypatch.delenv("HUB_WRITE_KEY")
+        monkeypatch.setenv("SLACK_SIGNING_SECRET", SLACK_SECRET)
+        client = app.test_client()
+        body = json.dumps({"type": "url_verification", "challenge": "ch-99"}).encode()
+        ts = str(int(time.time()))
+        sig = _make_sig(SLACK_SECRET, ts, body)
+        resp = client.post(
+            "/api/webhooks/slack/events", data=body, content_type="application/json",
+            headers={"X-Slack-Request-Timestamp": ts, "X-Slack-Signature": sig},
+        )
+        assert resp.status_code == 200
+        assert resp.get_json().get("challenge") == "ch-99"
+
 
 class TestNotionWebhookExempt:
     """The Notion webhook keeps its own shared-secret check, independent of the write gate."""
@@ -317,6 +383,30 @@ class TestNotionWebhookExempt:
         monkeypatch.delenv("NOTION_WEBHOOK_SECRET")
         unconfigured = client.post("/api/webhooks/notion", json={})
         assert (unconfigured.status_code, _code(unconfigured)) == (503, "notion_webhook_unconfigured")
+
+    def test_unconfigured_write_key_yields_notion_unconfigured_not_gate_error(self, app, monkeypatch):
+        monkeypatch.delenv("HUB_WRITE_KEY")
+        # NOTION_WEBHOOK_SECRET is already unset by _credentials
+        client = app.test_client()
+        resp = client.post("/api/webhooks/notion", json={})
+        assert resp.status_code == 503
+        assert _code(resp) == "notion_webhook_unconfigured"
+
+    def test_unconfigured_write_key_wrong_notion_secret_returns_401(self, app, monkeypatch):
+        monkeypatch.delenv("HUB_WRITE_KEY")
+        monkeypatch.setenv("NOTION_WEBHOOK_SECRET", "n" * 40)
+        client = app.test_client()
+        resp = client.post("/api/webhooks/notion", json={},
+                           headers={"X-Notion-Webhook-Secret": "wrong" + "x" * 35})
+        assert resp.status_code == 401
+        assert _code(resp) == "unauthorized"
+
+    def test_notion_webhook_code_is_never_hub_write_unconfigured(self, app, monkeypatch):
+        for configured in (None, "", "short"):
+            monkeypatch.setenv("HUB_WRITE_KEY", configured) if configured is not None else monkeypatch.delenv("HUB_WRITE_KEY")
+            client = app.test_client()
+            resp = client.post("/api/webhooks/notion", json={})
+            assert _code(resp) != "hub_write_unconfigured", f"gate leaked for HUB_WRITE_KEY={configured!r}"
 
 
 _SENTINEL = "/api/inbox"
