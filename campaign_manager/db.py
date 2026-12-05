@@ -10,6 +10,7 @@ import os
 import threading
 import time
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import tempfile
 from datetime import datetime, timedelta
@@ -2206,26 +2207,44 @@ def _clean_handle(value) -> str:
     handle = _network_creator_username(value)
     if not handle:
         raise NetworkInputError("username must not be empty")
+    if len(handle) > 255:
+        raise NetworkInputError("username must be at most 255 characters")
     return handle
 
 
 def _clean_money(value) -> float:
-    """Finite, nonnegative number. Booleans and numeric strings are rejected."""
+    """Finite, nonnegative amount with at most two decimal places.
+
+    Booleans and numeric strings are rejected. Sub-cent digits are rejected
+    rather than rounded, so the stored quote is the quote the caller sent.
+    """
+    error = "rate must be a finite number of zero or more with at most two decimal places"
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise NetworkInputError("rate must be a finite number of zero or more")
+        raise NetworkInputError(error)
     try:
-        number = float(value)
-    except OverflowError:
-        raise NetworkInputError("rate must be a finite number of zero or more")
-    if not math.isfinite(number) or number < 0:
-        raise NetworkInputError("rate must be a finite number of zero or more")
+        amount = Decimal(str(value))
+        number = float(amount)
+    except (InvalidOperation, OverflowError, ValueError):
+        raise NetworkInputError(error)
+    if not amount.is_finite() or not math.isfinite(number) or amount < 0:
+        raise NetworkInputError(error)
+    exponent = amount.as_tuple().exponent
+    if exponent < -2 and amount != amount.quantize(Decimal("0.01")):
+        raise NetworkInputError(error)
     return number
 
 
 def _clean_posts(value) -> int:
-    """Positive integer post count. Booleans, fractions and strings are rejected."""
-    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _MAX_POSTS:
-        raise NetworkInputError("posts must be a whole number of one or more")
+    """Positive integer post count; integral floats such as 2.0 are accepted."""
+    error = "posts must be a whole number of one or more"
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise NetworkInputError(error)
+    if isinstance(value, float):
+        if not math.isfinite(value) or value != int(value):
+            raise NetworkInputError(error)
+        value = int(value)
+    if not 1 <= value <= _MAX_POSTS:
+        raise NetworkInputError(error)
     return value
 
 
