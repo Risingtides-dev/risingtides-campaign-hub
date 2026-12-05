@@ -35,7 +35,12 @@ anything inside Railway is stopped along with everything else.
 4. Limits so it can never loop or run up a bill: 10 minutes between tries on one service,
    3 tries per service in 2 hours (then it pages a person and stops), and at most 10 actions
    a minute and 40 an hour across everything.
-5. Alerts: one GitHub issue per incident in `ecfromthedc/fleet-alerts` (the repo Instinct
+5. If it cannot read Railway's inventory (bad `WORKSPACE_ID`, invalid `WATCH`, or a failed
+   API call) for **5 ticks in a row**, it opens an alert saying so. The streak resets on the
+   next successful read; no duplicate alert is sent on ticks 6, 7, etc. A missing
+   `RAILWAY_TOKEN` (unarmed Worker) is treated as a configuration choice, not a failure —
+   the streak is preserved unchanged until the token is set.
+6. Alerts: one GitHub issue per incident in `ecfromthedc/fleet-alerts` (the repo Instinct
    watches to text Eric), updated as it works, then closed with "Everything is running again"
    and how long it took. Without `GITHUB_TOKEN`, alerts are only written to the Worker log.
 
