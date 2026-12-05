@@ -15,7 +15,7 @@ import logging
 import os
 from functools import wraps
 
-from flask import jsonify, request
+from flask import g, jsonify, request
 
 from campaign_manager.utils.rate_limit import SlidingWindowLimiter, client_ip
 
@@ -72,3 +72,111 @@ def guard_mutating_methods():
     if request.method in SAFE_METHODS:
         return None
     return hub_write_guard()
+
+
+# Mutating endpoints with their own independent credential checks.
+WRITE_GATE_EXEMPT_ENDPOINTS = frozenset({
+    "payouts.payout_lookup",    # creator link token
+    "payouts.creator_dashboard",  # creator link token
+    "payouts.payout_submit",    # creator link token
+    "slack_events.slack_events",  # Slack v0 signature
+    "webhooks.notion_webhook",  # NOTION_WEBHOOK_SECRET
+})
+# Payout admin key, staff sign-in/sign-out and the Sound Assignments blueprint gate.
+WRITE_GATE_EXEMPT_PREFIXES = ("payouts.admin_", "payout_batches.", "staff_auth.", "sound_assignments.")
+
+
+def write_gate_exempt(endpoint: str) -> bool:
+    return endpoint in WRITE_GATE_EXEMPT_ENDPOINTS or endpoint.startswith(WRITE_GATE_EXEMPT_PREFIXES)
+
+
+# Existing SPA operations delegated by a verified, same-origin staff session.
+# Keep server-only operations out; new routes require explicit review here.
+STAFF_WRITE_OPERATIONS = {
+    "POST": frozenset("""
+        campaigns.create_campaign campaigns.set_dashboard_sent campaigns.set_creator_brief
+        campaigns.edit_campaign campaigns.refresh_stats campaigns.add_creator campaigns.edit_creator
+        campaigns.toggle_paid campaigns.remove_creator campaigns.create_tracker
+        chartmetric.set_pop_score_track chartmetric.set_pop_score_override
+        internal.add_creators internal.trigger_scrape internal.scrape_start internal.create_group
+        internal.add_members inbox.inbox_add inbox.inbox_approve inbox.inbox_dismiss webhooks.notion_sync
+        outreach.add_to_network outreach.add_to_outreach outreach.remove_from_outreach
+        outreach.mark_outreach_sent outreach.confirm_outreach_endpoint
+        trackers.create_tracker trackers.restore_tracker_endpoint trackers.create_tracker_group
+        creator_library.add_creator creator_library.create_niche creator_library.apply_niche
+        creator_library.merge_niche creator_library.refresh_stats scrape_tasks.trigger_scrape_task
+        scrape_tasks.mark_tracked scrape_tasks.unmark_tracked scrape_tasks.mark_campaign_tracked
+        scrape_tasks.dismiss scrape_tasks.undismiss
+    """.split()),
+    "PUT": frozenset("""campaigns.set_campaign_sound_link campaigns.set_cobrand_links
+        outreach.edit_network_creator creator_library.set_creator_niches""".split()),
+    "PATCH": frozenset("""campaigns.update_creator_niches trackers.update_tracker
+        creator_library.patch_creator creator_library.rename_niche""".split()),
+    "DELETE": frozenset("""internal.remove_creator internal.delete_group internal.remove_member
+        outreach.remove_from_network trackers.archive_tracker_endpoint trackers.delete_tracker_group
+        creator_library.delete_niche""".split()),
+}
+
+
+def install_write_gate(app) -> None:
+    """Require the Hub write key on every non-exempt mutating request.
+
+    Registered after staff access so sign-in, origin and service-grant
+    checks answer first. Verified staff sessions delegate only existing SPA
+    operations; the server supplies the key to this gate and existing guards.
+    """
+
+    @app.before_request
+    def require_hub_write_key_for_mutations():
+        endpoint = request.endpoint
+        if request.method in SAFE_METHODS or not endpoint or write_gate_exempt(endpoint):
+            return None
+        if (getattr(g, "hub_staff_email", None)
+                and endpoint in STAFF_WRITE_OPERATIONS.get(request.method, ())
+                and WRITE_KEY_HEADER not in request.headers):
+            key = configured_key()
+            if len(key) >= MIN_KEY_LENGTH:
+                # The same PATCH also supports server-only upstream renames.
+                body = request.get_json(silent=True) if endpoint == "trackers.update_tracker" else None
+                if endpoint != "trackers.update_tracker" or (
+                    isinstance(body, dict) and body and body.keys() <= {"group_id", "campaign_slug"}
+                ):
+                    request.environ["HTTP_X_HUB_WRITE_KEY"] = key
+        return hub_write_guard()
+
+
+# Sensitive reads that always require the Hub key.
+READ_GATE_ALWAYS_ENDPOINTS = frozenset({
+    "campaigns.api_paypal",          # /api/paypal/<username>
+    "campaigns.get_cobrand_raw",     # /api/campaign/<slug>/cobrand/raw
+    "slack_events.slack_debug",      # /api/webhooks/slack/debug
+})
+# Exact paths read by the Worker; exempt from the Hub key only, not from staff auth.
+READ_GATE_OPEN_PATHS = frozenset({"/api/campaigns", "/api/campaigns/captions"})
+READ_GATE_METHODS = frozenset({"GET", "HEAD"})
+
+
+def read_key_required() -> bool:
+    """True when HUB_READ_KEY_REQUIRED opts other /api/ reads into the Hub key."""
+    return (os.environ.get("HUB_READ_KEY_REQUIRED") or "").strip().lower() in {"1", "true", "yes"}
+
+
+def install_read_gate(app) -> None:
+    """Require the Hub key on sensitive GET/HEAD reads, and on all /api/ reads when opted in.
+
+    Register after staff access so sign-in, grants and redaction answer first.
+    Own-auth endpoints, health, OPTIONS and non-read methods are untouched.
+    """
+
+    @app.before_request
+    def require_hub_key_for_reads():
+        endpoint = request.endpoint
+        if request.method not in READ_GATE_METHODS or not endpoint:
+            return None
+        if endpoint in READ_GATE_ALWAYS_ENDPOINTS:
+            return hub_write_guard()
+        if (not read_key_required() or not request.path.startswith("/api/")
+                or request.path in READ_GATE_OPEN_PATHS
+                or endpoint == "health.health" or write_gate_exempt(endpoint)):
+            return None
+        return hub_write_guard()
