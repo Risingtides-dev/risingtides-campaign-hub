@@ -152,7 +152,8 @@ def test_http_200_requires_confirmed_success(db, app, client, body, caplog):
     if confirmed:
         assert response.get_json()["errors"] == []
     else:
-        assert "reconcile before retry" in response.get_json()["errors"][0]["error"]
+        assert response.get_json()["errors"] == [
+            {"username": "alice", "error": "Delivery outcome unknown; reconcile before retry"}]
     assert "private-provider-body" not in response.get_data(as_text=True) + caplog.text
 
 

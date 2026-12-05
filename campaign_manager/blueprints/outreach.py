@@ -126,6 +126,9 @@ def remove_from_outreach(slug):
     return jsonify({"error": "Message not found or not a draft"}), 404
 
 
+UNKNOWN_OUTCOME = "Delivery outcome unknown; reconcile before retry"
+
+
 def _personalize(template, username, campaign, msg):
     return (
         (template or "")
@@ -247,17 +250,19 @@ def send_outreach(slug):
         username = msg["username"]
         nc = network.get(username.lower())
 
-        if not nc or not nc.get("manychat_subscriber_id"):
+        subscriber_id = (nc or {}).get("manychat_subscriber_id")
+        subscriber_id = subscriber_id.strip() if isinstance(subscriber_id, str) else ""
+        if not subscriber_id:
             errors.append({"username": username, "error": "No ManyChat subscriber ID"})
             continue
 
-        subscriber_id = nc["manychat_subscriber_id"]
         personalized = _personalize(message_template, username, campaign, msg)
 
         if not db.claim_outreach_delivery(campaign_id, username, personalized):
             continue
 
         confirmed = False
+        error = UNKNOWN_OUTCOME
         try:
             resp = requests.post(
                 "https://api.manychat.com/fb/sending/sendContent",
@@ -277,21 +282,17 @@ def send_outreach(slug):
                     body = resp.json()
                 except ValueError:
                     body = None
-                if isinstance(body, dict) and body.get("status") == "success":
-                    confirmed = True
-                else:
-                    errors.append({"username": username, "error": "Delivery acceptance was not confirmed; reconcile before retry"})
+                confirmed = isinstance(body, dict) and body.get("status") == "success"
             else:
                 log.warning("ManyChat delivery failed for %s: HTTP %s", username, resp.status_code)
-                errors.append({"username": username, "error": f"ManyChat API error: {resp.status_code}"})
+                error = f"ManyChat API error: {resp.status_code}"
         except requests.RequestException:
             log.warning("ManyChat delivery exception for %s", username)
-            errors.append({"username": username, "error": "Delivery outcome unknown; reconcile before retry"})
 
         settled = db.finish_outreach_delivery(campaign_id, username, confirmed)
-        if not settled:
-            errors.append({"username": username, "error": "Delivery outcome unknown; reconcile before retry"})
-        elif confirmed:
+        if settled and confirmed:
             sent.append(username)
+        else:
+            errors.append({"username": username, "error": error if settled else UNKNOWN_OUTCOME})
 
     return jsonify({"ok": bool(sent), "sent": sent, "errors": errors})

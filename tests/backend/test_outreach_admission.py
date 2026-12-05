@@ -47,7 +47,7 @@ def test_claim_committed_before_provider_and_stale_snapshot_loses(db, client, de
     (requests.Timeout("private-provider-detail"), "Delivery outcome unknown; reconcile before retry"),
     (requests.ConnectionError("private-provider-detail"), "Delivery outcome unknown; reconcile before retry"),
     (503, "ManyChat API error: 503"),
-    (200, "Delivery acceptance was not confirmed; reconcile before retry"),
+    (200, "Delivery outcome unknown; reconcile before retry"),
 ])
 def test_unknown_delivery_is_never_replayed(db, client, delivery, failure, error, caplog):
     provider = Mock(status_code=failure)
@@ -80,14 +80,63 @@ def test_worker_loss_leaves_sending_reserved(db, client, delivery):
     assert db.get_outreach_message(delivery, "alice") == row
 
 
-def test_missing_subscriber_does_not_claim(db, client, delivery):
-    db.update_network_creator("alice", {"manychat_subscriber_id": ""})
+@pytest.mark.parametrize("subscriber_id", [None, "", "   "])
+def test_missing_subscriber_does_not_claim(db, client, delivery, subscriber_id):
+    if subscriber_id is None:
+        assert db.remove_network_creator("alice")
+    else:
+        db.update_network_creator("alice", {"manychat_subscriber_id": subscriber_id})
+    before = db.get_outreach_message(delivery, "alice")
     with patch("requests.post") as post:
         assert client.post(SEND_URL, json=SEND_PAYLOAD).get_json() == {
             "ok": False, "sent": [], "errors": [{"username": "alice", "error": "No ManyChat subscriber ID"}],
         }
         post.assert_not_called()
-    assert db.get_outreach_message(delivery, "alice")["status"] == "draft"
+    assert db.get_outreach_message(delivery, "alice") == before
+
+
+def test_mixed_batch_sends_only_eligible_drafts(db, client, delivery):
+    db.add_network_creator({"username": "bob", "manychat_subscriber_id": "  "})
+    db.add_outreach_messages(delivery, [{"username": "bob", "rate": 10, "posts": 1},
+                                        {"username": "carol", "rate": 10, "posts": 1}])
+    provider = Mock(status_code=200)
+    provider.json.return_value = {"status": "success"}
+    with patch("requests.post", return_value=provider) as post:
+        body = client.post(SEND_URL, json=SEND_PAYLOAD).get_json()
+    post.assert_called_once()
+    assert post.call_args.kwargs["json"]["subscriber_id"] == "sub_001"
+    assert body["ok"] is True and body["sent"] == ["alice"]
+    assert sorted(e["username"] for e in body["errors"]) == ["bob", "carol"]
+    assert {e["error"] for e in body["errors"]} == {"No ManyChat subscriber ID"}
+    for name in ("bob", "carol"):
+        row = db.get_outreach_message(delivery, name)
+        assert row["status"] == "draft" and not row["message_text"] and not row["sent_at"]
+
+
+@pytest.mark.parametrize("status", ["sending", "unknown", "sent"])
+def test_reserved_rows_are_never_posted(db, client, delivery, status):
+    db.update_outreach_message(delivery, "alice", {"status": status, "message_text": "kept"})
+    before = db.get_outreach_message(delivery, "alice")
+    snapshot = [dict(before, status="draft")]
+    with patch("requests.post") as post, patch.object(db, "get_outreach_messages", return_value=snapshot):
+        for _ in range(2):
+            assert client.post(SEND_URL, json=SEND_PAYLOAD).get_json()["sent"] == []
+        post.assert_not_called()
+    assert db.get_outreach_message(delivery, "alice") == before
+
+
+def test_false_settlement_is_not_reported_sent(db, client, delivery):
+    provider = Mock(status_code=200)
+    provider.json.return_value = {"status": "success"}
+    with patch("requests.post", return_value=provider) as post, \
+            patch.object(db, "finish_outreach_delivery", return_value=False) as finish:
+        body = client.post(SEND_URL, json=SEND_PAYLOAD).get_json()
+    post.assert_called_once()
+    finish.assert_called_once_with(delivery, "alice", True)
+    assert body == {"ok": False, "sent": [], "errors": [
+        {"username": "alice", "error": "Delivery outcome unknown; reconcile before retry"}]}
+    row = db.get_outreach_message(delivery, "alice")
+    assert row["status"] == "sending" and not row["sent_at"]
 
 
 def test_send_requires_write_key(db, anon_client, delivery):
