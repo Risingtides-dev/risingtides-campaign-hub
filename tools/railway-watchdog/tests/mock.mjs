@@ -1,6 +1,6 @@
 // Local stand-in for the Railway GraphQL API, a health URL, and the GitHub issues API.
 // Test-only: driven by tests/smoke.sh. Usage: node tests/mock.mjs <port>
-//   POST /__set     merge JSON into the fake world (services, billing, failIds, health)
+//   POST /__set     merge JSON into the fake world (services, billing, failIds, health, readFail)
 //   GET  /__log     {calls: [...railway mutations...], issues: [...], comments: [...], authFails}
 import http from "node:http";
 
@@ -9,6 +9,7 @@ const world = {
   billing: { over: false, usage: 12.5, hard: 100 },
   failIds: [],
   health: {},
+  readFail: false, // true: the Railway inventory (projects) query answers with an error
   // env id -> project/env names and services
   envs: {
     e1: { project: "campaign-hub", name: "production" },
@@ -18,6 +19,7 @@ const world = {
     pg: { env: "e1", name: "Postgres", image: true, cron: false, latest: "SUCCESS", active: [["pg-live", "SUCCESS"]], deployments: [["pg-old", "REMOVED"]] },
     app: { env: "e1", name: "app", image: false, cron: false, latest: "SUCCESS", active: [["app-live", "SUCCESS"]], deployments: [["f3", "FAILED"], ["f2", "FAILED"], ["app-old", "REMOVED"]] },
     bk: { env: "e1", name: "Backup CRON", image: false, cron: true, latest: "SUCCESS", active: [], deployments: [["bk-old", "REMOVED"]] },
+    wk: { env: "e2", name: "wk", image: false, cron: false, latest: "SUCCESS", active: [["wk-live", "SUCCESS"]], deployments: [["wk-old", "REMOVED"]] },
     lab: { env: "e2", name: "lab", image: false, cron: false, latest: "SUCCESS", active: [["lab-live", "SUCCESS"]], deployments: [["lab-old", "REMOVED"]] },
   },
 };
@@ -82,6 +84,10 @@ function graphql(q) {
   if (q.includes("workspace(")) {
     const b = world.billing;
     return { data: { workspace: { customer: { currentUsage: b.usage, usageLimit: { softLimit: b.hard, hardLimit: b.hard, isOverLimit: b.over } } } } };
+  }
+  if (q.includes("projects(") && world.readFail) {
+    log.readFails = (log.readFails || 0) + 1;
+    return { errors: [{ message: "mock: inventory read failure" }] };
   }
   if (q.includes("projects(")) return { data: projects() };
   return { errors: [{ message: "mock: unknown query" }] };

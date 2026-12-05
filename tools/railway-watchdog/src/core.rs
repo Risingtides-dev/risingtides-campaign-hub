@@ -19,6 +19,9 @@ pub const MSG_MAX_TRIES: u8 = 3;
 pub const MAX_ACTIONS_PER_TICK: usize = 10;
 /// Never let undelivered messages pile up without bound.
 pub const MAX_OUTBOX: usize = 20;
+/// Page a person once Railway (or the watch configuration) has been unreadable this many
+/// ticks in a row.
+pub const READ_FAILURE_ALERT_AT: u32 = 5;
 /// Every alert issue carries this exact line, so later updates find the same issue.
 pub const ISSUE_KEY_LINE: &str = "key: RAILWAY-WATCHDOG";
 
@@ -304,6 +307,9 @@ pub struct State {
     /// Alert messages not yet delivered, oldest first.
     #[serde(default)]
     pub outbox: Vec<Msg>,
+    /// Ticks in a row that Railway's inventory (or the watch configuration) could not be read.
+    #[serde(default)]
+    pub read_failures: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,6 +371,28 @@ impl State {
     }
 }
 
+/// Should this tick skip every Railway check and action? Reading the `paused` KV key is
+/// fail-closed: an error, or any value that is not blank, pauses. Only an absent key or a
+/// blank (whitespace-only) value lets the normal checks run.
+pub fn actions_paused<E>(read: &Result<Option<String>, E>) -> bool {
+    match read {
+        Ok(None) => false,
+        Ok(Some(v)) => !v.trim().is_empty(),
+        Err(_) => true,
+    }
+}
+
+/// Railway's inventory (or the watch configuration) could not be read this tick. Keep the
+/// incident, tries and health counters exactly as they were: an unreadable Railway proves
+/// nothing about recovery. Page once when the streak reaches `READ_FAILURE_ALERT_AT`.
+pub fn record_read_failure(now: i64, mut st: State) -> State {
+    st.read_failures = st.read_failures.saturating_add(1);
+    if st.read_failures == READ_FAILURE_ALERT_AT {
+        st.report(now, read_failure_text(st.read_failures));
+    }
+    st
+}
+
 // ---------- the decision ----------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -409,6 +437,8 @@ enum Why {
 
 pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>) {
     let now = inp.now;
+    // Reaching `decide` means Railway's inventory was read this tick.
+    st.read_failures = 0;
     for v in st.tries.values_mut() {
         v.retain(|t| now - *t < lim.window_s);
     }
@@ -631,6 +661,15 @@ fn gave_up_text(s: &Svc, lim: &Limits) -> String {
         s.place,
         lim.max_tries,
         lim.window_s / 3600
+    )
+}
+
+fn read_failure_text(n: u32) -> String {
+    format!(
+        "The watchdog could not read Railway (or its own watch settings) {n} times in a row, so it \
+         cannot tell whether anything is down and is **not** restarting anything. Check the \
+         Railway token and API status, then the Worker log (`wrangler tail railway-watchdog`). \
+         Checks resume on their own once Railway can be read."
     )
 }
 
@@ -1220,6 +1259,89 @@ mod tests {
         assert!(!body_has_key("key: RAILWAY-WATCHDOG-OTHER"));
         assert_eq!(fmt_et(1_791_287_027), "Tue Oct 6, 7:43 AM EDT");
         assert_eq!(fmt_et(1_796_000_000), "Sun Nov 29, 7:53 PM EST");
+    }
+
+    #[test]
+    fn pause_read_fails_closed() {
+        let some = |v: &str| Ok::<_, String>(Some(v.to_string()));
+        assert!(actions_paused(&Err::<Option<String>, _>(
+            "kv down".to_string()
+        )));
+        assert!(actions_paused(&some("1")));
+        assert!(actions_paused(&some(" off ")));
+        assert!(!actions_paused(&Ok::<Option<String>, String>(None)));
+        assert!(!actions_paused(&some("")));
+        assert!(!actions_paused(&some(" \n\t ")));
+    }
+
+    #[test]
+    fn pause_then_resume_keeps_attempts_and_recovers() {
+        // A paused tick never calls decide, so the saved state is untouched; after the pause
+        // clears, the service still has its tries and is acted on only within its budget.
+        let svcs = [up("db", true), down("app", false)];
+        let (saved, a) = run(T0, &svcs, &[], None, State::default());
+        assert_eq!(names(&a), ["revive:app:restore"]);
+        let paused = actions_paused(&Err::<Option<String>, _>("kv down"));
+        assert!(paused);
+        let (after, a) = run(T0 + 700, &svcs, &[], None, saved.clone());
+        assert_eq!(names(&a), ["revive:app:fresh"]);
+        assert_eq!(after.tries["env1/app"].len(), 2);
+        assert_eq!(saved.tries["env1/app"].len(), 1);
+    }
+
+    #[test]
+    fn read_failures_alert_once_at_five_and_keep_state() {
+        let svcs = [up("db", true), down("app", false)];
+        let (mut st, _) = run(T0, &svcs, &[], None, State::default());
+        let tries = st.tries.clone();
+        let incident = st.incident.clone();
+        let outbox = st.outbox.len();
+        for i in 1..=4 {
+            st = record_read_failure(T0 + i, st);
+            assert_eq!(st.read_failures, i as u32);
+            assert_eq!(st.outbox.len(), outbox);
+        }
+        st = record_read_failure(T0 + 5, st);
+        assert_eq!(st.outbox.len(), outbox + 1);
+        assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Comment);
+        for i in 6..=9 {
+            st = record_read_failure(T0 + i, st);
+        }
+        assert_eq!(st.outbox.len(), outbox + 1);
+        assert_eq!(st.read_failures, 9);
+        assert_eq!(st.tries, tries);
+        assert_eq!(st.incident, incident);
+        assert!(!st.outbox.iter().any(|m| m.kind == MsgKind::Close));
+    }
+
+    #[test]
+    fn read_failure_streak_opens_an_incident_and_a_good_read_resets_and_closes_it() {
+        let mut st = State::default();
+        for i in 0..5 {
+            st = record_read_failure(T0 + i, st);
+        }
+        assert_eq!(st.outbox[0].kind, MsgKind::Open);
+        assert!(st.incident.is_some());
+        let (st, a) = run(T0 + 60, &[up("db", true), up("app", false)], &[], None, st);
+        assert!(a.is_empty());
+        assert_eq!(st.read_failures, 0);
+        assert!(st.incident.is_none());
+        assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Close);
+        // A new streak counts from zero and alerts again at five.
+        let mut st = st;
+        for i in 0..5 {
+            st = record_read_failure(T0 + 100 + i, st);
+        }
+        assert_eq!(
+            st.outbox.iter().filter(|m| m.kind == MsgKind::Open).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn old_saved_state_without_read_failures_still_loads() {
+        let st: State = serde_json::from_str(r#"{"tries":{},"outbox":[]}"#).unwrap();
+        assert_eq!(st.read_failures, 0);
     }
 }
 

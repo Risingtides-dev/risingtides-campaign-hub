@@ -65,13 +65,29 @@ wrangler kv key put paused 1 --binding WATCHDOG --remote      # pause
 wrangler kv key delete paused --binding WATCHDOG --remote     # resume
 ```
 
+Any value that is not blank pauses it. A missing key, or a value of only spaces, does not.
+If the watchdog cannot read the `paused` key at all, it pauses itself for that minute (fail
+closed): it checks nothing, changes nothing on Railway and keeps its saved tries and health
+counters as they were. Alerts already queued still go out. Checks resume on their own once the
+key reads as missing or blank.
+
 Or add the service to `skip` in `WATCH` for good.
+
+## When Railway cannot be read
+
+If the Railway inventory cannot be read (network error, bad token, API error), or `WORKSPACE_ID`
+or `WATCH` is invalid, that minute does nothing on Railway: no restarts, no deploys, and an open
+incident is never closed (an unreadable Railway proves nothing about recovery). The saved tries
+and health counters are kept. The worker counts these failures in a row (`read_failures` in
+`state`) and, at the fifth, adds one note to the alert issue (opening one if needed). The count
+goes back to zero on the first good read, and an incident that is really over is then closed as
+usual. A missing `RAILWAY_TOKEN` is not counted: the watchdog stays unarmed and watches nothing.
 
 ## Watch it
 
 ```sh
 wrangler tail railway-watchdog
-wrangler kv key get state --binding WATCHDOG --remote         # tries, open incident, unsent alerts
+wrangler kv key get state --binding WATCHDOG --remote         # tries, open incident, unsent alerts, read_failures
 ```
 
 ## Layout and tests
@@ -79,6 +95,8 @@ wrangler kv key get state --binding WATCHDOG --remote         # tries, open inci
 - `src/core.rs`: every decision (pure, no I/O). `src/lib.rs`: Worker glue (Railway, KV, GitHub).
 - `cargo test`: unit tests, including a replay of the 2026-10-06 outage.
 - `bash tests/smoke.sh`: end-to-end against `wrangler dev` and `tests/mock.mjs` (a fake Railway,
-  health URL and GitHub). Fake secrets only. Needs wrangler, node, jq, worker-build. ~2.5 min.
+  health URL and GitHub). Fake secrets only. Needs wrangler, node, jq, worker-build. ~4 min.
+  Covers pause and resume (a stopped service with an unused attempt budget) and a streak of
+  failed Railway reads.
 - Dry run against the real Railway (read-only): save the Worker's `projects` query answer to a
   file, then `SNAPSHOT=file.json WATCH="..." cargo test dry_run -- --ignored --nocapture`.

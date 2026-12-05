@@ -6,7 +6,7 @@
 //!
 //! KV layout (binding WATCHDOG):
 //!   state   JSON core::State   (written only when it changes)
-//!   paused  any non-empty value pauses all actions (alerts still drain)
+//!   paused  any non-blank value, or a failed read of this key, pauses all actions (alerts still drain)
 
 pub mod core;
 
@@ -65,16 +65,12 @@ mod worker_glue {
             .unwrap_or_default();
         let mut st = old.clone();
 
-        let paused = kv
-            .get("paused")
-            .text()
-            .await
-            .ok()
-            .flatten()
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false);
-        if paused {
-            console_log!("watchdog paused (KV key 'paused' is set): no actions");
+        let paused_read = kv.get("paused").text().await;
+        if let Err(e) = &paused_read {
+            console_error!("watchdog: could not read KV key 'paused' ({e}); failing closed");
+        }
+        if core::actions_paused(&paused_read) {
+            console_log!("watchdog paused (KV key 'paused' is set or unreadable): no actions");
         } else {
             st = check(env, st).await;
         }
@@ -88,17 +84,18 @@ mod worker_glue {
         Ok(())
     }
 
-    /// Look at Railway, decide, act. Any failure to read Railway leaves the state untouched.
+    /// Look at Railway, decide, act. A failure to read Railway or the watch settings counts toward
+    /// the read-failure streak and changes nothing else. A missing token is not counted.
     async fn check(env: &Env, st: State) -> State {
         let Some(ws) = var(env, "WORKSPACE_ID").filter(|w| core::is_id(w)) else {
             console_error!("watchdog: WORKSPACE_ID is missing or malformed");
-            return st;
+            return core::record_read_failure(now_s(), st);
         };
         let watch = match core::parse_watch(&var(env, "WATCH").unwrap_or_default()) {
             Ok(w) => w,
             Err(e) => {
                 console_error!("watchdog: {e}");
-                return st;
+                return core::record_read_failure(now_s(), st);
             }
         };
         let rw = match Railway::new(env) {
@@ -112,7 +109,7 @@ mod worker_glue {
             Ok(d) => d,
             Err(e) => {
                 console_warn!("watchdog: could not read Railway: {e}");
-                return st;
+                return core::record_read_failure(now_s(), st);
             }
         };
         let (services, missing) = core::collect(&data, &watch);

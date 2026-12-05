@@ -93,11 +93,49 @@ set_ '{"billing":{"over":false,"usage":20,"hard":200}}'
 n=$(ncalls); tick
 expect "cap lifted: brought back"           "$(calls_since "$n")" '[["redeploy","lab-old"]]'
 
-echo "== paused"
+echo "== lab recovered: close the cap incident before the pause checks"
+set_ '{"services":{"lab":{"latest":"SUCCESS","active":[["lab-live","SUCCESS"]]}}}'
+tick
+expect "cap issue closed"                   "$(L | jq -r '.issues[2].state')" closed
+
+echo "== paused: a stopped service with an unused attempt budget is left alone, then revived on resume"
 wrangler kv key put paused 1 --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
-set_ '{"services":{"pg":{"latest":null,"active":[]}}}'
+set_ '{"services":{"wk":{"latest":null,"active":[]}}}'
 n=$(ncalls); tick
 expect "no actions while paused"            "$(calls_since "$n")" '[]'
+wrangler kv key put paused "   " --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
+n=$(ncalls); tick
+expect "a blank pause value does not pause" "$(calls_since "$n")" '[["redeploy","wk-old"]]'
+set_ '{"services":{"wk":{"latest":null,"active":[]}}}'
+wrangler kv key put paused 1 --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
+n=$(ncalls); tick
+expect "paused again: still no actions"     "$(calls_since "$n")" '[]'
+wrangler kv key delete paused --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
+echo "waiting 60 s for the wk restart cooldown..."; sleep 60
+n=$(ncalls); tick
+expect "resumed: second try on the service" "$(calls_since "$n")" '[["deploy","wk"]]'
+expect "pause kept the saved attempts"      "$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null | jq '.tries["e2/wk"]|length')" 2
+
+echo "== Railway cannot be read five ticks in a row: no mutation, no false recovery, one alert"
+set_ '{"services":{"wk":{"latest":"SUCCESS","active":[["wk-live","SUCCESS"]]}},"readFail":true}'
+n=$(ncalls); c=$(L | jq '.comments|length')
+tick; tick; tick; tick
+expect "no comment before the fifth failure" "$(L | jq '.comments|length')" "$c"
+tick; tick
+expect "no Railway mutations on read failure" "$(calls_since "$n")" '[]'
+expect "one alert at the fifth failure"     "$(L | jq --argjson c "$c" '.comments|length - $c')" 1
+expect "incident issue stays open"          "$(L | jq -r '.issues[3].state')" open
+L | jq -r '.comments[-1].body' | grep -q 'could not read Railway' && ok "read-failure text" || bad "read-failure text"
+L | jq -r '.comments[-1].body' | grep -q '^Everything is running again' && bad "false recovery reported" || ok "no false recovery"
+expect "streak counted"                     "$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null | jq '.read_failures')" 6
+
+echo "== Railway readable again: normal evaluation resumes"
+set_ '{"readFail":false}'
+n=$(ncalls); tick
+expect "no actions on a healthy world"      "$(calls_since "$n")" '[]'
+expect "streak reset"                       "$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null | jq '.read_failures')" 0
+expect "incident closed after a good read"  "$(L | jq -r '.issues[3].state')" closed
+L | jq -r '.comments[-1].body' | grep -q '^Everything is running again' && ok "resolved after a good read" || bad "resolved after a good read"
 
 echo "== secrets never logged"
 grep -q -e fake-railway-token -e fake-github-token "$TMP/dev.log" && bad "a token appeared in the Worker log" || ok "no token in the Worker log"
