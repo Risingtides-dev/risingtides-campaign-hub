@@ -1,0 +1,97 @@
+"""A committed outreach reservation admits at most one provider attempt."""
+from unittest.mock import Mock, patch
+
+import pytest
+import requests
+
+from tests.backend.test_outreach_truth import _delivery_draft, SEND_URL, SEND_PAYLOAD
+
+
+@pytest.fixture
+def delivery(db, app):
+    app.config["MANYCHAT_API_KEY"] = "test-key"
+    return _delivery_draft(db)
+
+
+def test_claim_committed_before_provider_and_stale_snapshot_loses(db, client, delivery):
+    snapshot = db.get_outreach_messages(delivery)
+    expected = "Hi alice, Artist - Song: $50.00 for 2"
+    provider = Mock(status_code=200)
+    provider.json.return_value = {"status": "success"}
+
+    def send_content(url, **kwargs):
+        row = db.get_outreach_message(delivery, "alice")
+        assert row["status"] == "sending"
+        assert row["message_text"] == expected
+        assert not row["sent_at"]
+        assert url == "https://api.manychat.com/fb/sending/sendContent"
+        assert kwargs["headers"]["Authorization"] == "Bearer test-key"
+        assert kwargs["json"]["subscriber_id"] == "sub_001"
+        assert kwargs["json"]["data"]["content"]["messages"][0]["text"] == expected
+        assert kwargs["allow_redirects"] is False
+        return provider
+
+    with patch("requests.post", side_effect=send_content) as post:
+        assert client.post(SEND_URL, json=SEND_PAYLOAD).get_json()["sent"] == ["alice"]
+        # Simulate another worker that read the draft before the first commit.
+        with patch.object(db, "get_outreach_messages", return_value=snapshot):
+            assert client.post(SEND_URL, json=SEND_PAYLOAD).get_json()["sent"] == []
+        post.assert_called_once()
+    row = db.get_outreach_message(delivery, "alice")
+    assert row["status"] == "sent"
+    assert row["message_text"] == expected
+    assert row["sent_at"]
+
+
+@pytest.mark.parametrize("failure,error", [
+    (requests.Timeout("private-provider-detail"), "Delivery outcome unknown; reconcile before retry"),
+    (requests.ConnectionError("private-provider-detail"), "Delivery outcome unknown; reconcile before retry"),
+    (503, "ManyChat API error: 503"),
+    (200, "Delivery acceptance was not confirmed; reconcile before retry"),
+])
+def test_unknown_delivery_is_never_replayed(db, client, delivery, failure, error, caplog):
+    provider = Mock(status_code=failure)
+    provider.json.return_value = {"status": "error", "message": "private-provider-detail"}
+    with patch("requests.post", return_value=provider,
+               side_effect=failure if isinstance(failure, Exception) else None) as post:
+        first = client.post(SEND_URL, json=SEND_PAYLOAD)
+        assert first.get_json() == {
+            "ok": False, "sent": [], "errors": [{"username": "alice", "error": error}],
+        }
+        row = db.get_outreach_message(delivery, "alice")
+        assert row["status"] == "unknown"
+        assert not row["sent_at"]
+        assert client.post(SEND_URL, json={"message_template": "different"}).get_json()["sent"] == []
+        post.assert_called_once()
+    assert db.get_outreach_message(delivery, "alice") == row
+    assert "private-provider-detail" not in first.get_data(as_text=True) + caplog.text
+
+
+def test_worker_loss_leaves_sending_reserved(db, client, delivery):
+    with patch("requests.post", side_effect=SystemExit("worker lost")) as post:
+        with pytest.raises(SystemExit):
+            client.post(SEND_URL, json=SEND_PAYLOAD)
+        row = db.get_outreach_message(delivery, "alice")
+        assert row["status"] == "sending"
+        assert row["message_text"] == "Hi alice, Artist - Song: $50.00 for 2"
+        assert not row["sent_at"]
+        assert client.post(SEND_URL, json=SEND_PAYLOAD).get_json()["sent"] == []
+        post.assert_called_once()
+    assert db.get_outreach_message(delivery, "alice") == row
+
+
+def test_missing_subscriber_does_not_claim(db, client, delivery):
+    db.update_network_creator("alice", {"manychat_subscriber_id": ""})
+    with patch("requests.post") as post:
+        assert client.post(SEND_URL, json=SEND_PAYLOAD).get_json() == {
+            "ok": False, "sent": [], "errors": [{"username": "alice", "error": "No ManyChat subscriber ID"}],
+        }
+        post.assert_not_called()
+    assert db.get_outreach_message(delivery, "alice")["status"] == "draft"
+
+
+def test_send_requires_write_key(db, anon_client, delivery):
+    with patch("requests.post") as post:
+        assert anon_client.post(SEND_URL, json=SEND_PAYLOAD).status_code == 401
+        post.assert_not_called()
+    assert db.get_outreach_message(delivery, "alice")["status"] == "draft"

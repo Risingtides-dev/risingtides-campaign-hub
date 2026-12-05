@@ -1,4 +1,6 @@
 """Network and outreach quotes: cent-precise rates, integral post counts, literal handles."""
+from unittest.mock import Mock, patch
+
 import pytest
 
 from campaign_manager.models import Campaign, OutreachMessage
@@ -84,3 +86,82 @@ def test_literal_identity_for_read_update_remove(db):
     assert db.remove_network_creator("a_") is False
     assert db.remove_network_creator("a_b") is True
     assert db.get_network_creator("axb")["default_rate"] == 2
+
+
+def _delivery_draft(db, rate=50):
+    cid = _campaign(db)
+    db.add_network_creator({"username": "alice", "manychat_subscriber_id": "sub_001"})
+    db.add_outreach_messages(cid, [{"username": "alice", "rate": rate, "posts": 2}])
+    return cid
+
+
+SEND_URL = "/api/campaign/truth/outreach/send"
+SEND_PAYLOAD = {"message_template": "Hi {creator}, {artist} - {song}: ${rate} for {posts}"}
+
+
+@pytest.mark.parametrize("key", [None, "", "   ", 12345])
+def test_invalid_provider_key_disables_delivery(db, app, client, key):
+    cid = _delivery_draft(db)
+    before = db.get_outreach_message(cid, "alice")
+    if key is None:
+        app.config.pop("MANYCHAT_API_KEY", None)
+    else:
+        app.config["MANYCHAT_API_KEY"] = key
+    with patch.multiple(
+        db, get_outreach_messages=_forbid_draft_access(), get_outreach_message=_forbid_draft_access(),
+        claim_outreach_delivery=_forbid_draft_access(), finish_outreach_delivery=_forbid_draft_access(),
+        update_outreach_message=_forbid_draft_access(),
+    ), patch("requests.post", side_effect=AssertionError("provider called")):
+        response = client.post(SEND_URL, json=SEND_PAYLOAD)
+    assert response.status_code == 503
+    assert response.get_json() == {
+        "ok": False, "error": "Outreach delivery is not configured", "sent": [], "errors": [],
+    }
+    assert db.get_outreach_message(cid, "alice") == before
+
+
+def _forbid_draft_access():
+    return Mock(side_effect=AssertionError("draft accessed"))
+
+
+@pytest.mark.parametrize("body", [
+    {"status": "success"}, {"status": "error", "message": "private-provider-body"},
+    {}, {"status": None}, [], "success", None, ValueError("private-provider-body"),
+])
+def test_http_200_requires_confirmed_success(db, app, client, body, caplog):
+    cid = _delivery_draft(db)
+    app.config["MANYCHAT_API_KEY"] = "test-key"
+    provider = Mock(status_code=200)
+    if isinstance(body, Exception):
+        provider.json.side_effect = body
+    else:
+        provider.json.return_value = body
+    with patch("requests.post", return_value=provider) as post:
+        response = client.post(SEND_URL, json=SEND_PAYLOAD)
+    post.assert_called_once()
+    assert response.status_code == 200
+    confirmed = body == {"status": "success"}
+    row = db.get_outreach_message(cid, "alice")
+    assert row["status"] == ("sent" if confirmed else "unknown")
+    assert bool(row["sent_at"]) == confirmed
+    assert response.get_json()["ok"] == confirmed
+    assert response.get_json()["sent"] == (["alice"] if confirmed else [])
+    if confirmed:
+        assert response.get_json()["errors"] == []
+    else:
+        assert "reconcile before retry" in response.get_json()["errors"][0]["error"]
+    assert "private-provider-body" not in response.get_data(as_text=True) + caplog.text
+
+
+@pytest.mark.parametrize("rate,formatted", [(125.75, "125.75"), (125, "125.00"), (50, "50.00"), (0.5, "0.50")])
+def test_delivery_formats_total_rate(db, app, client, rate, formatted):
+    cid = _delivery_draft(db, rate)
+    app.config["MANYCHAT_API_KEY"] = "test-key"
+    provider = Mock(status_code=200)
+    provider.json.return_value = {"status": "success"}
+    with patch("requests.post", return_value=provider) as post:
+        response = client.post(SEND_URL, json=SEND_PAYLOAD)
+    assert response.get_json()["sent"] == ["alice"]
+    expected = f"Hi alice, Artist - Song: ${formatted} for 2"
+    assert db.get_outreach_message(cid, "alice")["message_text"] == expected
+    assert post.call_args.kwargs["json"]["data"]["content"]["messages"] == [{"type": "text", "text": expected}]

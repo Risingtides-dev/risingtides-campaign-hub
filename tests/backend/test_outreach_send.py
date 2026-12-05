@@ -161,13 +161,5 @@ def test_mark_sent_requires_usernames(db, client):
     assert client.post("/api/campaign/missing/outreach/mark-sent", json={"usernames": ["a"]}).status_code == 404
 
 
-def test_send_and_webhook_routes_are_gone(db, client):
-    campaign_id = _make_campaign(db)
-    _add_draft(db, campaign_id)
-    response = client.post(
-        "/api/campaign/outreach-send/outreach/send",
-        json={"usernames": ["alice"], "message_template": "Hi {creator}"},
-    )
-    assert response.status_code in (404, 405)
+def test_manychat_webhook_route_is_gone(client):
     assert client.post("/api/manychat/webhook", json={"subscriber_id": "x"}).status_code in (404, 405)
-    assert db.get_outreach_message(campaign_id, "alice")["status"] == "draft"
