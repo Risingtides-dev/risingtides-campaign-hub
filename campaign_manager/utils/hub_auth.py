@@ -90,6 +90,12 @@ def write_gate_exempt(endpoint: str) -> bool:
     return endpoint in WRITE_GATE_EXEMPT_ENDPOINTS or endpoint.startswith(WRITE_GATE_EXEMPT_PREFIXES)
 
 
+# Read-gate extra own-auth exemptions beyond write_gate_exempt (read gate only;
+# does NOT remove write-key protection from these endpoints).
+_READ_GATE_OWN_AUTH_EXTRAS = frozenset({
+    "webhooks.notion_sync",  # POST-only; write gate still requires the Hub key
+})
+
 # Existing SPA operations delegated by a verified, same-origin staff session.
 # Keep server-only operations out; new routes require explicit review here.
 STAFF_WRITE_OPERATIONS = {
@@ -157,7 +163,7 @@ READ_GATE_OPEN_PATHS = frozenset({"/api/campaigns", "/api/campaigns/captions"})
 READ_GATE_METHODS = frozenset({"GET", "HEAD"})
 
 
-def read_key_required() -> bool:
+def _read_key_required() -> bool:
     """True when HUB_READ_KEY_REQUIRED opts other /api/ reads into the Hub key."""
     return (os.environ.get("HUB_READ_KEY_REQUIRED") or "").strip().lower() in {"1", "true", "yes"}
 
@@ -176,8 +182,10 @@ def install_read_gate(app) -> None:
             return None
         if endpoint in READ_GATE_ALWAYS_ENDPOINTS:
             return hub_write_guard()
-        if (not read_key_required() or not request.path.startswith("/api/")
-                or request.path in READ_GATE_OPEN_PATHS
-                or endpoint == "health.health" or write_gate_exempt(endpoint)):
+        if (not _read_key_required() or not request.path.startswith("/api/")
+                or request.path.rstrip("/") in READ_GATE_OPEN_PATHS
+                or endpoint == "health.health"
+                or write_gate_exempt(endpoint)
+                or endpoint in _READ_GATE_OWN_AUTH_EXTRAS):
             return None
         return hub_write_guard()
