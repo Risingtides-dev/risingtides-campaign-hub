@@ -57,10 +57,11 @@ export default function BookingWizard() {
       if (!Number.isSafeInteger(posts) || posts <= 0) continue
       // Library prices are per post; network defaults and outreach quotes
       // are the total for all promised posts (confirm_outreach stores total_rate).
-      const totalRate = libraryHasRate
-        ? (typeof creator.rate === "number" ? creator.rate * posts : null)
-        : member?.default_rate
-      if (typeof totalRate !== "number" || !Number.isFinite(totalRate) || totalRate <= 0) continue
+      const totalCents = libraryHasRate
+        ? (typeof creator.rate === "number" ? quoteCents(creator.rate, posts) : null)
+        : (typeof member?.default_rate === "number" ? quoteCents(member.default_rate, 1) : null)
+      if (totalCents === null || totalCents <= 0) continue
+      const totalRate = totalCents / 100
       rates.set(username, { perPostRate: totalRate / posts, totalRate, posts })
     }
     return rates
@@ -102,7 +103,7 @@ export default function BookingWizard() {
       const key = handle(c.account)
       const rate = rateByCreator.get(key)
       if (selected.has(key) && rate) {
-        cost += rate.totalRate
+        cost = Math.round(cost * 100 + rate.totalRate * 100) / 100
         posts += rate.posts
         count += 1
       }
@@ -382,6 +383,19 @@ function WizardRow({
       </div>
     </button>
   )
+}
+
+// Outreach quotes must be whole cents (the API rejects sub-cent digits rather
+// than rounding). Multiply in integer cents so float noise such as
+// 99.99 * 3 = 299.96999999999997 becomes 29997 cents, while a genuinely
+// sub-cent rate (e.g. 10.005) stays unbookable.
+function quoteCents(rate: number, posts: number): number | null {
+  if (!Number.isFinite(rate)) return null
+  const scaled = rate * 100
+  const cents = Math.round(scaled)
+  if (Math.abs(scaled - cents) > 1e-6 * Math.max(1, Math.abs(scaled))) return null
+  const total = cents * posts
+  return Number.isSafeInteger(total) ? total : null
 }
 
 function handle(value: string): string {

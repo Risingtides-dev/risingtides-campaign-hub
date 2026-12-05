@@ -87,6 +87,22 @@ describe("Booking Wizard", () => {
     await userEvent.click(screen.getByRole("button", { name: "Book 1 to outreach" }))
     expect(mocks.add).toHaveBeenCalledWith("round-one", [{ username: "alice", rate: 10, posts: 3 }])
   })
+  it("submits cent-exact totals for cent-precise library rates across multiple posts", async () => {
+    mocks.library.mockReturnValue(result({ creators: [rate({ rate: 99.99 })] }))
+    mocks.network.mockReturnValue(result([network()]))
+    renderWizard()
+    await pick()
+    await selectAlice()
+    expect(screen.getByText("$299.97")).toBeInTheDocument()
+    await userEvent.click(screen.getByRole("button", { name: "Book 1 to outreach" }))
+    expect(mocks.add).toHaveBeenCalledWith("round-one", [{ username: "alice", rate: 299.97, posts: 3 }])
+  })
+  it("keeps a genuinely sub-cent library rate unbookable", async () => {
+    mocks.library.mockReturnValue(result({ creators: [rate({ rate: 10.005 })] }))
+    renderWizard()
+    await pick()
+    expect(screen.getByRole("button", { name: /@Alice/ })).toBeDisabled()
+  })
   it("preserves a network total quote instead of multiplying it by the post count", async () => {
     mocks.library.mockReturnValue(result({ creators: [] }))
     mocks.network.mockReturnValue(result([network({ default_rate: 75, default_posts: 3 })]))
