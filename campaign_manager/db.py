@@ -2463,6 +2463,43 @@ def mark_outreach_sent(campaign_id: int, usernames: List[str], message_text: str
     return sent
 
 
+def claim_outreach_delivery(campaign_id: int, username: str, message_text: str) -> bool:
+    """Atomically move one draft to ``sending`` and store its message text.
+
+    A single UPDATE filtered on ``status='draft'`` means concurrent callers
+    race safely: only one sees a changed row. Returns False if the row was
+    already claimed (or is missing / not a draft).
+    """
+    with get_session() as s:
+        count = s.query(OutreachMessage).filter(
+            OutreachMessage.campaign_id == campaign_id,
+            func.lower(OutreachMessage.username) == (username or "").lower(),
+            OutreachMessage.status == "draft",
+        ).update(
+            {"status": "sending", "message_text": message_text},
+            synchronize_session=False,
+        )
+        s.commit()
+        return count > 0
+
+
+def finish_outreach_delivery(campaign_id: int, username: str, confirmed: bool) -> bool:
+    """Settle a claimed delivery: ``sent`` if confirmed, otherwise ``unknown``.
+
+    Touches only rows still in ``sending`` and never returns a row to
+    ``draft``. Returns True when a row changed.
+    """
+    values = {"status": "sent", "sent_at": datetime.now()} if confirmed else {"status": "unknown"}
+    with get_session() as s:
+        count = s.query(OutreachMessage).filter(
+            OutreachMessage.campaign_id == campaign_id,
+            func.lower(OutreachMessage.username) == (username or "").lower(),
+            OutreachMessage.status == "sending",
+        ).update(values, synchronize_session=False)
+        s.commit()
+        return count > 0
+
+
 def confirm_outreach(campaign_id: int, username: str) -> Optional[Dict]:
     """Confirm an outreach (mark as accepted and add creator to campaign)."""
     with get_session() as s:
