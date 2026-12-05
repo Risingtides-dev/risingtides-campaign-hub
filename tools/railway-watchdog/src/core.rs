@@ -3,8 +3,10 @@
 //! plain `cargo test` on the host. The Worker glue in `lib.rs` asks Railway, calls
 //! `decide`, performs the actions it returns, and delivers the queued messages.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const DEFAULT_COOLDOWN_S: i64 = 600;
@@ -210,13 +212,47 @@ pub fn collect(data: &Value, watch: &[WatchEnv]) -> (Vec<Svc>, Vec<String>) {
     (out, missing)
 }
 
-/// Pick the deployment that last actually ran (newest first): the one to restore.
-/// Failed builds never ran; removed, crashed or live ones did.
-pub fn last_ran(newest_first: &[(String, String)]) -> Option<String> {
-    newest_first
-        .iter()
-        .find(|(_, st)| matches!(st.as_str(), "REMOVED" | "CRASHED" | "SUCCESS" | "SLEEPING"))
-        .map(|(id, _)| id.clone())
+pub const DEPLOYMENT_HISTORY_LIMIT: usize = 20;
+
+/// Pick the newest deployment that ran, when the history supports that choice.
+pub fn last_ran(data: &Value) -> Option<&str> {
+    let history = data["deployments"]["edges"].as_array()?;
+    let full_page = history.len() >= DEPLOYMENT_HISTORY_LIMIT;
+    let mut previous = None;
+    let mut candidates = Vec::new();
+    for edge in history {
+        let node = &edge["node"];
+        let ran = matches!(
+            node["status"].as_str()?,
+            "REMOVED" | "CRASHED" | "SUCCESS" | "SLEEPING"
+        );
+        if !ran && !full_page {
+            continue;
+        }
+        let created_at = DateTime::parse_from_rfc3339(node["createdAt"].as_str()?)
+            .ok()?
+            .with_timezone(&Utc);
+
+        // A capped page may omit newer rows unless the history comes back newest first.
+        if full_page && previous.is_some_and(|time| time < created_at) {
+            return None;
+        }
+        previous = Some(created_at);
+        if ran {
+            candidates.push((created_at, node["id"].as_str()?));
+        }
+    }
+
+    candidates.sort_unstable_by_key(|&(created_at, _)| Reverse(created_at));
+    let &(created_at, id) = candidates.first()?;
+    if id.trim().is_empty()
+        || candidates
+            .get(1)
+            .is_some_and(|&(time, _)| time == created_at)
+    {
+        return None;
+    }
+    Some(id)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1190,28 +1226,82 @@ mod tests {
         assert_eq!(missing, ["e404"]);
     }
 
+    fn deployment_history(rows: &[(&str, &str, &str)]) -> Value {
+        let edges: Vec<_> = rows
+            .iter()
+            .map(|&(id, status, created_at)| json!({"node": {"id": id, "status": status, "createdAt": created_at}}))
+            .collect();
+        json!({"deployments": {"edges": edges}})
+    }
+
+    #[test]
+    fn last_ran_selects_the_newest_in_either_order() {
+        let mut rows = [
+            ("older", "CRASHED", "2026-10-06T10:00:00Z"),
+            ("sleeping", "SLEEPING", "2026-10-06T11:00:00Z"),
+            ("removed", "REMOVED", "2026-10-06T12:00:00Z"),
+            ("latest", "SUCCESS", "2026-10-06T13:00:00Z"),
+        ];
+        assert_eq!(last_ran(&deployment_history(&rows)), Some("latest"));
+        rows.reverse();
+        assert_eq!(last_ran(&deployment_history(&rows)), Some("latest"));
+    }
+
+    #[test]
+    fn last_ran_compares_fractional_seconds_and_utc_offsets() {
+        let history = deployment_history(&[
+            ("whole", "SUCCESS", "2026-10-06T12:00:00Z"),
+            ("newest", "SLEEPING", "2026-10-06T08:00:00.2-04:00"),
+            ("fraction", "REMOVED", "2026-10-06T13:00:00.19+01:00"),
+        ]);
+        assert_eq!(last_ran(&history), Some("newest"));
+    }
+
     #[test]
     fn last_ran_skips_failed_builds() {
-        let l = |v: &[(&str, &str)]| {
-            last_ran(
-                &v.iter()
-                    .map(|(a, b)| (a.to_string(), b.to_string()))
-                    .collect::<Vec<_>>(),
-            )
-        };
-        // Campaign Hub this morning: three deploys failed because the database was gone.
+        let failed = [("failed", "FAILED", "2026-10-06T13:00:00Z")];
         assert_eq!(
-            l(&[
-                ("f3", "FAILED"),
-                ("f2", "FAILED"),
-                ("f1", "FAILED"),
-                ("ok", "REMOVED")
-            ])
-            .as_deref(),
-            Some("ok")
+            last_ran(&deployment_history(&[
+                failed[0],
+                ("restorable", "REMOVED", "2026-10-06T12:00:00Z"),
+            ])),
+            Some("restorable")
         );
-        assert_eq!(l(&[("f", "FAILED")]), None);
-        assert_eq!(l(&[]), None);
+        assert_eq!(last_ran(&deployment_history(&failed)), None);
+        assert_eq!(last_ran(&deployment_history(&[])), None);
+    }
+
+    #[test]
+    fn last_ran_requires_newest_first_order_on_a_full_page() {
+        let mut rows = [("failed", "FAILED", "2026-10-06T11:00:00Z"); DEPLOYMENT_HISTORY_LIMIT];
+        rows[0] = ("latest", "REMOVED", "2026-10-06T12:00:00Z");
+        rows[1] = ("older", "CRASHED", "2026-10-06T11:30:00Z");
+        assert_eq!(last_ran(&deployment_history(&rows)), Some("latest"));
+        rows.reverse();
+        assert_eq!(last_ran(&deployment_history(&rows)), None);
+        rows.reverse();
+
+        // Even an inversion among failed builds undermines the capped page's ordering.
+        rows[DEPLOYMENT_HISTORY_LIMIT - 1] = ("late-failure", "FAILED", "2026-10-06T11:15:00Z");
+        assert_eq!(last_ran(&deployment_history(&rows)), None);
+        assert_eq!(last_ran(&deployment_history(&rows[1..])), Some("older"));
+    }
+
+    #[test]
+    fn last_ran_rejects_uncertain_candidates() {
+        let mut history = deployment_history(&[
+            ("latest", "REMOVED", "2026-10-06T12:00:00Z"),
+            ("other", "SUCCESS", "2026-10-06T08:00:00-04:00"),
+        ]);
+        assert_eq!(last_ran(&history), None);
+        let other = &mut history["deployments"]["edges"][1]["node"];
+        other["createdAt"] = json!("invalid");
+        assert_eq!(last_ran(&history), None);
+        history["deployments"]["edges"][1]["node"]
+            .as_object_mut()
+            .unwrap()
+            .remove("createdAt");
+        assert_eq!(last_ran(&history), None);
     }
 
     #[test]

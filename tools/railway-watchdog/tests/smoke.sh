@@ -67,7 +67,7 @@ expect "nothing while the database starts"  "$(calls_since "$n")" '[]'
 echo "== database up: code services come back; a lost image falls back to a fresh build"
 set_ '{"services":{"pg":{"latest":"SUCCESS","active":[["pg-new","SUCCESS"]]}},"failIds":["bk-old"]}'
 n=$(ncalls); tick
-expect "app restored past its failed builds, cron falls back" "$(calls_since "$n")" \
+expect "newest app image restored from reversed history, cron falls back" "$(calls_since "$n")" \
   '[["redeploy","app-old"],["redeploy","bk-old"],["deploy","bk"]]'
 expect "update posted on the same issue"    "$(L | jq '[.comments[]|select(.issue==1)]|length')" 1
 
@@ -99,9 +99,12 @@ expect "no actions while capped"            "$(calls_since "$n")" '[]'
 expect "one cap issue"                      "$(L | jq '.issues|length')" 3
 L | jq -r '.issues[2].body' | grep -q 'used \$123.45 of a \$100.00 hard limit' && ok "cap numbers in the alert" || bad "cap numbers in the alert"
 echo "waiting 60 s for the lab's restart cooldown..."; sleep 60
-set_ '{"billing":{"over":false,"usage":20,"hard":200}}'
+set_ "$(jq -nc '{billing: {over: false, usage: 20, hard: 200}, services: {lab: {deployments:
+  [["lab-old", "REMOVED", "2026-10-06T12:00:00Z"]] +
+  [range(19) | ["failed-\(.)", "FAILED", "2026-10-06T11:00:00Z"]]}}}')"
 n=$(ncalls); tick
-expect "cap lifted: brought back"           "$(calls_since "$n")" '[["redeploy","lab-old"]]'
+expect "cap lifted: full reversed history falls back to a fresh build" "$(calls_since "$n")" \
+  '[["deploy","lab"]]'
 
 echo "== lab recovered: close the cap incident before the pause checks"
 set_ '{"services":{"lab":{"latest":"SUCCESS","active":[["lab-live","SUCCESS"]]}}}'
