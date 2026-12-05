@@ -191,7 +191,14 @@ class TestMissingHeader:
         r = anon_client.patch("/api/library/creators/testuser", json={"slow": True})
         _assert_refused(r, expected_status=401)
 
-    def test_sound_assignments_write(self, anon_client):
+    def test_sound_assignments_write(self, app, anon_client):
+        # The proxy gate reads the app-config key; no key header or operator
+        # session means 401 (operator login required).
+        app.config.update(
+            HUB_WRITE_KEY=os.environ["HUB_WRITE_KEY"],
+            SOUND_ASSIGNMENTS_OPERATOR_PASSWORD="an-operator-password-of-at-least-32-characters",
+            CONTENT_LAB_HUB_API_KEY="synthetic-content-lab-key",
+        )
         r = anon_client.post("/api/sound-assignments/sync")
         _assert_refused(r, expected_status=401)
 
@@ -229,8 +236,9 @@ class TestSafeMethodsUnguarded:
         assert r.status_code != 401
         assert r.status_code != 503
 
-    def test_sound_assignments_get(self, anon_client):
-        # GET /api/sound-assignments/status proxies to the lab; in tests
-        # the lab is not configured — we just verify the guard doesn't fire.
+    def test_sound_assignments_get_is_operator_gated(self, app, anon_client):
+        # Sound Assignments is the exception: its operator gate covers reads too.
+        app.config["HUB_WRITE_KEY"] = os.environ["HUB_WRITE_KEY"]
         r = anon_client.get("/api/sound-assignments/status")
-        assert r.status_code not in (401, 503)
+        # No operator password is configured in this fixture, so the gate fails closed.
+        assert r.status_code == 503

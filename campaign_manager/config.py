@@ -72,6 +72,11 @@ class Config:
     ).rstrip("/")
     CONTENT_LAB_HUB_API_KEY = os.environ.get("CONTENT_LAB_HUB_API_KEY", "")
 
+    # Hub write key (server-to-server auth for write endpoints)
+    HUB_WRITE_KEY = os.environ.get("HUB_WRITE_KEY", "")
+    # Sound Assignments operator password (browser login; ≥32 chars, distinct from HUB_WRITE_KEY)
+    SOUND_ASSIGNMENTS_OPERATOR_PASSWORD = os.environ.get("SOUND_ASSIGNMENTS_OPERATOR_PASSWORD", "")
+
     # Creator payouts (Round 1). PAYOUT_ADMIN_KEY gates the admin endpoints
     # and the Hub's Payouts page; unset = admin endpoints return 503.
     PAYOUT_ADMIN_KEY = os.environ.get("PAYOUT_ADMIN_KEY", "")

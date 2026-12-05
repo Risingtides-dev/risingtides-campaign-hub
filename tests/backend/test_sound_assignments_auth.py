@@ -10,6 +10,7 @@ import requests
 
 
 KEY = "synthetic-content-lab-service-key"
+WRITE_KEY = "test-hub-write-key-for-auth-tests"
 
 
 @pytest.mark.parametrize(
@@ -34,7 +35,11 @@ KEY = "synthetic-content-lab-service-key"
 def test_server_key_covers_existing_read_and_write_routes(
     app, client, monkeypatch, method, path, upstream, body, timeout
 ):
-    app.config.update(CONTENT_LAB_URL="https://content-lab.invalid", CONTENT_LAB_HUB_API_KEY=KEY)
+    app.config.update(
+        CONTENT_LAB_URL="https://content-lab.invalid",
+        CONTENT_LAB_HUB_API_KEY=KEY,
+        HUB_WRITE_KEY=WRITE_KEY,
+    )
     calls = []
 
     def upstream_request(received_method, url, **options):
@@ -50,7 +55,7 @@ def test_server_key_covers_existing_read_and_write_routes(
         "/api/sound-assignments" + path,
         method=method,
         json=body,
-        headers={"X-API-Key": "browser-forgery", "Authorization": "browser-token"},
+        headers={"X-Hub-Write-Key": WRITE_KEY, "X-API-Key": "browser-forgery", "Authorization": "browser-token"},
     )
     assert response.status_code == 201
     assert response.json == {"unchanged": True}
@@ -62,7 +67,11 @@ def test_server_key_covers_existing_read_and_write_routes(
 
 
 def test_absent_key_preserves_legacy_options_and_ignores_browser_forgery(app, client, monkeypatch):
-    app.config.update(CONTENT_LAB_URL="https://content-lab.invalid", CONTENT_LAB_HUB_API_KEY="")
+    app.config.update(
+        CONTENT_LAB_URL="https://content-lab.invalid",
+        CONTENT_LAB_HUB_API_KEY="",
+        HUB_WRITE_KEY=WRITE_KEY,
+    )
     calls = []
 
     def upstream_request(method, url, **options):
@@ -74,18 +83,24 @@ def test_absent_key_preserves_legacy_options_and_ignores_browser_forgery(app, cl
         return response
 
     monkeypatch.setattr("campaign_manager.blueprints.sound_assignments.requests.request", upstream_request)
-    assert client.get("/api/sound-assignments/pages", headers={"X-API-Key": "browser-forgery"}).json == []
+    assert client.get(
+        "/api/sound-assignments/pages",
+        headers={"X-Hub-Write-Key": WRITE_KEY, "X-API-Key": "browser-forgery"},
+    ).json == []
     assert calls == [{"json": None, "timeout": 30}]
 
 
 def test_configured_key_is_not_reflected_from_transport_error(app, client, monkeypatch, caplog):
-    app.config["CONTENT_LAB_HUB_API_KEY"] = KEY
+    app.config.update(CONTENT_LAB_HUB_API_KEY=KEY, HUB_WRITE_KEY=WRITE_KEY)
 
     def fail(*args, **kwargs):
         raise requests.exceptions.InvalidHeader("invalid header value: " + KEY)
 
     monkeypatch.setattr("campaign_manager.blueprints.sound_assignments.requests.request", fail)
-    response = client.get("/api/sound-assignments/posters")
+    response = client.get(
+        "/api/sound-assignments/posters",
+        headers={"X-Hub-Write-Key": WRITE_KEY},
+    )
     assert response.status_code == 502
     assert response.json == {"error": "lab_unreachable", "detail": "Content Lab request failed"}
     assert KEY not in response.get_data(as_text=True)
@@ -122,8 +137,12 @@ def test_redirect_cannot_forward_configured_key_to_another_origin(
         app.config.update(
             CONTENT_LAB_URL=f"http://127.0.0.1:{source.server_port}",
             CONTENT_LAB_HUB_API_KEY=api_key,
+            HUB_WRITE_KEY=WRITE_KEY,
         )
-        response = client.get("/api/sound-assignments/posters")
+        response = client.get(
+            "/api/sound-assignments/posters",
+            headers={"X-Hub-Write-Key": WRITE_KEY},
+        )
         assert response.status_code == (307 if api_key else 200)
         assert len(calls) == expected_requests
         assert calls[0] == (source.server_port, "/api/telegram/posters", api_key or None)
