@@ -192,11 +192,15 @@ expect "next tick acquired the lease"       "$(L | jq '.inventoryReads')" "$((re
 expect "saved attempt enforces cooldown"    "$(calls_since "$n")" '[["redeploy","race-old"]]'
 
 echo "== paused: incident closes when every watched service is up, with no Railway actions"
-set_ '{"services":{"pg":{"latest":"SUCCESS","active":[["pg-rec","SUCCESS"]]},"lab":{"latest":"SUCCESS","active":[["lab-rec","SUCCESS"]]},"race":{"latest":"SUCCESS","active":[["race-rec","SUCCESS"]]}}}'
+set_ '{"billingFail":true}'
+tick
+expect "billing streak counted while a service is down" "$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null | jq '.billing_failures')" 1
+set_ '{"services":{"pg":{"latest":"SUCCESS","active":[["pg-rec","SUCCESS"]]},"lab":{"latest":"SUCCESS","active":[["lab-rec","SUCCESS"]]},"race":{"latest":"SUCCESS","active":[["race-rec","SUCCESS"]]}},"billingFail":false}'
 wrangler kv key put paused 1 --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
 n=$(ncalls); tick
 expect "no Railway actions while paused"    "$(calls_since "$n")" '[]'
 expect "incident closed while paused"       "$(L | jq -r '.issues[-1].state')" closed
+expect "paused recovery reset the billing streak" "$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null | jq '.billing_failures')" 0
 wrangler kv key delete paused --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
 
 echo "== secrets never logged"

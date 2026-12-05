@@ -89,8 +89,9 @@ During a paused minute the watchdog still:
    environment is listed by Railway. A missing environment is not enough evidence to close.
 
 So a maintenance window that ends with everything up closes the alert issue without waiting
-for you to unpause. A failed Railway read while paused changes nothing, including the
-read-failure count below.
+for you to unpause. Closing it this way also zeroes the read-failure and billing-failure
+counts, exactly as an unpaused recovery does, so a later outage alerts again. A failed Railway
+read while paused changes nothing, including the read-failure count below.
 
 Or add the service to `skip` in `WATCH` for good.
 

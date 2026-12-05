@@ -499,8 +499,16 @@ pub struct Inputs<'a> {
 /// Update state during a paused tick (no health checks, billing calls, or recovery actions).
 /// Preserves tries, health_fails, and restored bookkeeping.
 /// Closes an open incident only when every watched service is up and no environments are missing.
+///
+/// Railway answered this read, so the read-failure streak ends here as it does in `decide`.
+/// An all-clear then ends the incident the way `decide`'s `all_ok` branch does, so it also
+/// resets the billing-failure streak: that streak alerts once, at an exact count, and only by
+/// opening (or adding to) an incident, so a count carried past a closed incident would climb
+/// past its threshold and never alert again while a new outage blocks recovery.
 pub fn paused_tick(now: i64, services: &[Svc], missing: &[String], mut st: State) -> State {
+    st.read_failures = 0;
     if missing.is_empty() && services.iter().all(|s| phase(s) == Phase::Up) {
+        st.billing_failures = 0;
         if let Some(inc) = st.incident.take() {
             st.push(
                 MsgKind::Close,
@@ -996,6 +1004,12 @@ mod tests {
         st.tries.insert("env1/app".into(), vec![T0 - 100, T0 - 200]);
         st.health_fails.insert("env1/app".into(), 2);
         st.restored.insert("env1/app".into());
+        st.read_failures = READ_FAILURE_ALERT_AT;
+        st.billing_failures = BILLING_FAILURE_ALERT_AT;
+        st.incident = Some(Incident {
+            opened_at: T0 - 300,
+            ..Default::default()
+        });
         let st = paused_tick(T0, &s, &[], st);
         assert_eq!(
             st.tries.get("env1/app").map(Vec::len),
@@ -1008,6 +1022,16 @@ mod tests {
             "health_fails preserved"
         );
         assert!(st.restored.contains("env1/app"), "restored preserved");
+        assert_eq!(st.read_failures, 0, "the paused inventory read succeeded");
+        assert_eq!(
+            st.billing_failures, BILLING_FAILURE_ALERT_AT,
+            "a stopped service may still need recovery, so the billing streak is kept"
+        );
+        assert!(
+            st.incident.is_some(),
+            "a stopped service is not an all-clear"
+        );
+        assert!(st.outbox.is_empty());
     }
 
     #[test]
@@ -1035,13 +1059,15 @@ mod tests {
     #[test]
     fn paused_tick_does_not_close_with_missing_envs() {
         let s = [up("app", false)];
-        let st = State {
+        let mut st = State {
             incident: Some(Incident {
                 opened_at: T0 - 300,
                 ..Default::default()
             }),
             ..Default::default()
         };
+        st.read_failures = READ_FAILURE_ALERT_AT;
+        st.billing_failures = BILLING_FAILURE_ALERT_AT;
         let missing = vec!["e-missing".to_string()];
         let st = paused_tick(T0, &s, &missing, st);
         assert!(
@@ -1049,6 +1075,129 @@ mod tests {
             "incident stays open when environments are missing"
         );
         assert!(st.outbox.is_empty());
+        assert_eq!(st.read_failures, 0, "the paused inventory read succeeded");
+        assert_eq!(
+            st.billing_failures, BILLING_FAILURE_ALERT_AT,
+            "a missing environment is not an all-clear"
+        );
+    }
+
+    #[test]
+    fn paused_all_clear_resets_both_alert_streaks() {
+        let s = [up("Postgres", true), up("app", false)];
+        let mut st = State {
+            incident: Some(Incident {
+                opened_at: T0 - 300,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        st.read_failures = READ_FAILURE_ALERT_AT;
+        st.billing_failures = BILLING_FAILURE_ALERT_AT;
+        st.health_fails
+            .insert("env1/app".into(), DEFAULT_HEALTH_FAILS);
+        let st = paused_tick(T0, &s, &[], st);
+        assert!(st.incident.is_none(), "incident closed");
+        assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Close);
+        assert_eq!(st.read_failures, 0, "the paused inventory read succeeded");
+        assert_eq!(
+            st.billing_failures, 0,
+            "the all-clear ends the incident like an unpaused one"
+        );
+        assert_eq!(
+            st.health_fails.get("env1/app").copied(),
+            Some(DEFAULT_HEALTH_FAILS),
+            "health was not re-checked, so its counter is kept"
+        );
+    }
+
+    #[test]
+    fn outage_after_a_paused_recovery_alerts_again_on_unreadable_billing() {
+        // Three recovery checks with unreadable billing open an incident and page once.
+        let stopped = [down("app", false)];
+        let mut st = State::default();
+        for i in 1..=i64::from(BILLING_FAILURE_ALERT_AT) {
+            let (next, a) = run(T0 + i, &stopped, &[], None, st);
+            assert!(a.is_empty());
+            st = next;
+        }
+        assert_eq!(st.billing_failures, BILLING_FAILURE_ALERT_AT);
+        assert_eq!(st.outbox.len(), 1, "one billing alert per streak");
+        assert!(st.incident.is_some());
+
+        // Everything comes back up while paused: the incident closes.
+        let st = paused_tick(T0 + 60, &[up("app", false)], &[], st);
+        assert!(st.incident.is_none());
+        assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Close);
+        assert_eq!(
+            st.billing_failures, 0,
+            "paused recovery resets the billing streak"
+        );
+
+        // The service stops again and billing is still unreadable: recovery stays blocked, and
+        // the operator is told again at the third check instead of never.
+        let mut st = st;
+        let alerts = st.outbox.len();
+        for i in 1..i64::from(BILLING_FAILURE_ALERT_AT) {
+            let (next, a) = run(T0 + 60 + i, &stopped, &[], None, st);
+            assert!(a.is_empty(), "unreadable billing blocks recovery");
+            assert_eq!(next.outbox.len(), alerts, "no alert before the third check");
+            assert!(next.incident.is_none(), "no incident before the alert");
+            st = next;
+        }
+        let (st, a) = run(
+            T0 + 60 + i64::from(BILLING_FAILURE_ALERT_AT),
+            &stopped,
+            &[],
+            None,
+            st,
+        );
+        assert!(a.is_empty());
+        let last = st.outbox.last().unwrap();
+        assert_eq!(
+            last.kind,
+            MsgKind::Open,
+            "a new outage opens a new incident"
+        );
+        assert!(last
+            .text
+            .contains("could not verify the Railway spending cap"));
+        assert!(st.incident.is_some());
+    }
+
+    #[test]
+    fn read_failures_after_a_paused_recovery_alert_again() {
+        let mut st = State::default();
+        for i in 0..i64::from(READ_FAILURE_ALERT_AT) {
+            st = record_read_failure(T0 + i, st);
+        }
+        assert_eq!(st.read_failures, READ_FAILURE_ALERT_AT);
+        assert_eq!(st.outbox.len(), 1, "one read-failure alert per streak");
+        assert!(st.incident.is_some());
+
+        let st = paused_tick(T0 + 60, &[up("app", false)], &[], st);
+        assert!(st.incident.is_none());
+        assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Close);
+        assert_eq!(
+            st.read_failures, 0,
+            "paused recovery resets the read-failure streak"
+        );
+
+        let mut st = st;
+        for i in 1..i64::from(READ_FAILURE_ALERT_AT) {
+            st = record_read_failure(T0 + 100 + i, st);
+            assert_eq!(st.outbox.len(), 2, "no alert before the fifth failure");
+            assert!(st.incident.is_none());
+        }
+        st = record_read_failure(T0 + 100 + i64::from(READ_FAILURE_ALERT_AT), st);
+        let last = st.outbox.last().unwrap();
+        assert_eq!(
+            last.kind,
+            MsgKind::Open,
+            "a new streak opens a new incident"
+        );
+        assert!(last.text.contains("could not read Railway"));
+        assert!(st.incident.is_some());
     }
 
     #[test]
