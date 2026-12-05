@@ -2,6 +2,7 @@
 import logging
 import os
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 from flask import Flask, send_from_directory
@@ -115,6 +116,17 @@ def create_app(config=None):
     app.config.from_object(Config)
     if config:
         app.config.update(config)
+
+    # Operator session cookie (Sound Assignments): script-unreadable, never sent cross-site.
+    secure_cookie = bool(app.config.get("IS_RAILWAY")) or not (app.testing or app.debug)
+    for key, value in (
+        ("SESSION_COOKIE_HTTPONLY", True),
+        ("SESSION_COOKIE_SAMESITE", "Strict"),
+        ("SESSION_COOKIE_SECURE", secure_cookie),
+        ("PERMANENT_SESSION_LIFETIME", timedelta(minutes=30)),
+    ):
+        if not config or key not in config:
+            app.config[key] = value
 
     # Initialize CORS
     CORS(app, origins=app.config["CORS_ORIGINS"])
