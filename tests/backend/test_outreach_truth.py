@@ -19,6 +19,9 @@ def _rows(db):
         return session.query(OutreachMessage).count()
 
 
+_outreach_rows = _rows
+
+
 @pytest.mark.parametrize("rate", [0, 0.0, 0.01, 10, 10.5, 99.99, 1234.56])
 def test_cent_precise_rates_are_valid(db, client, rate):
     response = client.post("/api/network", json={"username": "alice", "default_rate": rate})
@@ -165,3 +168,139 @@ def test_delivery_formats_total_rate(db, app, client, rate, formatted):
     expected = f"Hi alice, Artist - Song: ${formatted} for 2"
     assert db.get_outreach_message(cid, "alice")["message_text"] == expected
     assert post.call_args.kwargs["json"]["data"]["content"]["messages"] == [{"type": "text", "text": expected}]
+
+
+# ── _outreach_rate: sub-cent rejection ──────────────────────────────
+
+@pytest.mark.parametrize("rate", [1.001, 0.001, 100.123, 99.999, 0.009])
+def test_network_create_rejects_fractional_cent_rate(db, client, rate):
+    response = client.post("/api/network", json={"username": "alice", "default_rate": rate})
+    assert response.status_code == 400
+    assert db.get_network_creators() == []
+
+
+@pytest.mark.parametrize("rate", [0, 0.0, 1, 1.5, 10.50, 125.00, 999.99])
+def test_network_create_accepts_cent_precise_rate(db, client, rate):
+    response = client.post("/api/network", json={"username": f"user_{rate}", "default_rate": rate})
+    assert response.status_code == 200
+
+
+def test_outreach_add_rejects_fractional_cent_rate(db, client):
+    _campaign(db)
+    response = client.post(
+        "/api/campaign/truth/outreach/add",
+        json=[{"username": "alice", "rate": 1.001, "posts": 1}],
+    )
+    assert response.status_code == 400
+    assert _outreach_rows(db) == 0
+
+
+def test_outreach_add_fractional_cent_batch_is_atomic(db, client):
+    """A valid first entry writes nothing if the second entry has a sub-cent rate."""
+    _campaign(db)
+    response = client.post(
+        "/api/campaign/truth/outreach/add",
+        json=[
+            {"username": "alice", "rate": 10.00, "posts": 1},
+            {"username": "bob", "rate": 1.001, "posts": 1},
+        ],
+    )
+    assert response.status_code == 400
+    assert _outreach_rows(db) == 0
+
+
+def test_outreach_add_accepts_cent_precise_rates(db, client):
+    _campaign(db)
+    response = client.post(
+        "/api/campaign/truth/outreach/add",
+        json={"creators": [
+            {"username": "alice", "rate": 0, "posts": 1},
+            {"username": "bob", "rate": 10.50, "posts": 2},
+            {"username": "carol", "rate": 999.99, "posts": 1},
+        ]},
+    )
+    assert response.status_code == 200
+    assert response.get_json()["added"] == 3
+
+
+# ── _outreach_posts: integral float ─────────────────────────────────
+
+def test_network_create_accepts_integral_float_posts(db, client):
+    response = client.post("/api/network", json={"username": "alice", "default_posts": 2.0})
+    assert response.status_code == 200
+    assert db.get_network_creator("alice")["default_posts"] == 2
+
+
+def test_outreach_add_accepts_integral_float_posts(db, client):
+    _campaign(db)
+    response = client.post(
+        "/api/campaign/truth/outreach/add",
+        json=[{"username": "alice", "rate": 10, "posts": 3.0}],
+    )
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["messages"][0]["posts_offered"] == 3
+
+
+def test_network_create_rejects_fractional_posts(db, client):
+    response = client.post("/api/network", json={"username": "alice", "default_posts": 1.5})
+    assert response.status_code == 400
+    assert db.get_network_creators() == []
+
+
+# ── _outreach_username: 255-char limit ──────────────────────────────
+
+def test_network_create_rejects_handle_over_255_chars(db, client):
+    long_handle = "a" * 256
+    response = client.post("/api/network", json={"username": long_handle})
+    assert response.status_code == 400
+    assert db.get_network_creators() == []
+
+
+def test_network_create_accepts_handle_at_255_chars(db, client):
+    handle = "a" * 255
+    response = client.post("/api/network", json={"username": handle})
+    assert response.status_code == 200
+    assert db.get_network_creator(handle)["username"] == handle
+
+
+# ── literal handle identity: % and _ are not wildcards ──────────────
+
+def test_get_network_creator_underscore_is_literal(db):
+    db.add_network_creator({"username": "a_b", "default_rate": 10})
+    db.add_network_creator({"username": "axb", "default_rate": 20})
+    assert db.get_network_creator("a_b")["default_rate"] == 10
+    assert db.get_network_creator("axb")["default_rate"] == 20
+    # 'a_b' with _ as LIKE wildcard would match 'axb'; exact match must not.
+    assert db.get_network_creator("a_b")["username"] == "a_b"
+
+
+def test_get_network_creator_percent_matches_nothing(db):
+    db.add_network_creator({"username": "alice"})
+    assert db.get_network_creator("%") is None
+    assert db.get_network_creator("alic%") is None
+
+
+def test_update_network_creator_underscore_is_literal(db):
+    db.add_network_creator({"username": "a_b", "default_rate": 10})
+    db.add_network_creator({"username": "axb", "default_rate": 20})
+    db.update_network_creator("a_b", {"default_rate": 99})
+    assert db.get_network_creator("a_b")["default_rate"] == 99
+    assert db.get_network_creator("axb")["default_rate"] == 20
+
+
+def test_remove_network_creator_percent_deletes_nothing(db):
+    db.add_network_creator({"username": "alice"})
+    assert db.remove_network_creator("%") is False
+    assert db.remove_network_creator("alic%") is False
+    assert db.get_network_creator("alice") is not None
+
+
+# ── _network_data: zero rate and default post count preserved ────────
+
+def test_network_create_zero_rate_and_default_posts_preserved(db, client):
+    response = client.post("/api/network", json={"username": "alice", "default_rate": 0})
+    assert response.status_code == 200
+    creator = db.get_network_creator("alice")
+    assert creator["default_rate"] == 0
+    assert creator["default_posts"] == 1

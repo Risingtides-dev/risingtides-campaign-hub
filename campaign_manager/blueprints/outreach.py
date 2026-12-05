@@ -27,10 +27,12 @@ def list_network():
 def add_to_network():
     """Add a creator to the network."""
     data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "request body must be an object"}), 400
     try:
         creator = db.add_network_creator(data)
         return jsonify({"ok": True, "creator": creator})
-    except db.NetworkInputError as e:
+    except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:
         if "unique" in str(e).lower() or "duplicate" in str(e).lower():
@@ -42,9 +44,11 @@ def add_to_network():
 def edit_network_creator(username):
     """Edit a network creator."""
     data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "request body must be an object"}), 400
     try:
         result = db.update_network_creator(username, data)
-    except db.NetworkInputError as e:
+    except ValueError as e:
         return jsonify({"error": str(e)}), 400
     if not result:
         return jsonify({"error": "Creator not found"}), 404
@@ -95,10 +99,15 @@ def add_to_outreach(slug):
         return jsonify({"error": "Campaign not found"}), 404
 
     data = request.get_json(force=True, silent=True)
-    creators = data.get("creators") if isinstance(data, dict) else data
+    if isinstance(data, dict):
+        creators = data.get("creators")
+    elif isinstance(data, list):
+        creators = data
+    else:
+        return jsonify({"error": "body must be a list or {creators: [...]}"}), 400
     try:
         added = db.add_outreach_messages(campaign_id, creators)
-    except db.NetworkInputError as e:
+    except ValueError as e:
         return jsonify({"error": str(e)}), 400
     return jsonify({"ok": True, "added": len(added), "messages": added})
 
