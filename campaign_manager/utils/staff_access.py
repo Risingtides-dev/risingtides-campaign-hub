@@ -36,6 +36,9 @@ EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 PUBLIC_PAGES = frozenset({"/creator", "/payout", "/login"})
 PUBLIC_STATIC_PREFIXES = ("/assets/", "/fonts/")
 PUBLIC_STATIC_FILES = frozenset({"/favicon.svg"})
+# Per-app home of the validated grants, so the Hub write gate can recognise a
+# request this layer authenticates without re-parsing configuration.
+_GRANTS_EXTENSION = "hub_staff_grants"
 
 # Payment and contact fields never go to a caller without credentials, even on
 # an open operation. Integrations that need them must use a grant. Campaign
@@ -129,6 +132,36 @@ def _session_email():
 
 def _password_configured():
     return len(current_app.config.get("HUB_STAFF_PASSWORD") or "") >= MIN_PASSWORD_LENGTH
+
+
+def enabled():
+    return bool(current_app.config.get("HUB_STAFF_AUTH_ENABLED"))
+
+
+def _operation_name(endpoint):
+    method = "GET" if request.method == "HEAD" else request.method
+    return f"{method} {endpoint}"
+
+
+def staff_credentials_valid():
+    """True when this request carries a credential this layer accepts for this
+    exact operation: a bearer service grant that covers it, or, with a
+    configured password, a valid staff session cookie.  Open operations do not
+    count; they are reachable without credentials by definition.
+
+    The Hub write gate uses this so a signed-in person or a granted
+    integration never needs the server-only write key.  A cookie write still
+    has to pass ``require_staff_access``, which applies the same-origin rule.
+    """
+    if not enabled():
+        return False
+    credentials = request.authorization
+    if credentials and credentials.type == "bearer":
+        stored = current_app.extensions.get(_GRANTS_EXTENSION) or {}
+        if any(_operation_name(request.endpoint or "") in allowed
+               and _matches(credentials.token, key) for key, allowed in stored.get("grants", ())):
+            return True
+    return _password_configured() and bool(_session_email())
 
 
 def _browser_public_path():
@@ -247,6 +280,7 @@ def install(app):
         if method not in {"HEAD", "OPTIONS"}
     }
     grants = _service_grants(app.config["HUB_STAFF_SERVICE_GRANTS"], operations)
+    app.extensions[_GRANTS_EXTENSION] = {"grants": grants}
     open_operations = _open_operations(app.config.get("HUB_STAFF_OPEN_OPERATIONS") or "[]", operations)
     open_use = _OpenUseLog()
     slack_secret = app.config.get("SLACK_SIGNING_SECRET")
@@ -274,8 +308,7 @@ def install(app):
                 valid = False
             return None if valid else _error("Invalid Slack signature", 401)
 
-        method = "GET" if request.method == "HEAD" else request.method
-        operation = f"{method} {endpoint}"
+        operation = _operation_name(endpoint)
         credentials = request.authorization
         if credentials and credentials.type == "bearer":
             if any(operation in allowed and _matches(credentials.token, key) for key, allowed in grants):
