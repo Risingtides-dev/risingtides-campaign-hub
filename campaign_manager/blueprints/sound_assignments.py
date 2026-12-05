@@ -13,7 +13,10 @@ from urllib.parse import urlencode
 import requests
 from flask import Blueprint, current_app, jsonify, request
 
+from campaign_manager.utils.hub_auth import guard_mutating_methods
+
 sound_assignments_bp = Blueprint("sound_assignments", __name__, url_prefix="/api/sound-assignments")
+sound_assignments_bp.before_request(guard_mutating_methods)
 
 
 def _lab_url(path: str, query: dict | None = None) -> str:
