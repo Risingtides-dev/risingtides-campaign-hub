@@ -12,11 +12,12 @@ import hashlib
 import hmac
 import ipaddress
 import os
+import secrets
 import time
 from urllib.parse import urlencode
 
 import requests
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, jsonify, request, session
 from sqlalchemy import func, select, text
 
 from campaign_manager import db
@@ -25,7 +26,15 @@ from campaign_manager.models import SoundOperatorLoginState
 from campaign_manager.utils.hub_auth import guard_mutating_methods
 
 sound_assignments_bp = Blueprint("sound_assignments", __name__, url_prefix="/api/sound-assignments")
-sound_assignments_bp.before_request(guard_mutating_methods)
+
+_SESSION_KEY = "sound_operator"
+_CSRF_KEY = "sound_csrf"
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_AUTH_ENDPOINTS = frozenset({
+    "sound_assignments.operator_login",
+    "sound_assignments.operator_session",
+    "sound_assignments.operator_logout",
+})
 
 _MAX_OPERATOR_LOGIN_SOURCES = 10_000
 _OPERATOR_SOURCE_INSERT_LOCK = 0x6F70657261746F72
@@ -33,6 +42,66 @@ _OPERATOR_SOURCE_INSERT_LOCK = 0x6F70657261746F72
 
 def _operator_password() -> str:
     return (os.environ.get("SOUND_ASSIGNMENTS_OPERATOR_PASSWORD") or "").strip()
+
+
+def _operator_configured() -> bool:
+    """All four conditions must hold for operator login to be available."""
+    password = _operator_password()
+    if not password or len(password) < 32:
+        return False
+    write_key = (os.environ.get("HUB_WRITE_KEY") or "").strip()
+    if write_key and password == write_key:
+        return False
+    secret = current_app.secret_key
+    if not isinstance(secret, str) or not secret.strip():
+        return False
+    if current_app.config.get("TESTING") or current_app.config.get("DEBUG"):
+        return False
+    if not (os.environ.get("CONTENT_LAB_HUB_API_KEY") or "").strip():
+        return False
+    return True
+
+
+def _same_origin() -> bool:
+    origin = (request.headers.get("Origin") or "").rstrip("/")
+    if not origin:
+        return False
+    return origin == request.url_root.rstrip("/")
+
+
+@sound_assignments_bp.before_request
+def _sound_assignments_gate():
+    endpoint = request.endpoint or ""
+    password = _operator_password()
+
+    # No password configured → fall back to Hub write-key gate for proxy routes
+    if not password:
+        if endpoint not in _AUTH_ENDPOINTS:
+            return guard_mutating_methods()
+        return None
+
+    # Password set but conditions not met → 503 for all routes
+    if not _operator_configured():
+        return jsonify({"error": "Sound operator login is not properly configured.", "code": "operator_unavailable"}), 503
+
+    # Auth endpoints handle their own gate; bypass operator session check
+    if endpoint in _AUTH_ENDPOINTS:
+        return None
+
+    # Other routes require a live operator session
+    if not session.get(_SESSION_KEY):
+        return jsonify({"error": "Operator login required.", "code": "operator_required"}), 401
+
+    # Non-safe methods additionally require same Origin and matching CSRF token
+    if request.method not in _SAFE_METHODS:
+        if not _same_origin():
+            return jsonify({"error": "Cross-origin request rejected.", "code": "forbidden"}), 403
+        csrf = request.headers.get("X-CSRF-Token") or ""
+        stored = session.get(_CSRF_KEY) or ""
+        if not stored or not hmac.compare_digest(csrf.encode(), stored.encode()):
+            return jsonify({"error": "CSRF token mismatch.", "code": "forbidden"}), 403
+
+    return None
 
 
 def _operator_source_key() -> str | None:
@@ -190,6 +259,52 @@ def _proxy(method: str, path: str, *, json_body=None, query=None, timeout=30):
     # Non-JSON or unparseable JSON — wrap text in an error envelope so the
     # frontend always gets JSON back from this proxy.
     return jsonify({"error": "non_json_response", "body": resp.text[:500]}), resp.status_code
+
+
+# ── Operator authentication ────────────────────────────────────────────────
+
+
+@sound_assignments_bp.post("/login")
+def operator_login():
+    """Authenticate an operator. Same-origin required; returns a CSRF token on success."""
+    if not _same_origin():
+        return jsonify({"error": "Same-origin required.", "code": "forbidden"}), 403
+
+    body = request.get_json(silent=True) or {}
+    password = str(body.get("password") or "")
+
+    result = _check_operator_login(password)
+    if result == "invalid":
+        return jsonify({"error": "Invalid password.", "code": "invalid"}), 401
+    if result == "limited":
+        return jsonify({"error": "Too many failed attempts.", "code": "limited"}), 429
+    if result != "ok":
+        return jsonify({"error": "Login unavailable.", "code": "unavailable"}), 503
+
+    session.clear()
+    session.permanent = True
+    session[_SESSION_KEY] = True
+    csrf_token = secrets.token_urlsafe(32)
+    session[_CSRF_KEY] = csrf_token
+    return jsonify({"authenticated": True, "csrf_token": csrf_token})
+
+
+@sound_assignments_bp.get("/session")
+def operator_session():
+    """Return the current operator session state; Cache-Control: no-store."""
+    if session.get(_SESSION_KEY):
+        resp = jsonify({"authenticated": True, "csrf_token": session.get(_CSRF_KEY, "")})
+    else:
+        resp = jsonify({"authenticated": False})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@sound_assignments_bp.post("/logout")
+def operator_logout():
+    """Clear the operator session."""
+    session.clear()
+    return jsonify({"authenticated": False})
 
 
 # ── Read endpoints (loaded by the UI on mount) ─────────────────────────────

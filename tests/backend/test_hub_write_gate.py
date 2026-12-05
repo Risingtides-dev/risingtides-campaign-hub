@@ -34,6 +34,7 @@ EXEMPT = {
     "payout_batches.remove_item", "payout_batches.sync_batch",
     "slack_events.slack_events", "webhooks.notion_webhook",
     "staff_auth.login", "staff_auth.logout",
+    "sound_assignments.operator_login", "sound_assignments.operator_logout",
 }
 
 
