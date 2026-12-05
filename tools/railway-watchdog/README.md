@@ -12,7 +12,12 @@ anything inside Railway is stopped along with everything else.
 
 ## What it does, every minute
 
-1. Asks Railway (one API call) for the state of every service in the watched environments.
+1. Reads up to eight Railway project pages of 25. More pages in a project's environments
+   or a watched environment's service instances make the inventory truncated, as does an
+   advertised project page the watchdog cannot finish reading. Truncation pauses all
+   recovery for the tick and preserves recovery attempts and health streaks.
+   When pagination finishes but a watched environment is absent, recovery can continue in
+   the visible environments with the same database-first ordering.
 2. Checks the health URLs it was given (Campaign Hub: `/health`).
 3. If something is down:
    - **Spending cap first.** If Railway says the workspace is over its cap, it restarts
@@ -28,8 +33,10 @@ anything inside Railway is stopped along with everything else.
    3 tries per service in 2 hours (then it pages a person and stops), and at most 10 actions
    a minute and 40 an hour across everything.
 5. Alerts: one GitHub issue per incident in `ecfromthedc/fleet-alerts` (the repo Instinct
-   watches to text Eric), updated as it works, then closed with "Everything is running again"
-   and how long it took. Without `GITHUB_TOKEN`, alerts are only written to the Worker log.
+   watches to text Eric). Three consecutive empty, missing-environment, or truncated views
+   trigger one alert for that streak. An incident stays open until a complete, nonempty
+   inventory shows healthy services, then closes with "Everything is running again" and
+   how long it took. Without `GITHUB_TOKEN`, alerts go to the Worker log.
 
 It never deletes, scales, or changes settings. The only Railway calls that change anything
 are: redeploy a past deployment, deploy a service, restart a deployment.
@@ -80,9 +87,10 @@ or `WATCH` is invalid, that minute does nothing on Railway: no restarts, no depl
 incident is never closed (an unreadable Railway proves nothing about recovery). The saved tries
 and health counters are kept. The worker counts these failures in a row (`read_failures` in
 `state`) and, at the fifth, adds one note to the alert issue (opening one if needed). The count
-goes back to zero on the first good read, and an incident that is really over is then closed as
-usual. Without `RAILWAY_TOKEN`, the watchdog stays unarmed and skips configuration validation,
-preserving the saved streak and continuing to deliver queued alerts.
+goes back to zero on the first nontruncated read. A failed project continuation counts toward
+both the read-failure streak and the incomplete-inventory streak. Other truncated views
+preserve the read-failure count. Without `RAILWAY_TOKEN`, the watchdog stays unarmed and skips
+configuration validation, preserving the saved streak and continuing to deliver queued alerts.
 
 ## Watch it
 
@@ -97,8 +105,9 @@ wrangler kv key get state --binding WATCHDOG --remote         # tries, open inci
 - `cargo test`: unit tests, including a replay of the 2026-10-06 outage.
 - `bash tests/smoke.sh`: end-to-end against `wrangler dev` and `tests/mock.mjs` (a fake Railway,
   health URL and GitHub). Fake secrets only. Needs wrangler, node, jq, worker-build. ~4 min.
-  Covers pause and resume (a stopped service with an unused attempt budget) and a streak of
-  failed Railway reads. Also checks that invalid watch configuration leaves an unarmed worker's
-  saved state intact and sends no new alerts.
-- Dry run against the real Railway (read-only): save the Worker's `projects` query answer to a
-  file, then `SNAPSHOT=file.json WATCH="..." cargo test dry_run -- --ignored --nocapture`.
+  Covers a failed project continuation and recovery, pause and resume, and a streak of failed
+  Railway reads. Also checks that invalid watch configuration leaves an unarmed worker's saved
+  state intact and sends no new alerts.
+- Read-only dry run: save a `projects` query response with page metadata to a file, then run
+  `SNAPSHOT=file.json WATCH="..." cargo test dry_run -- --ignored --nocapture`. A snapshot
+  that advertises more pages reports truncation and proposes zero actions.

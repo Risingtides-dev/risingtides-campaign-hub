@@ -37,7 +37,11 @@ const send = (res, code, obj) => {
   res.end(typeof obj === "string" ? obj : JSON.stringify(obj));
 };
 
-function projects() {
+const connection = (edges, endCursor = null) => ({
+  edges, pageInfo: { hasNextPage: endCursor !== null, endCursor },
+});
+
+function projects(after) {
   const byProject = {};
   for (const [envId, e] of Object.entries(world.envs)) {
     const sis = Object.entries(world.services)
@@ -52,13 +56,11 @@ function projects() {
           activeDeployments: s.active.map(([id, status]) => ({ id, status })),
         },
       }));
-    (byProject[e.project] ||= []).push({ node: { id: envId, name: e.name, serviceInstances: { edges: sis } } });
+    (byProject[e.project] ||= []).push({ node: { id: envId, name: e.name, serviceInstances: connection(sis) } });
   }
-  return {
-    projects: {
-      edges: Object.entries(byProject).map(([name, envs]) => ({ node: { name, environments: { edges: envs } } })),
-    },
-  };
+  const edges = Object.entries(byProject).map(([name, envs]) => ({ node: { name, environments: connection(envs) } }));
+  if (!world.paged) return { projects: connection(edges) };
+  return { projects: after ? connection(edges.slice(1)) : connection(edges.slice(0, 1), "page/+2=") };
 }
 
 function graphql(q) {
@@ -85,11 +87,20 @@ function graphql(q) {
     const b = world.billing;
     return { data: { workspace: { customer: { currentUsage: b.usage, usageLimit: { softLimit: b.hard, hardLimit: b.hard, isOverLimit: b.over } } } } };
   }
-  if (q.includes("projects(") && world.readFail) {
-    log.readFails = (log.readFails || 0) + 1;
-    return { errors: [{ message: "mock: inventory read failure" }] };
+  if (q.includes("projects(")) {
+    if (world.readFail) {
+      log.readFails = (log.readFails || 0) + 1;
+      return { errors: [{ message: "mock: inventory read failure" }] };
+    }
+    const after = arg("after");
+    if (!q.includes("first: 25") || q.match(/hasNextPage/g)?.length !== 3 || !q.includes("endCursor")) {
+      return { errors: [{ message: "mock: missing pagination fields" }] };
+    }
+    if (after && (after !== "page/+2=" || world.failPage)) {
+      return { errors: [{ message: "mock: continuation unavailable" }] };
+    }
+    return { data: projects(after) };
   }
-  if (q.includes("projects(")) return { data: projects() };
   return { errors: [{ message: "mock: unknown query" }] };
 }
 

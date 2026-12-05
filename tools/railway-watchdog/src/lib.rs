@@ -16,11 +16,12 @@ mod worker_glue {
     use futures_util::future::{select, Either};
     use serde::Deserialize;
     use serde_json::{json, Value};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::time::Duration;
     use worker::*;
 
     const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+    const MAX_PROJECT_PAGES: usize = 8;
     const UA: &str = "railway-watchdog/0.1";
 
     fn now_s() -> i64 {
@@ -84,9 +85,9 @@ mod worker_glue {
         Ok(())
     }
 
-    /// Look at Railway, decide, act. A failure to read Railway or the watch settings counts toward
-    /// the read-failure streak and changes nothing else. A missing token is not counted.
-    async fn check(env: &Env, st: State) -> State {
+    /// Look at Railway, decide, act. A failed inventory request counts toward the read-failure
+    /// streak. A failed continuation also leaves a truncated inventory.
+    async fn check(env: &Env, mut st: State) -> State {
         let Some(rw) = Railway::new(env) else {
             console_warn!("watchdog: RAILWAY_TOKEN is not set; watching nothing");
             return st;
@@ -102,22 +103,52 @@ mod worker_glue {
                 return core::record_read_failure(now_s(), st);
             }
         };
-        let data = match rw.query(&services_query(&ws)).await {
-            Ok(d) => d,
-            Err(e) => {
-                console_warn!("watchdog: could not read Railway: {e}");
-                return core::record_read_failure(now_s(), st);
+        let mut pages = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut after = None;
+        for _ in 0..MAX_PROJECT_PAGES {
+            let data = match rw.query(&services_query(&ws, after.as_deref())).await {
+                Ok(d) => d,
+                Err(e) => {
+                    console_warn!("watchdog: could not read Railway: {e}");
+                    st = core::record_read_failure(now_s(), st);
+                    if pages.is_empty() {
+                        return st;
+                    }
+                    break;
+                }
+            };
+            let projects = &data["projects"];
+            let has_next = core::has_next_page(projects);
+            let cursor = projects["pageInfo"]["endCursor"]
+                .as_str()
+                .filter(|c| !c.trim().is_empty());
+            if after.is_some()
+                && (projects["edges"].as_array().is_some_and(Vec::is_empty)
+                    || cursor.is_some_and(|c| seen.contains(c)))
+            {
+                break;
             }
-        };
-        let (services, missing) = core::collect(&data, &watch);
-        if !missing.is_empty() {
-            console_error!("watchdog: Railway does not list watched environment(s) {missing:?}");
+            after = cursor.map(str::to_owned);
+            pages.push(data);
+            if has_next != Some(true) || !after.as_ref().is_some_and(|c| seen.insert(c.clone())) {
+                break;
+            }
+        }
+        let view = core::collect(&pages, &watch);
+        if view.truncated || !view.missing.is_empty() {
+            console_error!(
+                "watchdog: inventory incomplete (truncated: {}, missing environments: {:?})",
+                view.truncated,
+                view.missing
+            );
         }
 
         let mut health = BTreeMap::new();
-        for s in services
+        for s in view
+            .services
             .iter()
-            .filter(|s| core::phase(s) == core::Phase::Up)
+            .filter(|s| !view.truncated && core::phase(s) == core::Phase::Up)
         {
             if let Some(url) = &s.health_url {
                 let ok = matches!(
@@ -131,7 +162,7 @@ mod worker_glue {
             }
         }
 
-        let billing = if core::needs_attention(&services, &health) {
+        let billing = if !view.truncated && core::needs_attention(&view.services, &health) {
             rw.billing(&ws).await
         } else {
             None
@@ -140,7 +171,7 @@ mod worker_glue {
         let (st, actions) = core::decide(
             &Inputs {
                 now: now_s(),
-                services: &services,
+                view: &view,
                 health: &health,
                 billing,
             },
@@ -197,10 +228,12 @@ mod worker_glue {
         }
     }
 
-    fn services_query(ws: &str) -> String {
+    fn services_query(ws: &str, after: Option<&str>) -> String {
+        let after = after.map_or_else(String::new, |cursor| format!(", after: {}", json!(cursor)));
         format!(
-            r#"{{ projects(workspaceId: "{ws}") {{ edges {{ node {{ name environments {{ edges {{ node {{ id name
-            serviceInstances {{ edges {{ node {{ serviceId serviceName cronSchedule source {{ image }}
+            r#"{{ projects(workspaceId: "{ws}", first: 25{after}) {{ pageInfo {{ hasNextPage endCursor }}
+            edges {{ node {{ name environments {{ pageInfo {{ hasNextPage }} edges {{ node {{ id name
+            serviceInstances {{ pageInfo {{ hasNextPage }} edges {{ node {{ serviceId serviceName cronSchedule source {{ image }}
             latestDeployment {{ status }} activeDeployments {{ id status }} }} }} }} }} }} }} }} }} }} }}"#
         )
     }
