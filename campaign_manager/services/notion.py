@@ -182,9 +182,11 @@ _INLINE_RICH_TEXT_LIMIT = 25
 _MAX_RICH_TEXT_PAGES = 40
 
 
-def _parse_content_types(props: Dict) -> Optional[List[str]]:
+def _parse_content_types(
+    props: Dict, property_name: str = "Content Niche Targets",
+) -> Optional[List[str]]:
     """Content Niche Targets from a page's properties, or None if unreadable."""
-    target = props.get("Content Niche Targets")
+    target = props.get(property_name)
     if not isinstance(target, dict) or not isinstance(target.get("multi_select"), list):
         return None
     options = target["multi_select"]
@@ -342,6 +344,34 @@ def fetch_page_content_types(notion_page_id: str) -> Optional[List[str]]:
     return fields["content_types"] if fields else None
 
 
+def _iter_client_pages(url: str):
+    payload = {
+        "filter": {"property": "Pipeline Status", "status": {"equals": "Client"}},
+        "page_size": 100,
+        "sorts": [{"timestamp": "last_edited_time", "direction": "descending"}],
+    }
+    cursors = set()
+    while True:
+        try:
+            resp = requests.post(url, headers=_headers(), json=payload, timeout=15)
+            if resp.status_code != 200:
+                logger.warning("CRM sync query returned HTTP %s", resp.status_code)
+                return
+            body = resp.json()
+        except (requests.RequestException, ValueError) as e:
+            logger.warning("CRM sync query failed: %s", type(e).__name__)
+            return
+        yield from body.get("results", [])
+        if not body.get("has_more"):
+            return
+        cursor = body.get("next_cursor")
+        if not cursor or cursor in cursors:
+            logger.warning("CRM sync query returned an invalid pagination cursor")
+            return
+        cursors.add(cursor)
+        payload = {**payload, "start_cursor": cursor}
+
+
 def query_new_clients(synced_page_ids: Set[str]) -> List[Dict]:
     """Query Notion CRM for entries with Pipeline Status = 'Client' not yet synced.
 
@@ -362,27 +392,8 @@ def query_new_clients(synced_page_ids: Set[str]) -> List[Dict]:
         return []
     url = f"{NOTION_API_BASE}/data_sources/{ds_id}/query"
 
-    payload = {
-        "filter": {
-            "property": "Pipeline Status",
-            "status": {"equals": "Client"},
-        },
-        "page_size": 50,
-    }
-
-    try:
-        resp = requests.post(url, headers=_headers(), json=payload, timeout=15)
-        if resp.status_code != 200:
-            logger.warning(
-                "CRM sync query returned HTTP %s: %s", resp.status_code, resp.text[:300]
-            )
-            return []
-    except Exception as e:
-        logger.warning("CRM sync query failed: %s", e)
-        return []
-
     results = []
-    for page in resp.json().get("results", []):
+    for page in _iter_client_pages(url):
         page_id = page["id"]
         if page_id in synced_page_ids:
             continue
@@ -402,14 +413,9 @@ def query_new_clients(synced_page_ids: Set[str]) -> List[Dict]:
         label = _get_rich_text(props.get("Label/Distro Partner", {}))
         lead = _get_multi_select(props.get("Project Lead", {}))
         email = _get_email(props.get("Key Contact Email", {}))
-        # The CRM property is "Content Niche Targets" (multi_select). We were
-        # reading "Types of Content Creators", which does not exist on the
-        # database — so this came back empty for every campaign ever synced
-        # (0 of 326 populated) while 286 of 300 CRM rows actually carry tags.
-        # A missing property is silently empty here, so nothing ever surfaced.
-        # Legacy name kept as a fallback in case an older DB copy still uses it.
-        content_types = (_get_multi_select(props.get("Content Niche Targets", {}))
-                         or _get_multi_select(props.get("Types of Content Creators", {})))
+        content_types = _parse_content_types(props)
+        if "Content Niche Targets" not in props:
+            content_types = _parse_content_types(props, "Types of Content Creators")
         tiktok_pct = _get_multi_select(props.get("TikTok", {}))
         insta_pct = _get_multi_select(props.get("Instagram", {}))
         internal_captions = _parse_internal_captions(page_id, props)

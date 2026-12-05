@@ -124,6 +124,7 @@ def notion_webhook():
     sound_url = _db._canonical_sound_url(tiktok_sound)
     result = _db.save_campaign(
         slug, meta, expected_official_sound="" if sound_url is not None else None,
+        create_only=True,
     )
     if result not in (None, "updated"):
         if result == "duplicate":
@@ -134,8 +135,6 @@ def notion_webhook():
                             "code": "conflict"}), 409
         return jsonify({"error": "Campaign could not be saved", "slug": slug,
                         "code": "save_failed"}), 500
-    _db.save_creators(slug, [])
-
     return jsonify({
         "ok": True,
         "slug": slug,
@@ -146,126 +145,10 @@ def notion_webhook():
 
 @webhooks_bp.post("/notion/sync")
 def notion_sync():
-    """Manual trigger: poll Notion CRM for new Client entries and create campaigns.
-
-    Queries the Notion CRM database for entries with Pipeline Status = "Client"
-    that haven't been synced yet, and creates campaigns for each one.
-    """
+    """Poll the Notion CRM for new campaigns and refresh CRM-owned fields."""
     if not _db.is_active():
         return jsonify({"error": "Database not configured"}), 500
 
-    from campaign_manager.services.notion import query_new_clients
+    from campaign_manager.services.notion_crm_sync import sync_crm_campaigns
 
-    # Fetch ALL client rows, not just unsynced ones: the sync is add-only by
-    # design, but content_types was empty for every campaign imported before
-    # the property-name fix (0 of 326 populated while 286 of 300 CRM rows
-    # carry tags). Existing campaigns are REFRESHED (content_types only —
-    # operator-edited Hub fields are never touched), new ones are created.
-    new_entries = query_new_clients(set())
-
-    created = []
-    skipped = []
-    errors = []
-    refreshed = []
-
-    for entry in new_entries:
-        slug = entry["slug"]
-
-        if _db.campaign_exists(slug):
-            entry_types = sorted(entry.get("content_types") or [])
-            existing = _db.get_campaign(slug) or {}
-            existing_types = sorted(existing.get("content_types") or [])
-            changes = {}
-            if entry_types != existing_types:
-                changes["content_types"] = entry.get("content_types") or []
-            # Captions follow the CRM row this campaign was imported from; a
-            # same-titled row that is not its row never overwrites them.
-            entry_captions = entry.get("internal_captions")
-            if (entry_captions is not None
-                    and existing.get("notion_page_id") == entry["notion_page_id"]
-                    and entry_captions != existing.get("internal_captions")):
-                changes["internal_captions"] = entry_captions
-            if changes:
-                _db.update_campaign_fields(slug, changes)
-                refreshed.append({"slug": slug, **changes})
-            else:
-                skipped.append({"slug": slug, "reason": "already exists"})
-            continue
-
-        meta = {
-            "title": entry["title"],
-            "name": entry["title"],
-            "slug": slug,
-            "artist": entry["artist"],
-            "song": entry["song"],
-            "official_sound": entry["official_sound"],
-            "sound_id": entry["sound_id"],
-            "start_date": entry["start_date"],
-            "budget": entry["budget"],
-            "status": "queued",
-            "platform": "tiktok",
-            "created_at": datetime.now().isoformat(),
-            "stats": {"total_views": 0, "total_likes": 0},
-            # Extended fields
-            "source": "notion",
-            "notion_page_id": entry["notion_page_id"],
-            "insta_sound": entry.get("insta_sound", ""),
-            "cobrand_share_url": entry.get("cobrand_share_url", ""),
-            "campaign_stage": entry.get("campaign_stage", ""),
-            "round": entry.get("round", ""),
-            "label": entry.get("label", ""),
-            "project_lead": entry.get("project_lead", []),
-            "client_email": entry.get("client_email", ""),
-            "content_types": entry.get("content_types", []),
-            "internal_captions": entry.get("internal_captions"),
-            "platform_split": entry.get("platform_split", {}),
-        }
-
-        sound_url = _db._canonical_sound_url(meta["official_sound"])
-        result = _db.save_campaign(
-            slug, meta, expected_official_sound="" if sound_url is not None else None,
-        )
-        if result not in (None, "updated"):
-            if result == "duplicate":
-                skipped.append({"slug": slug, "reason": "duplicate sound URL"})
-            elif result in ("conflict", "missing_revision"):
-                skipped.append({"slug": slug, "reason": "campaign changed during creation"})
-            else:
-                errors.append({"slug": slug, "reason": "campaign save failed"})
-            continue
-        _db.save_creators(slug, [])
-        created.append({"slug": slug, "title": entry["title"]})
-
-    # Refresh pass for the EXISTING fleet, keyed by stored notion_page_id —
-    # independent of Pipeline Status. The client-import funnel above only
-    # sees 'Client' rows, but 782 of 783 CRM rows are 'Lead', and a
-    # campaign's niche targets must keep syncing wherever the row lives.
-    # A page we cannot read is skipped (never emptied); only actual changes
-    # are written.
-    from campaign_manager.services.notion import fetch_page_campaign_fields
-
-    for link in _db.get_campaign_notion_links():
-        fields = fetch_page_campaign_fields(link["notion_page_id"])
-        if fields is None:
-            continue
-        changes = {}
-        fresh = fields["content_types"]
-        if fresh is not None and sorted(fresh) != sorted(link["content_types"]):
-            changes["content_types"] = fresh
-        captions = fields["internal_captions"]
-        if captions is not None and captions != link["internal_captions"]:
-            changes["internal_captions"] = captions
-        if changes:
-            _db.update_campaign_fields(link["slug"], changes)
-            refreshed.append({"slug": link["slug"], **changes})
-
-    return jsonify({
-        "ok": not errors,
-        "created": created,
-        "skipped": skipped,
-        "errors": errors,
-        "refreshed": refreshed,
-        "message": f"Synced {len(created)} new campaign(s) from Notion"
-            + (f", {len(refreshed)} refreshed" if refreshed else "")
-            + (f", {len(skipped)} skipped" if skipped else ""),
-    })
+    return jsonify(sync_crm_campaigns())
