@@ -210,4 +210,7 @@ def create_app(config=None):
     from campaign_manager.utils import staff_access
     staff_access.install(app)
 
+    from campaign_manager.utils.hub_auth import install_write_gate
+    install_write_gate(app)
+
     return app
