@@ -211,7 +211,7 @@ class TestNotionSync:
         # fix have empty content_types while the CRM row carries tags.
         db.save_campaign("b_two", {
             "title": "B - Two", "artist": "B", "content_types": [],
-            "label": "Operator Edited Label",
+            "label": "Operator Edited Label", "notion_page_id": "page-2",
         })
         entries = [
             {
@@ -377,6 +377,53 @@ class TestNotionSync:
         ):
             client.post("/api/webhooks/notion/sync")
         assert db.get_campaign("b_two")["internal_captions"] == "round one line"
+
+    def test_same_slug_row_never_refreshes_niches_and_unreadable_niches_are_kept(self, client, db):
+        db.save_campaign("b_two", {"title": "B - Two", "notion_page_id": "page-1",
+                                   "content_types": ["Keep"], "budget": 500})
+        db.save_creators("b_two", [{"username": "booked", "total_rate": 50}])
+        base = {"title": "B - Two", "slug": "b_two", "artist": "B", "song": "Two",
+                "official_sound": "", "sound_id": "", "start_date": "", "budget": 0}
+        entries = [{**base, "notion_page_id": "page-2", "content_types": ["Other"],
+                    "internal_captions": "other"},
+                   {**base, "notion_page_id": "page-1", "content_types": None}]
+        with patch("campaign_manager.services.notion.query_new_clients", return_value=entries), \
+                patch("campaign_manager.services.notion.fetch_page_campaign_fields", return_value=None):
+            body = client.post("/api/webhooks/notion/sync").get_json()
+        meta = db.get_campaign("b_two")
+        assert body["refreshed"] == [] and body["created"] == []
+        assert meta["content_types"] == ["Keep"] and meta["budget"] == 500
+        assert [c["username"] for c in db.get_creators("b_two")] == ["booked"]
+
+    def test_already_linked_crm_row_and_racing_create_are_skipped(self, client, db, monkeypatch):
+        db.save_campaign("old_title", {"title": "Old Title", "notion_page_id": "page-1"})
+        base = {"artist": "B", "song": "Two", "official_sound": "", "sound_id": "",
+                "start_date": "", "budget": 0, "content_types": []}
+        entries = [{**base, "notion_page_id": "page-1", "title": "New Title", "slug": "new_title"},
+                   {**base, "notion_page_id": "page-9", "title": "Raced", "slug": "raced"}]
+        db.save_campaign("raced", {"title": "Raced", "budget": 700})
+        db.save_creators("raced", [{"username": "booked"}])
+        real_exists = db.campaign_exists
+        monkeypatch.setattr(db, "campaign_exists", lambda slug: slug != "raced" and real_exists(slug))
+        with patch("campaign_manager.services.notion.query_new_clients", return_value=entries), \
+                patch("campaign_manager.services.notion.fetch_page_campaign_fields", return_value=None):
+            body = client.post("/api/webhooks/notion/sync").get_json()
+        assert body["created"] == []
+        assert {(s["slug"], s["reason"]) for s in body["skipped"]} == {
+            ("new_title", "CRM row already linked"), ("raced", "already exists")}
+        assert db.get_campaign("new_title") is None
+        assert db.get_campaign("raced")["budget"] == 700
+        assert [c["username"] for c in db.get_creators("raced")] == ["booked"]
+
+    def test_webhook_racing_create_returns_409_and_keeps_bookings(self, client, db, monkeypatch):
+        db.save_campaign("x_y", {"title": "X - Y", "budget": 300})
+        db.save_creators("x_y", [{"username": "booked"}])
+        monkeypatch.setattr(db, "campaign_exists", lambda slug: False)
+        resp = client.post("/api/webhooks/notion", json={"artist": "X", "song": "Y", "budget": 9},
+                           headers=_NOTION_HEADER)
+        assert resp.status_code == 409
+        assert db.get_campaign("x_y")["budget"] == 300
+        assert [c["username"] for c in db.get_creators("x_y")] == ["booked"]
 
 
 class TestSlackSoundsHook:

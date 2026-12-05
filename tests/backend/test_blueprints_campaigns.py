@@ -82,6 +82,15 @@ class TestCampaignCreateSaveOutcomes:
         assert response.get_json()["code"] == "save_failed"
         assert creator_writes == []
 
+    def test_racing_create_returns_409_without_overwriting_or_clearing_bookings(self, client, db, monkeypatch):
+        _create(client)
+        db.save_creators("sam_barber_fever_dream", [{"username": "booked", "total_rate": 50}])
+        monkeypatch.setattr(db, "campaign_exists", lambda slug: False)
+        response = _create(client, budget=5)
+        assert response.status_code == 409
+        assert db.get_campaign("sam_barber_fever_dream")["budget"] == 1000
+        assert [c["username"] for c in db.get_creators("sam_barber_fever_dream")] == ["booked"]
+
     def test_summary_exposes_active_boolean_not_dead_status(self, client):
         _create(client)
         item = client.get("/api/campaigns").get_json()[0]
