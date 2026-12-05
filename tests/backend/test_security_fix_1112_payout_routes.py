@@ -234,3 +234,12 @@ class TestSafeMethodsUnguarded:
         # so a GET without a key gets 401 just like a write.
         r = anon_client.get("/api/sound-assignments/status")
         assert r.status_code == 401
+
+    def test_sound_assignments_non_ascii_key_is_rejected_not_500(self, anon_client):
+        for method, path in (("get", "/status"), ("post", "/sync")):
+            r = getattr(anon_client, method)(
+                "/api/sound-assignments" + path,
+                headers={"X-Hub-Write-Key": "é"},
+            )
+            assert r.status_code == 401
+            assert r.get_json() == {"error": "Operator login required."}

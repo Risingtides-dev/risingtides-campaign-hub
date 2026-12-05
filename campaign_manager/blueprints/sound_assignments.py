@@ -22,7 +22,7 @@ from sqlalchemy import func, select, text
 from campaign_manager import db
 from campaign_manager.models import SoundOperatorLoginState
 
-from campaign_manager.utils.hub_auth import MIN_KEY_LENGTH, configured_key
+from campaign_manager.utils.hub_auth import MIN_KEY_LENGTH, configured_key, presented_key_valid
 
 sound_assignments_bp = Blueprint("sound_assignments", __name__, url_prefix="/api/sound-assignments")
 
@@ -32,7 +32,7 @@ def _require_operator_or_server_key():
     key = configured_key()
     if not key or len(key) < MIN_KEY_LENGTH:
         return jsonify({"error": "Sound Assignments is not configured."}), 503
-    if hmac.compare_digest(request.headers.get("X-Hub-Write-Key", ""), key):
+    if presented_key_valid(key):
         return None
     return jsonify({"error": "Operator login required."}), 401
 
