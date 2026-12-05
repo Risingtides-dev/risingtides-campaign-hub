@@ -2,25 +2,27 @@
 //! It runs on Cloudflare, outside Railway, because on 2026-10-06 Railway stopped every service
 //! in the workspace at once; anything running inside Railway would have stopped too.
 //! All decisions live in `core` (pure, unit-tested on the host). This file is only the
-//! Cloudflare Worker glue: the Railway API, health checks, KV, and the GitHub alert issue.
+//! Cloudflare Worker glue: the Railway API, health checks, storage, and the GitHub alert issue.
 //!
 //! KV layout (binding WATCHDOG):
-//!   state   JSON core::State   (written only when it changes)
+//!   state   best-effort mirror of the Durable Object's core::State
 //!   paused  any non-blank value, or a failed read of this key, pauses all actions (alerts still drain)
 
 pub mod core;
 
 #[cfg(target_arch = "wasm32")]
 mod worker_glue {
-    use crate::core::{self, Action, Billing, Inputs, Msg, MsgKind, State};
+    use crate::core::{self, Action, Billing, Inputs, Lease, Msg, MsgKind, State};
     use futures_util::future::{select, Either};
-    use serde::Deserialize;
+    use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
+    use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::time::Duration;
     use worker::*;
 
     const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+    const WORK_CUTOFF_MS: u64 = 40_000;
     const UA: &str = "railway-watchdog/0.1";
 
     fn now_s() -> i64 {
@@ -54,59 +56,165 @@ mod worker_glue {
         }
     }
 
-    async fn tick(env: &Env) -> Result<()> {
-        let kv = env.kv("WATCHDOG")?;
-        let old: State = kv
-            .get("state")
-            .json::<State>()
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let mut st = old.clone();
+    #[derive(Default, Deserialize, Serialize)]
+    struct Saved {
+        lease: Option<Lease>,
+        state: State,
+    }
 
+    #[durable_object]
+    pub struct WatchdogBrain {
+        storage: Storage,
+    }
+
+    impl DurableObject for WatchdogBrain {
+        fn new(state: worker::State, _env: Env) -> Self {
+            Self {
+                storage: state.storage(),
+            }
+        }
+
+        async fn fetch(&self, mut req: Request) -> Result<Response> {
+            let path = req.path();
+            if req.method() != Method::Post
+                || !matches!(path.as_str(), "/begin" | "/commit" | "/end")
+            {
+                return Response::error("not found", 404);
+            }
+            let (owner, next): (String, Option<State>) = req.json().await?;
+            // Input gates serialize this read/modify/write. Keep every non-storage await outside it.
+            let mut saved = self
+                .storage
+                .get::<Saved>("watchdog")
+                .await?
+                .unwrap_or_default();
+            if path == "/begin" {
+                if !core::lease_take(&mut saved.lease, owner, now_s()) {
+                    return Response::error("lease held", 409);
+                }
+            } else {
+                if !core::lease_held(saved.lease.as_ref(), &owner, now_s()) {
+                    return Response::error("lease lost", 409);
+                }
+                saved.state = next.ok_or("missing state")?;
+                if path == "/end" {
+                    saved.lease = None;
+                }
+            }
+            self.storage.put("watchdog", &saved).await?;
+            if path == "/begin" {
+                Response::from_json(&saved.state)
+            } else {
+                Response::empty()
+            }
+        }
+    }
+
+    async fn brain_request(
+        stub: &Stub,
+        path: &str,
+        owner: &str,
+        state: Option<&State>,
+    ) -> Result<Response> {
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_body(Some(serde_json::to_string(&(owner, state))?.into()));
+        let url = format!("https://brain.internal{path}");
+        stub.fetch_with_request(Request::new_with_init(&url, &init)?)
+            .await
+    }
+
+    async fn tick(env: &Env) -> Result<()> {
+        let cutoff = Date::now().as_millis() + WORK_CUTOFF_MS;
+        let brain = env.durable_object("BRAIN")?;
+        let owner = brain.unique_id()?.to_string();
+        let stub = brain.id_from_name("watchdog")?.get_stub()?;
+        let mut begun = brain_request(&stub, "/begin", &owner, None).await?;
+        match begun.status_code() {
+            200 => (),
+            409 => {
+                console_log!("watchdog: another tick owns the lease");
+                return Ok(());
+            }
+            _ => return Err("watchdog lease or saved state unavailable".into()),
+        }
+        let old: State = begun.json().await?;
+        let kv = env.kv("WATCHDOG")?;
         let paused_read = kv.get("paused").text().await;
         if let Err(e) = &paused_read {
             console_error!("watchdog: could not read KV key 'paused' ({e}); failing closed");
         }
-        if core::actions_paused(&paused_read) {
+        let rw = Railway::new(env);
+        let (st, actions) = if core::actions_paused(&paused_read) {
             console_log!("watchdog paused (KV key 'paused' is set or unreadable): no actions");
+            (old.clone(), vec![])
         } else {
-            st = check(env, st).await;
+            check(env, rw.as_ref(), old.clone()).await
+        };
+
+        if brain_request(&stub, "/commit", &owner, Some(&st))
+            .await?
+            .status_code()
+            != 200
+        {
+            return Err("watchdog decision commit rejected".into());
+        }
+        if let Some(rw) = rw {
+            for a in &actions {
+                if Date::now().as_millis() >= cutoff {
+                    break;
+                }
+                let out = act(&rw, a, cutoff).await;
+                console_log!("watchdog action {a:?}: {out}");
+            }
         }
 
-        st = deliver(env, st).await;
+        let st = deliver(env, st, cutoff).await;
+        if brain_request(&stub, "/end", &owner, Some(&st))
+            .await?
+            .status_code()
+            != 200
+        {
+            return Err("watchdog delivery results or lease release rejected".into());
+        }
         if st != old {
-            kv.put("state", serde_json::to_string(&st)?)?
-                .execute()
-                .await?;
+            let mirrored: Result<()> = async {
+                kv.put("state", serde_json::to_string(&st)?)?
+                    .execute()
+                    .await?;
+                Ok(())
+            }
+            .await;
+            if mirrored.is_err() {
+                console_warn!("watchdog: KV state mirror write failed");
+            }
         }
         Ok(())
     }
 
-    /// Look at Railway, decide, act. A failure to read Railway or the watch settings counts toward
+    /// Read Railway and propose a decision. Failure to read Railway or the watch settings counts toward
     /// the read-failure streak and changes nothing else. A missing token is not counted.
-    async fn check(env: &Env, st: State) -> State {
-        let Some(rw) = Railway::new(env) else {
+    async fn check(env: &Env, rw: Option<&Railway>, st: State) -> (State, Vec<Action>) {
+        let Some(rw) = rw else {
             console_warn!("watchdog: RAILWAY_TOKEN is not set; watching nothing");
-            return st;
+            return (st, vec![]);
         };
         let Some(ws) = var(env, "WORKSPACE_ID").filter(|w| core::is_id(w)) else {
             console_error!("watchdog: WORKSPACE_ID is missing or malformed");
-            return core::record_read_failure(now_s(), st);
+            return (core::record_read_failure(now_s(), st), vec![]);
         };
         let watch = match core::parse_watch(&var(env, "WATCH").unwrap_or_default()) {
             Ok(w) => w,
             Err(e) => {
                 console_error!("watchdog: {e}");
-                return core::record_read_failure(now_s(), st);
+                return (core::record_read_failure(now_s(), st), vec![]);
             }
         };
         let data = match rw.query(&services_query(&ws)).await {
             Ok(d) => d,
             Err(e) => {
                 console_warn!("watchdog: could not read Railway: {e}");
-                return core::record_read_failure(now_s(), st);
+                return (core::record_read_failure(now_s(), st), vec![]);
             }
         };
         let (services, missing) = core::collect(&data, &watch);
@@ -137,7 +245,7 @@ mod worker_glue {
             None
         };
         let limits = core::parse_limits(|k| var(env, k));
-        let (st, actions) = core::decide(
+        core::decide(
             &Inputs {
                 now: now_s(),
                 services: &services,
@@ -146,15 +254,10 @@ mod worker_glue {
             },
             &limits,
             st,
-        );
-        for a in &actions {
-            let out = act(&rw, a).await;
-            console_log!("watchdog action {a:?}: {out}");
-        }
-        st
+        )
     }
 
-    async fn act(rw: &Railway, a: &Action) -> String {
+    async fn act(rw: &Railway, a: &Action, cutoff: u64) -> String {
         match a {
             Action::Restart { deployment_id, .. } => {
                 let q = format!(r#"mutation {{ deploymentRestart(id: "{deployment_id}") }}"#);
@@ -169,6 +272,9 @@ mod worker_glue {
                 if *restore {
                     match rw.last_ran(env_id, service_id).await {
                         Some(id) => {
+                            if Date::now().as_millis() >= cutoff {
+                                return "deferred at tick cutoff".into();
+                            }
                             let q = format!(
                                 r#"mutation {{ deploymentRedeploy(id: "{id}", usePreviousImageTag: true) {{ id }} }}"#
                             );
@@ -181,6 +287,9 @@ mod worker_glue {
                             "watchdog: no unambiguous earlier deployment to restore; building latest"
                         ),
                     }
+                }
+                if Date::now().as_millis() >= cutoff {
+                    return "deferred at tick cutoff".into();
                 }
                 let q = format!(
                     r#"mutation {{ serviceInstanceDeployV2(serviceId: "{service_id}", environmentId: "{env_id}") }}"#
@@ -321,6 +430,8 @@ mod worker_glue {
         base: String,
         repo: String,
         auth: String,
+        cutoff: u64,
+        deferred: Cell<bool>,
     }
 
     impl Gh {
@@ -330,6 +441,10 @@ mod worker_glue {
             path: &str,
             body: Option<Value>,
         ) -> Option<(u16, String)> {
+            if Date::now().as_millis() >= self.cutoff {
+                self.deferred.set(true);
+                return None;
+            }
             let url = format!("{}/repos/{}{}", self.base, self.repo, path);
             let hdrs = [
                 ("Authorization", self.auth.as_str()),
@@ -431,8 +546,8 @@ mod worker_glue {
     }
 
     /// Send queued messages in order. Without GITHUB_TOKEN they are only logged.
-    async fn deliver(env: &Env, mut st: State) -> State {
-        if st.outbox.is_empty() {
+    async fn deliver(env: &Env, mut st: State, cutoff: u64) -> State {
+        if st.outbox.is_empty() || Date::now().as_millis() >= cutoff {
             return st;
         }
         let Some(tok) = secret(env, "GITHUB_TOKEN") else {
@@ -449,12 +564,20 @@ mod worker_glue {
             base: var(env, "GITHUB_API_BASE").unwrap_or_else(|| "https://api.github.com".into()),
             repo: var(env, "GITHUB_REPO").unwrap_or_else(|| "ecfromthedc/fleet-alerts".into()),
             auth: format!("Bearer {tok}"),
+            cutoff,
+            deferred: Cell::new(false),
         };
         while let Some(m) = st.outbox.first().cloned() {
+            if Date::now().as_millis() >= cutoff {
+                break;
+            }
             console_log!("watchdog alert {:?}: {}", m.kind, m.text);
             if gh.send(&m).await {
                 st.outbox.remove(0);
                 continue;
+            }
+            if gh.deferred.get() {
+                break;
             }
             // Keep order: stop here and retry this one next tick, a few times at most.
             let first = &mut st.outbox[0];

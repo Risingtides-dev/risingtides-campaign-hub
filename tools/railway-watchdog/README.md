@@ -94,7 +94,20 @@ goes back to zero on the first good read, and an incident that is really over is
 usual. Without `RAILWAY_TOKEN`, the watchdog stays unarmed and skips configuration validation,
 preserving the saved streak and continuing to deliver queued alerts.
 
-## Watch it
+## State and tick lease
+
+The single `WatchdogBrain` Durable Object (`BRAIN`) owns attempts, health and read counters,
+incidents, and the alert outbox. A tick acquires a 90-second lease before reading or checking.
+Only the current owner can commit a decision or save delivery results and release the lease.
+Denied ownership, unreadable saved state, or a failed decision commit ends the tick before
+external actions or alert delivery.
+
+Attempts are saved before any Railway mutation and survive lease expiry. If a tick stops
+after committing, those attempts still count toward cooldowns and limits. No new Railway
+action or alert request starts after 40 seconds. Undelivered alerts stay in the outbox.
+
+KV holds the `paused` switch and a best-effort, read-only mirror at `state`. The Durable
+Object starts with empty state on first use. Editing the KV mirror cannot seed or reset it.
 
 ```sh
 wrangler tail railway-watchdog
@@ -103,12 +116,13 @@ wrangler kv key get state --binding WATCHDOG --remote         # tries, incident,
 
 ## Layout and tests
 
-- `src/core.rs`: every decision (pure, no I/O). `src/lib.rs`: Worker glue (Railway, KV, GitHub).
+- `src/core.rs`: pure decisions and lease checks. `src/lib.rs`: Worker and Durable Object glue.
 - `cargo test`: unit tests, including a replay of the 2026-10-06 outage.
 - `bash tests/smoke.sh`: end-to-end against `wrangler dev` and `tests/mock.mjs` (a fake Railway,
   health URL and GitHub). Fake secrets only. Needs wrangler, node, jq, worker-build. ~4 min.
   Covers pause and resume (a stopped service with an unused attempt budget) and a streak of
-  failed Railway inventory or billing reads. Also checks that invalid watch configuration leaves
-  an unarmed worker's saved state intact and sends no new alerts.
+  failed Railway inventory or billing reads. Two overlapping ticks against a delayed Railway
+  inventory check share one attempt. Invalid watch configuration leaves an unarmed worker's
+  saved state intact and sends no new alerts.
 - Run `SNAPSHOT=file.json WATCH="..." cargo test dry_run -- --ignored --nocapture` to replay a
   saved Railway inventory snapshot. The replay uses a clear billing fixture and makes no API calls.

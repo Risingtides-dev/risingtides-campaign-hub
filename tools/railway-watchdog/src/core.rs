@@ -334,11 +334,34 @@ pub fn parse_billing(data: &Value) -> Option<Billing> {
     })
 }
 
-// ---------- state (KV key "state") ----------
+// ---------- persisted state and tick ownership ----------
+
+pub const LEASE_SECONDS: i64 = 90;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Lease {
+    owner: String,
+    expires_at: i64,
+}
+
+pub fn lease_take(lease: &mut Option<Lease>, owner: String, now: i64) -> bool {
+    if lease.as_ref().is_some_and(|lease| now < lease.expires_at) {
+        return false;
+    }
+    *lease = Some(Lease {
+        owner,
+        expires_at: now + LEASE_SECONDS,
+    });
+    true
+}
+
+pub fn lease_held(lease: Option<&Lease>, owner: &str, now: i64) -> bool {
+    lease.is_some_and(|lease| lease.owner == owner && now < lease.expires_at)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
-    /// Service key -> when the watchdog acted on it, inside the rolling window.
+    /// Service key -> when the watchdog reserved each attempt, inside the rolling window.
     #[serde(default)]
     pub tries: BTreeMap<String, Vec<i64>>,
     /// Service key -> failed health checks in a row.
@@ -701,14 +724,14 @@ fn action_text(s: &Svc, why: Why, restore: bool, attempt: usize, lim: &Limits) -
     let what = match why {
         Why::Down => {
             if restore {
-                "was not running. Brought back the exact version that was running before."
+                "was not running. Reserved an attempt to restore its last running version."
                     .to_string()
             } else {
-                "was still not running. Started a fresh build of its latest code.".to_string()
+                "was still not running. Reserved an attempt to build its latest code.".to_string()
             }
         }
         Why::Unhealthy(n) => {
-            format!("was running, but its health check failed {n} times in a row. Restarted it.")
+            format!("was running, but its health check failed {n} times in a row. Reserved a restart attempt.")
         }
     };
     format!(
@@ -905,6 +928,38 @@ mod tests {
                 Action::Restart { name, .. } => format!("restart:{name}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn overlapping_ticks_share_the_saved_attempt_even_after_expiry() {
+        let mut lease = None;
+        assert!(lease_take(&mut lease, "first".into(), T0));
+        assert!(!lease_take(&mut lease, "second".into(), T0 + 1));
+        let services = [down("app", false)];
+        let (saved, actions) = run(T0, &services, &[], CLEAR_BILLING, State::default());
+        assert!(lease_held(lease.as_ref(), "first", T0));
+        assert_eq!(names(&actions), ["revive:app:restore"]);
+        let saved = serde_json::to_string(&saved).unwrap();
+
+        // The first tick saved the decision but never released its lease.
+        let later = T0 + LEASE_SECONDS;
+        assert!(lease_take(&mut lease, "second".into(), later));
+        let state = serde_json::from_str(&saved).unwrap();
+        let (next, actions) = run(later, &services, &[], CLEAR_BILLING, state);
+        assert!(actions.is_empty());
+        assert_eq!(next.tries["env1/app"], [T0]);
+    }
+
+    #[test]
+    fn expired_or_replaced_owner_cannot_commit_or_end() {
+        let mut lease = None;
+        assert!(lease_take(&mut lease, "first".into(), T0));
+        let expiry = T0 + LEASE_SECONDS;
+        assert!(lease_held(lease.as_ref(), "first", expiry - 1));
+        assert!(!lease_held(lease.as_ref(), "first", expiry));
+        assert!(lease_take(&mut lease, "second".into(), expiry));
+        assert!(!lease_held(lease.as_ref(), "first", expiry));
+        assert!(lease_held(lease.as_ref(), "second", expiry));
     }
 
     #[test]
