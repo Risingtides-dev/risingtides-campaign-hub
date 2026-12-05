@@ -648,3 +648,12 @@ area:      [backend]
 
 Root-caused the ~3 s `GET /api/campaigns`: Cloudflare (162.158.155.159) polls it every minute with the all-campaigns variant (the `get_campaigns slow` log line shows completion=None, n=552), so every poll loads every campaign's matched_videos (rows ~2.0 s) plus the stats pass (~1.3 s) and nothing is shared between polls. No N+1 and no live upstream call remain in the path (the tracker pre-warm is already stale-while-revalidate). Added a per-worker stale-while-revalidate cache on the list response (30 s fresh via CAMPAIGNS_LIST_CACHE_TTL_SECONDS, served stale up to 300 s while one background thread rebuilds, cleared by any successful API write, 32-key bound, X-Hub-Cache header). A plain 30 s TTL would never hit a 60 s poller, hence stale-serving. Response body unchanged. tests/backend/test_campaign_list_cache.py proves equality with the cache off, zero queries on a warm hit, and cold 0.3 s vs warm under 0.1 s; tests/backend passes (1213). Read-only prod checks: outreach_messages.platform exists (varchar), so the #322 gate is satisfied; no prod writes.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:      [09:25] [12-05-26]
+agent:     [claude] [sonnet 4.6]
+type:      [verify]
+area:      [backend], [testing]
+
+Verified issue #460 (sound operator login state cleanup): `prune_sound_operator_login_state` (commit cc12f53, PR #354 Part 2) is already on main. Deletes rows where `window_started_at` > 24 h old and `locked_until` <= now, in batches of <=500 (oldest-first, FOR UPDATE SKIP LOCKED), bounded by a monotonic 10 s budget, returning deleted row count. No-ops on SQLite, absent engine, or missing table. APScheduler fires `sound_operator_login_janitor` every 5 minutes when SCHEDULER_ENABLED and PostgreSQL. `tests/backend/test_sound_operator_postgres.py` ships SQLite no-op, absent-table, >500 stale rows, active/recent preservation, SKIP LOCKED, and absent-table tests; 28 passed, 5 skipped (PostgreSQL-only, expected without TEST_POSTGRES_DATABASE_URL).
+_________________________________________________________________________________
