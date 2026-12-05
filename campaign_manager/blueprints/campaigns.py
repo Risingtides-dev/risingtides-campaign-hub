@@ -747,6 +747,7 @@ def create_campaign():
             return jsonify({"error": f"Campaign '{slug}' already exists."}), 409
         result = _db.save_campaign(
             slug, meta, expected_official_sound="" if sound_url is not None else None,
+            create_only=True,
         )
         if result not in (None, "updated"):
             if result == "duplicate":
@@ -755,7 +756,6 @@ def create_campaign():
                 return jsonify({"error": "Campaign changed while it was being created; reload and retry.", "code": "conflict"}), 409
             logger.error("Campaign create save returned unexpected result %r for %s", result, slug)
             return jsonify({"error": "Campaign could not be saved.", "code": "save_failed"}), 500
-        _db.save_creators(slug, [])
     else:
         if sound_url is not None:
             return jsonify({

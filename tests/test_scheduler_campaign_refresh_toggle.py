@@ -13,6 +13,7 @@ from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from campaign_manager.services import scheduler
+from campaign_manager.services.notion_crm_sync import run_notion_crm_sync
 import campaign_manager
 
 
@@ -97,10 +98,16 @@ def test_disabled_campaign_refresh_removes_persisted_due_job_before_resume(tmp_p
         scheduler.init_scheduler(database_url, campaign_refresh_enabled=False)
         assert scheduler._scheduler.running
         assert scheduler._scheduler.get_job("campaign_refresh") is None
-        for retained in ("internal_scrape", "notion_sync", "campaign_niche_refresh",
+        for retained in ("internal_scrape", "notion_sync", "notion_crm_sync", "campaign_niche_refresh",
                          "tides_tracker_pull", "library_stats", "cron_log_janitor",
                          "sound_operator_login_janitor"):
             assert scheduler._scheduler.get_job(retained) is not None
+        crm = scheduler._scheduler.get_job("notion_crm_sync")
+        assert crm.func is run_notion_crm_sync
+        assert crm.trigger.interval == timedelta(minutes=1)
+        assert crm.coalesce is True
+        assert crm.max_instances == 1
+        assert crm.next_run_time > datetime.now(scheduler.EST)
         time.sleep(0.15)
         assert not fired.exists()
     finally:

@@ -1115,17 +1115,25 @@ def get_campaign_obj(slug: str) -> Optional[Campaign]:
         return s.query(Campaign).filter_by(slug=slug).first()
 
 
-def save_campaign(slug: str, meta: Dict, *, expected_official_sound: Optional[str] = None):
-    """Create or update a campaign from a meta dict."""
+def save_campaign(
+    slug: str, meta: Dict, *, expected_official_sound: Optional[str] = None,
+    create_only: bool = False,
+):
+    """Create or update a campaign; create_only refuses an existing slug or CRM link."""
     with get_session() as s:
         candidate_url = _canonical_sound_url(meta.get("official_sound") or "")
         guarded_sound_write = candidate_url is not None and expected_official_sound is not None
-        if guarded_sound_write and s.bind and s.bind.dialect.name == "postgresql":
+        if (guarded_sound_write or create_only) and s.bind and s.bind.dialect.name == "postgresql":
             s.execute(text("SELECT pg_advisory_xact_lock(hashtext('campaign-sound-url'))"))
         campaign_query = s.query(Campaign).filter_by(slug=slug)
         if guarded_sound_write:
             campaign_query = campaign_query.with_for_update().populate_existing()
         c = campaign_query.first()
+        if create_only:
+            notion_page_id = meta.get("notion_page_id")
+            if c is not None or (notion_page_id and s.query(Campaign.id)
+                                 .filter_by(notion_page_id=notion_page_id).first()):
+                return "conflict"
         if not c:
             if guarded_sound_write:
                 if expected_official_sound != "":

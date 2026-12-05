@@ -1,10 +1,11 @@
 """Integration tests for the /api/webhooks endpoints."""
 from __future__ import annotations
 
-import os
 from unittest.mock import patch
 
 import pytest
+
+from campaign_manager.services import notion, notion_crm_sync
 
 
 pytestmark = pytest.mark.integration
@@ -357,7 +358,7 @@ class TestNotionSync:
         # Round 2 of a song slugs the same as round 1. The stored campaign
         # follows ITS CRM row, not whichever row shares its title.
         db.save_campaign("b_two", {
-            "title": "B - Two", "notion_page_id": "page-round-1", "content_types": [],
+            "title": "B - Two", "notion_page_id": "page-round-1", "content_types": ["Coffee"],
             "internal_captions": "round one line",
         })
         entries = [
@@ -377,6 +378,133 @@ class TestNotionSync:
         ):
             client.post("/api/webhooks/notion/sync")
         assert db.get_campaign("b_two")["internal_captions"] == "round one line"
+        assert db.get_campaign("b_two")["content_types"] == ["Coffee"]
+
+
+class TestScheduledNotionSync:
+    @pytest.fixture(autouse=True)
+    def configure_crm(self, monkeypatch):
+        monkeypatch.setenv("NOTION_API_KEY", "test-only")
+        monkeypatch.setattr(notion_crm_sync, "_refresh_after", "")
+
+    def test_tick_creates_campaign_and_refreshes_existing_without_request(self, db):
+        db.save_campaign("old", {
+            "title": "Old", "notion_page_id": "page-old", "budget": 123,
+            "content_types": ["Coffee"], "internal_captions": "old line",
+        })
+        db.save_creators("old", [{"username": "booked", "total_rate": 50}])
+        entry = {
+            "notion_page_id": "page-new", "title": "Artist - Song", "slug": "artist_song",
+            "artist": "Artist", "song": "Song", "official_sound": "",
+            "sound_id": "1234567890123456789", "start_date": "", "budget": 500,
+            "content_types": ["POV"], "internal_captions": "first\nsecond",
+        }
+
+        def fetch(page_id):
+            if page_id == "page-old":
+                return {"content_types": ["Trucktok"], "internal_captions": "new line"}
+            return None
+
+        with patch.object(notion, "query_new_clients", return_value=[entry]), patch.object(
+            notion, "fetch_page_campaign_fields", side_effect=fetch,
+        ):
+            notion_crm_sync.run_notion_crm_sync()
+            assert db.get_campaign("artist_song")["content_types"] == ["POV"]
+            assert db.get_campaign("artist_song")["internal_captions"] == "first\nsecond"
+            assert db.get_campaign("old")["content_types"] == ["Trucktok"]
+            assert db.get_campaign("old")["internal_captions"] == "new line"
+
+            # A subsequent poll sees the same entry, but must preserve Hub data.
+            db.save_creators("artist_song", [{"username": "new_booking", "total_rate": 25}])
+            db.update_campaign_fields("artist_song", {"budget": 789})
+            entry["content_types"] = None
+            entry["internal_captions"] = None
+            notion_crm_sync.run_notion_crm_sync()
+            assert db.get_campaign("artist_song")["budget"] == 789
+            assert db.get_campaign("artist_song")["content_types"] == ["POV"]
+            assert db.get_campaign("artist_song")["internal_captions"] == "first\nsecond"
+            assert [c["username"] for c in db.get_creators("artist_song")] == ["new_booking"]
+
+        assert db.get_campaign("old")["budget"] == 123
+        assert [c["username"] for c in db.get_creators("old")] == ["booked"]
+        assert len(db.list_campaigns()) == 2
+        assert {row["slug"] for row in db.list_campaign_captions()} == {"artist_song", "old"}
+
+    def test_tick_rotates_linked_page_refresh_including_failures(self, db, monkeypatch, client):
+        monkeypatch.setattr(notion_crm_sync, "_REFRESH_BATCH_SIZE", 1)
+        for slug in ("a", "b", "c"):
+            db.save_campaign(slug, {"title": slug, "notion_page_id": f"page-{slug}"})
+        with patch.object(notion, "query_new_clients", return_value=[]) as query, patch.object(
+            notion, "fetch_page_campaign_fields", return_value=None,
+        ) as fetch:
+            for _ in range(4):
+                notion_crm_sync.run_notion_crm_sync()
+            assert query.call_count == 4
+            assert [call.args[0] for call in fetch.call_args_list] == [
+                "page-a", "page-b", "page-c", "page-a",
+            ]
+            fetch.reset_mock()
+            assert client.post("/api/webhooks/notion/sync").status_code == 200
+            assert [call.args[0] for call in fetch.call_args_list] == [
+                "page-a", "page-b", "page-c",
+            ]
+
+    def test_tick_does_not_start_more_page_reads_after_budget(self, db):
+        db.save_campaign("old", {"title": "Old", "notion_page_id": "page-old"})
+        with patch.object(notion, "query_new_clients", return_value=[]), patch.object(
+            notion, "fetch_page_campaign_fields",
+        ) as fetch, patch.object(notion_crm_sync, "time") as clock:
+            clock.monotonic.side_effect = [100, 131]
+            notion_crm_sync.run_notion_crm_sync()
+        fetch.assert_not_called()
+
+    def test_create_only_refuses_racing_slug_or_already_linked_page(self, db):
+        db.save_campaign("existing", {
+            "title": "Existing", "notion_page_id": "page-existing", "budget": 456,
+        })
+        db.save_creators("existing", [{"username": "already_booked"}])
+        assert db.save_campaign("existing", {"title": "Replacement"}, create_only=True) == "conflict"
+        assert db.save_campaign("new_slug", {
+            "title": "Renamed", "notion_page_id": "page-existing",
+        }, create_only=True) == "conflict"
+        assert db.get_campaign("existing")["budget"] == 456
+        assert [c["username"] for c in db.get_creators("existing")] == ["already_booked"]
+        assert db.get_campaign("new_slug") is None
+
+    def test_tick_cannot_overwrite_campaign_created_since_existence_check(self, db):
+        db.save_campaign("racing", {"title": "Staff title", "budget": 456})
+        db.save_creators("racing", [{"username": "already_booked"}])
+        entry = {
+            "notion_page_id": "page-racing", "title": "CRM title", "slug": "racing",
+            "artist": "Artist", "song": "Song", "official_sound": "",
+            "sound_id": "", "start_date": "", "budget": 0,
+        }
+        with patch.object(db, "campaign_exists", return_value=False), patch.object(
+            notion, "query_new_clients", return_value=[entry],
+        ):
+            notion_crm_sync.run_notion_crm_sync()
+        assert db.get_campaign("racing")["title"] == "Staff title"
+        assert db.get_campaign("racing")["budget"] == 456
+        assert [c["username"] for c in db.get_creators("racing")] == ["already_booked"]
+
+    @pytest.mark.parametrize("url", ["/api/webhooks/notion", "/api/campaign/create"])
+    def test_create_request_cannot_overwrite_campaign_imported_since_existence_check(
+        self, client, db, url,
+    ):
+        db.save_campaign("racing", {"title": "Imported title", "budget": 456})
+        db.save_creators("racing", [{"username": "already_booked"}])
+        with patch.object(db, "campaign_exists", return_value=False):
+            response = client.post(url, json={"title": "Racing"}, headers=_NOTION_HEADER)
+        assert response.status_code == 409
+        assert db.get_campaign("racing")["title"] == "Imported title"
+        assert db.get_campaign("racing")["budget"] == 456
+        assert [c["username"] for c in db.get_creators("racing")] == ["already_booked"]
+
+    def test_tick_skips_without_credentials(self, db, monkeypatch):
+        monkeypatch.delenv("NOTION_API_KEY")
+        with patch.object(notion, "query_new_clients") as query:
+            notion_crm_sync.run_notion_crm_sync()
+        query.assert_not_called()
 
 
 class TestSlackSoundsHook:
