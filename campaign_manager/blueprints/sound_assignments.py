@@ -171,6 +171,12 @@ def _no_store(response):
     return response
 
 
+@sound_assignments_bp.after_request
+def _no_store_all(response):
+    """Every Sound Assignments answer, proxied data and refusals alike, is uncacheable."""
+    return _no_store(response)
+
+
 def _operator_error(message: str, status: int, code: str | None = None):
     body = {"error": message}
     if code:
