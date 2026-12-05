@@ -8,12 +8,240 @@ Single-origin frontend → no CORS, no exposing the lab URL in the bundle.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
+import ipaddress
+import os
+import secrets
+import time
 from urllib.parse import urlencode
 
 import requests
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, jsonify, request, session
+from sqlalchemy import func, select, text
+
+from campaign_manager import db
+from campaign_manager.models import SoundOperatorLoginState
+
+from campaign_manager.utils.hub_auth import MIN_KEY_LENGTH, SAFE_METHODS, configured_key, presented_key_valid
 
 sound_assignments_bp = Blueprint("sound_assignments", __name__, url_prefix="/api/sound-assignments")
+
+_MAX_OPERATOR_LOGIN_SOURCES = 10_000
+_OPERATOR_SOURCE_INSERT_LOCK = 0x6F70657261746F72
+_OPERATOR_ENDPOINTS = {"sound_assignments.login", "sound_assignments.operator_session", "sound_assignments.logout"}
+
+
+def _operator_password() -> str:
+    return (os.environ.get("SOUND_ASSIGNMENTS_OPERATOR_PASSWORD") or "").strip()
+
+
+def _same_origin() -> bool:
+    origin = request.headers.get("Origin")
+    if origin is None:
+        return request.headers.get("Sec-Fetch-Site") == "same-origin"
+    scheme = "https" if current_app.config.get("IS_RAILWAY") else request.scheme
+    return origin == f"{scheme}://{request.host}"
+
+
+@sound_assignments_bp.before_request
+def require_operator_or_service_key():
+    key = configured_key()
+    if len(key) < MIN_KEY_LENGTH:
+        return jsonify(error="Hub write key is not configured.", code="hub_write_unconfigured"), 503
+    if request.endpoint not in _OPERATOR_ENDPOINTS and presented_key_valid(key):
+        return None
+
+    password = _operator_password()
+    if (
+        len(password) < 32 or hmac.compare_digest(password.encode(), key.encode())
+        or (not current_app.testing and not os.environ.get("SECRET_KEY", "").strip())
+        or not (current_app.config.get("CONTENT_LAB_HUB_API_KEY") or "").strip()
+    ):
+        return jsonify(error="Sound Assignments operator access is not configured."), 503
+
+    if request.endpoint == "sound_assignments.login":
+        if request.method == "POST" and not _same_origin():
+            return jsonify(error="Cross-origin request refused."), 403
+        return None
+
+    # /session always answers — it reports the auth state rather than enforcing it
+    if request.endpoint == "sound_assignments.operator_session":
+        return None
+
+    csrf = session.get("sound_csrf")
+    if not session.get("sound_operator") or not isinstance(csrf, str) or not csrf:
+        return jsonify(authenticated=False, error="Operator login required."), 401
+    if request.method not in SAFE_METHODS and (
+        not _same_origin()
+        or not hmac.compare_digest(request.headers.get("X-CSRF-Token", "").encode(), csrf.encode())
+    ):
+        return jsonify(error="CSRF validation failed."), 403
+
+
+@sound_assignments_bp.after_request
+def prevent_proxy_caching(response):
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _operator_source_key() -> str | None:
+    """Use only the socket peer or a forwarded chain from a verified edge."""
+    try:
+        peer = ipaddress.ip_address(request.remote_addr or "")
+        if current_app.config.get("TESTING"):
+            client = peer
+        else:
+            configured = (os.environ.get("SOUND_OPERATOR_TRUSTED_PROXY_CIDRS") or "").strip()
+            if not configured:
+                return None
+            trusted = [ipaddress.ip_network(value.strip(), strict=False)
+                       for value in configured.split(",") if value.strip()]
+            if not trusted or not any(peer in network for network in trusted):
+                return None
+            chain = [ipaddress.ip_address(value.strip())
+                     for value in request.headers.get("X-Forwarded-For", "").split(",") if value.strip()]
+            if not chain or len(chain) > 16:
+                return None
+            client = next((address for address in reversed(chain)
+                           if not any(address in network for network in trusted)), None)
+            if client is None:
+                return None
+        secret = current_app.secret_key
+        if not isinstance(secret, str) or not secret.strip():
+            return None
+        return hmac.new(secret.encode(), client.packed, hashlib.sha256).hexdigest()
+    except ValueError:
+        return None
+
+
+def _check_operator_login(password: str) -> str:
+    """Serialize attempts in PostgreSQL so all workers share one bounded lockout."""
+    if db._SessionLocal is None or (
+        getattr(getattr(db._engine, "dialect", None), "name", "") != "postgresql"
+        and not current_app.config.get("TESTING")
+    ):
+        return "unavailable"
+    source_key = _operator_source_key()
+    if source_key is None:
+        return "unavailable"
+    now = int(time.time())
+    try:
+        password_matches = hmac.compare_digest(
+            password.encode("utf-8", "surrogatepass"), _operator_password().encode()
+        )
+        with db._SessionLocal.begin() as transaction:
+            state = transaction.get(SoundOperatorLoginState, source_key, with_for_update=True)
+            if state is None:
+                if db._engine.dialect.name == "postgresql":
+                    source_lock = int(source_key[:16], 16) & ((1 << 63) - 1)
+                    if source_lock == _OPERATOR_SOURCE_INSERT_LOCK:
+                        source_lock ^= 1
+                    locked = transaction.scalar(text(
+                        "SELECT pg_try_advisory_xact_lock(:source)"
+                    ), {"source": source_lock})
+                    if not locked:
+                        return "limited"
+                state = transaction.get(SoundOperatorLoginState, source_key, with_for_update=True)
+                if state is None:
+                    if password_matches:
+                        return "ok"
+                    if db._engine.dialect.name == "postgresql":
+                        locked = transaction.scalar(text(
+                            "SELECT pg_try_advisory_xact_lock(:key)"
+                        ), {"key": _OPERATOR_SOURCE_INSERT_LOCK})
+                        if not locked:
+                            return "limited"
+                    count = transaction.scalar(select(func.count()).select_from(SoundOperatorLoginState))
+                    if count >= _MAX_OPERATOR_LOGIN_SOURCES:
+                        return "limited"
+                    state = SoundOperatorLoginState(source_key=source_key, window_started_at=now,
+                                                    failed_count=0, locked_until=0)
+                    transaction.add(state)
+                    transaction.flush()
+            if state.locked_until > now:
+                return "limited"
+            if now - state.window_started_at >= 300:
+                state.window_started_at = now
+                state.failed_count = 0
+            if password_matches:
+                state.failed_count = 0
+                state.locked_until = 0
+                return "ok"
+            state.failed_count += 1
+            if state.failed_count >= 10:
+                state.locked_until = now + 300
+                return "limited"
+            return "invalid"
+    except Exception:
+        return "unavailable"
+
+
+def prune_sound_operator_login_state(*, now: int | None = None, max_seconds: float = 10.0) -> int:
+    """Scheduled, time-bounded cleanup of inactive source rows. Never runs on login."""
+    if db._SessionLocal is None or getattr(getattr(db._engine, "dialect", None), "name", "") != "postgresql":
+        return 0
+    current = int(time.time()) if now is None else now
+    cutoff = current - 86400
+    deadline = time.monotonic() + max_seconds
+    removed = 0
+    # Lock candidates before deleting so a concurrent login cannot refresh a
+    # selected row between its age check and deletion. Skip active row locks.
+    statement = text("""
+        DELETE FROM sound_operator_login_state
+        WHERE source_key IN (
+            SELECT source_key FROM sound_operator_login_state
+            WHERE window_started_at < :cutoff AND locked_until <= :now
+            ORDER BY window_started_at, source_key
+            LIMIT 500 FOR UPDATE SKIP LOCKED
+        )
+    """)
+    with db._SessionLocal.begin() as transaction:
+        # The table is created at startup; before that (or if it was never
+        # created) cleanup is a silent no-op rather than an UndefinedTable error.
+        if transaction.scalar(text("SELECT to_regclass('sound_operator_login_state')")) is None:
+            return 0
+    while time.monotonic() < deadline:
+        with db._SessionLocal.begin() as transaction:
+            count = transaction.execute(statement, {"cutoff": cutoff, "now": current}).rowcount
+        removed += count
+        if count < 500:
+            break
+    return removed
+
+
+@sound_assignments_bp.post("/login")
+def login():
+    body = request.get_json(silent=True)
+    password = body.get("password") if isinstance(body, dict) else None
+    result = _check_operator_login(password if isinstance(password, str) else "")
+    if result == "unavailable":
+        return jsonify(error="Operator login unavailable."), 503
+    if result == "limited":
+        return jsonify(error="Operator login temporarily limited."), 429
+    if result != "ok":
+        return jsonify(error="Invalid operator credentials."), 401
+
+    session.clear()
+    session.permanent = True
+    session["sound_operator"] = True
+    csrf = secrets.token_urlsafe(32)
+    session["sound_csrf"] = csrf
+    return jsonify(authenticated=True, csrf_token=csrf)
+
+
+@sound_assignments_bp.get("/session")
+def operator_session():
+    csrf = session.get("sound_csrf")
+    if session.get("sound_operator") and isinstance(csrf, str) and csrf:
+        return jsonify(authenticated=True, csrf_token=csrf)
+    return jsonify(authenticated=False)
+
+
+@sound_assignments_bp.post("/logout")
+def logout():
+    session.clear()
+    return jsonify(authenticated=False)
 
 
 def _lab_url(path: str, query: dict | None = None) -> str:

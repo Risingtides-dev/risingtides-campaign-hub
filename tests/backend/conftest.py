@@ -22,6 +22,10 @@ os.environ.setdefault("SCHEDULER_ENABLED", "false")
 os.environ.setdefault("SECRET_KEY", "test-secret")
 os.environ.setdefault("CORS_ORIGINS", "http://localhost")
 
+# Hub write key used by all tests that send authenticated requests.
+_TEST_HUB_WRITE_KEY = "test-hub-write-key-xxxxxxxxxxxxxxxx"  # 36 chars, >= 32
+os.environ["HUB_WRITE_KEY"] = _TEST_HUB_WRITE_KEY
+
 from campaign_manager import create_app, db as _db  # noqa: E402
 from campaign_manager.models import Base  # noqa: E402
 
@@ -69,6 +73,15 @@ def app(db):
 
 @pytest.fixture
 def client(app):
+    """Test client that sends the hub write key on every request."""
+    tc = app.test_client()
+    tc.environ_base["HTTP_X_HUB_WRITE_KEY"] = _TEST_HUB_WRITE_KEY
+    return tc
+
+
+@pytest.fixture
+def anon_client(app):
+    """Test client that sends NO hub write key (simulates an unauthenticated caller)."""
     return app.test_client()
 
 
