@@ -143,6 +143,11 @@ def prune_sound_operator_login_state(*, now: int | None = None, max_seconds: flo
             LIMIT 500 FOR UPDATE SKIP LOCKED
         )
     """)
+    with db._SessionLocal.begin() as transaction:
+        # The table is created at startup; before that (or if it was never
+        # created) cleanup is a silent no-op rather than an UndefinedTable error.
+        if transaction.scalar(text("SELECT to_regclass('sound_operator_login_state')")) is None:
+            return 0
     while time.monotonic() < deadline:
         with db._SessionLocal.begin() as transaction:
             count = transaction.execute(statement, {"cutoff": cutoff, "now": current}).rowcount

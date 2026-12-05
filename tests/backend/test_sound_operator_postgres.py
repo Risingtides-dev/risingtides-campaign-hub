@@ -107,3 +107,38 @@ def test_login_janitor_skips_row_locked_by_another_worker(postgres_login_state):
         assert transaction.get(SoundOperatorLoginState, "locked-by-login").failed_count == 2
         assert transaction.get(SoundOperatorLoginState, "free-stale") is None
     assert prune_sound_operator_login_state(now=now) == 0
+
+
+def test_login_janitor_returns_zero_when_postgres_table_is_absent(monkeypatch):
+    statements = []
+
+    class FakeTransaction:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def scalar(self, statement):
+            statements.append(str(statement))
+            return None
+
+        def execute(self, statement, params=None):  # pragma: no cover - must not run
+            raise AssertionError("DELETE must not run when the table is absent")
+
+    class FakeSessionFactory:
+        def begin(self):
+            return FakeTransaction()
+
+    class FakeEngine:
+        dialect = type("Dialect", (), {"name": "postgresql"})()
+
+    monkeypatch.setattr(db, "_engine", FakeEngine())
+    monkeypatch.setattr(db, "_SessionLocal", FakeSessionFactory())
+    assert prune_sound_operator_login_state(now=100_000) == 0
+    assert statements == ["SELECT to_regclass('sound_operator_login_state')"]
+
+
+def test_login_janitor_returns_zero_when_postgres_table_was_dropped(postgres_login_state):
+    SoundOperatorLoginState.__table__.drop(postgres_login_state)
+    assert prune_sound_operator_login_state(now=100_000) == 0
