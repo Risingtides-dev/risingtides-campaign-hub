@@ -100,8 +100,8 @@ expect "one cap issue"                      "$(L | jq '.issues|length')" 3
 L | jq -r '.issues[2].body' | grep -q 'used \$123.45 of a \$100.00 hard limit' && ok "cap numbers in the alert" || bad "cap numbers in the alert"
 echo "waiting 60 s for the lab's restart cooldown..."; sleep 60
 set_ "$(jq -nc '{billing: {over: false, usage: 20, hard: 200}, services: {lab: {deployments:
-  [["lab-old", "REMOVED", "2026-10-06T12:00:00Z"]] +
-  [range(19) | ["failed-\(.)", "FAILED", "2026-10-06T11:00:00Z"]]}}}')"
+  ([["lab-old", "REMOVED", "2026-10-06T12:00:00Z"]] +
+  [range(19) | ["failed-\(.)", "FAILED", "2026-10-06T11:00:00Z"]])}}}')"
 n=$(ncalls); tick
 expect "cap lifted: full reversed history falls back to a fresh build" "$(calls_since "$n")" \
   '[["deploy","lab"]]'
@@ -190,6 +190,14 @@ set_ '{"inventoryDelayMs":0}'
 tick
 expect "next tick acquired the lease"       "$(L | jq '.inventoryReads')" "$((reads + 2))"
 expect "saved attempt enforces cooldown"    "$(calls_since "$n")" '[["redeploy","race-old"]]'
+
+echo "== paused: incident closes when every watched service is up, with no Railway actions"
+set_ '{"services":{"pg":{"latest":"SUCCESS","active":[["pg-rec","SUCCESS"]]},"lab":{"latest":"SUCCESS","active":[["lab-rec","SUCCESS"]]},"race":{"latest":"SUCCESS","active":[["race-rec","SUCCESS"]]}}}'
+wrangler kv key put paused 1 --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
+n=$(ncalls); tick
+expect "no Railway actions while paused"    "$(calls_since "$n")" '[]'
+expect "incident closed while paused"       "$(L | jq -r '.issues[-1].state')" closed
+wrangler kv key delete paused --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
 
 echo "== secrets never logged"
 grep -q -e fake-railway-token -e fake-github-token "$TMP/dev.log" && bad "a token appeared in the Worker log" || ok "no token in the Worker log"

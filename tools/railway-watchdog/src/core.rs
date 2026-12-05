@@ -496,6 +496,22 @@ pub struct Inputs<'a> {
     pub billing: Option<Billing>,
 }
 
+/// Update state during a paused tick (no health checks, billing calls, or recovery actions).
+/// Preserves tries, health_fails, and restored bookkeeping.
+/// Closes an open incident only when every watched service is up and no environments are missing.
+pub fn paused_tick(now: i64, services: &[Svc], missing: &[String], mut st: State) -> State {
+    if missing.is_empty() && services.iter().all(|s| phase(s) == Phase::Up) {
+        if let Some(inc) = st.incident.take() {
+            st.push(
+                MsgKind::Close,
+                String::new(),
+                resolved_text(inc.opened_at, now),
+            );
+        }
+    }
+    st
+}
+
 /// Is anything wrong enough that the glue should spend an API call on the spending cap?
 pub fn needs_attention(services: &[Svc], health: &BTreeMap<String, bool>) -> bool {
     services.iter().any(|s| phase(s) == Phase::Down) || health.values().any(|ok| !ok)
@@ -960,6 +976,97 @@ mod tests {
         assert!(lease_take(&mut lease, "second".into(), expiry));
         assert!(!lease_held(lease.as_ref(), "first", expiry));
         assert!(lease_held(lease.as_ref(), "second", expiry));
+    }
+
+    #[test]
+    fn paused_tick_no_actions_on_stopped_service() {
+        let s = [down("app", false)];
+        let st = paused_tick(T0, &s, &[], State::default());
+        assert!(
+            st.outbox.is_empty(),
+            "paused tick with stopped service queues no alert"
+        );
+        assert!(st.incident.is_none());
+    }
+
+    #[test]
+    fn paused_tick_preserves_recovery_state() {
+        let s = [down("app", false)];
+        let mut st = State::default();
+        st.tries.insert("env1/app".into(), vec![T0 - 100, T0 - 200]);
+        st.health_fails.insert("env1/app".into(), 2);
+        st.restored.insert("env1/app".into());
+        let st = paused_tick(T0, &s, &[], st);
+        assert_eq!(
+            st.tries.get("env1/app").map(Vec::len),
+            Some(2),
+            "tries preserved"
+        );
+        assert_eq!(
+            st.health_fails.get("env1/app").copied(),
+            Some(2),
+            "health_fails preserved"
+        );
+        assert!(st.restored.contains("env1/app"), "restored preserved");
+    }
+
+    #[test]
+    fn paused_tick_closes_incident_when_all_up_and_no_missing() {
+        let s = [up("Postgres", true), up("app", false)];
+        let st = State {
+            incident: Some(Incident {
+                opened_at: T0 - 300,
+                ..Default::default()
+            }),
+            outbox: vec![Msg {
+                kind: MsgKind::Open,
+                title: String::new(),
+                text: String::new(),
+                tries: 0,
+            }],
+            ..Default::default()
+        };
+        let st = paused_tick(T0, &s, &[], st);
+        assert!(st.incident.is_none(), "incident closed");
+        assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Close);
+        assert!(st.outbox.last().unwrap().text.contains("about 5 minutes"));
+    }
+
+    #[test]
+    fn paused_tick_does_not_close_with_missing_envs() {
+        let s = [up("app", false)];
+        let st = State {
+            incident: Some(Incident {
+                opened_at: T0 - 300,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let missing = vec!["e-missing".to_string()];
+        let st = paused_tick(T0, &s, &missing, st);
+        assert!(
+            st.incident.is_some(),
+            "incident stays open when environments are missing"
+        );
+        assert!(st.outbox.is_empty());
+    }
+
+    #[test]
+    fn paused_tick_does_not_close_with_stopped_service() {
+        let s = [down("app", false)];
+        let st = State {
+            incident: Some(Incident {
+                opened_at: T0 - 300,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let st = paused_tick(T0, &s, &[], st);
+        assert!(
+            st.incident.is_some(),
+            "incident stays open when service is down"
+        );
+        assert!(st.outbox.is_empty());
     }
 
     #[test]
