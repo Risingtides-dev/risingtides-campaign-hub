@@ -1,6 +1,7 @@
 """Webhook endpoints for external integrations."""
 import hmac
 import os
+import time
 from datetime import datetime
 
 from flask import Blueprint, jsonify, request
@@ -9,6 +10,15 @@ from campaign_manager import db as _db
 from campaign_manager.utils.helpers import slugify, extract_sound_id
 
 webhooks_bp = Blueprint("webhooks", __name__, url_prefix="/api/webhooks")
+
+# Scheduled sync follows at most this many linked CRM pages per tick, and starts
+# no new page read once the follow-up pass has run this long. The cursor is the
+# slug of the last page attempted; the next tick resumes after it. Manual syncs
+# ignore all three and walk the whole roster.
+_CRM_FOLLOWUP_BATCH = 20
+_CRM_FOLLOWUP_BUDGET_SECONDS = 30
+_crm_followup_cursor = ""
+_crm_clock = time.monotonic
 
 
 def _notion_webhook_denied():
@@ -146,14 +156,21 @@ def notion_webhook():
 
 @webhooks_bp.post("/notion/sync")
 def notion_sync():
-    """Manual trigger: poll Notion CRM for new Client entries and create campaigns.
-
-    Queries the Notion CRM database for entries with Pipeline Status = "Client"
-    that haven't been synced yet, and creates campaigns for each one.
-    """
+    """Manual trigger: run the shared CRM sync over the whole linked roster."""
     if not _db.is_active():
         return jsonify({"error": "Database not configured"}), 500
+    return jsonify(sync_crm_campaigns())
 
+
+def sync_crm_campaigns(scheduled: bool = False) -> dict:
+    """Poll Notion CRM for new Client entries, create campaigns, refresh linked pages.
+
+    Queries the Notion CRM database for entries with Pipeline Status = "Client"
+    that haven't been synced yet, and creates campaigns for each one. Request
+    independent; the caller checks that storage is active. ``scheduled`` bounds
+    the linked-page follow-up (see ``_CRM_FOLLOWUP_*``); new-client discovery
+    always runs in full.
+    """
     from campaign_manager.services.notion import query_new_clients
 
     # Fetch ALL client rows, not just unsynced ones: the sync is add-only by
@@ -244,8 +261,24 @@ def notion_sync():
     # are written.
     from campaign_manager.services.notion import fetch_page_campaign_fields
 
-    for link in _db.get_campaign_notion_links():
-        fields = fetch_page_campaign_fields(link["notion_page_id"])
+    global _crm_followup_cursor
+    links = _db.get_campaign_notion_links()
+    attempted = 0
+    pass_started = _crm_clock()
+    if scheduled:
+        links = sorted(links, key=lambda item: item["slug"])
+        after = [item for item in links if item["slug"] > _crm_followup_cursor]
+        links = after + links[:len(links) - len(after)]
+    for link in links:
+        if scheduled and (attempted >= _CRM_FOLLOWUP_BATCH
+                          or _crm_clock() - pass_started >= _CRM_FOLLOWUP_BUDGET_SECONDS):
+            break
+        try:
+            fields = fetch_page_campaign_fields(link["notion_page_id"])
+        finally:
+            attempted += 1
+            if scheduled:
+                _crm_followup_cursor = link["slug"]
         if fields is None:
             continue
         changes = {}
@@ -259,7 +292,7 @@ def notion_sync():
             _db.update_campaign_fields(link["slug"], changes)
             refreshed.append({"slug": link["slug"], **changes})
 
-    return jsonify({
+    return {
         "ok": not errors,
         "created": created,
         "skipped": skipped,
@@ -268,4 +301,4 @@ def notion_sync():
         "message": f"Synced {len(created)} new campaign(s) from Notion"
             + (f", {len(refreshed)} refreshed" if refreshed else "")
             + (f", {len(skipped)} skipped" if skipped else ""),
-    })
+    }
