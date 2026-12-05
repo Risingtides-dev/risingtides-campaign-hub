@@ -163,3 +163,49 @@ def test_session_cookie_is_httponly_strict_and_expires_in_30_minutes(app, anon_c
     cookie = next(v for k, v in _login(anon_client).headers if k == "Set-Cookie")
     assert "HttpOnly" in cookie and "SameSite=Strict" in cookie
     assert "Max-Age=1800" in cookie or "Expires=" in cookie
+
+
+SYNC = "/api/sound-assignments/sync"
+
+
+def test_operator_session_lends_write_key_but_still_needs_csrf(anon_client, lab):
+    # No staff session and no key header: only the operator session can reach the lab.
+    token = _login(anon_client).json["csrf_token"]
+    assert anon_client.post(SYNC, headers={"Origin": ORIGIN}).status_code == 403
+    assert anon_client.post(SYNC, headers={"Origin": ORIGIN, "X-CSRF-Token": "nope"}).status_code == 403
+    assert anon_client.post(SYNC, headers={"Origin": "https://evil.test", "X-CSRF-Token": token}).status_code == 403
+    assert anon_client.post(SYNC, headers={"X-CSRF-Token": token}).status_code == 403
+    assert lab == []
+
+
+def test_valid_csrf_with_operator_session_reaches_lab(anon_client, lab):
+    token = _login(anon_client).json["csrf_token"]
+    response = anon_client.post(SYNC, headers={"Origin": ORIGIN, "X-CSRF-Token": token})
+    assert response.status_code == 200
+    assert lab == [("POST", "https://lab.invalid/api/telegram/sounds/sync")]
+
+
+def test_read_with_operator_session_needs_no_csrf(anon_client, lab):
+    _login(anon_client)
+    assert anon_client.get("/api/sound-assignments/status").status_code == 200
+    assert lab == [("GET", "https://lab.invalid/api/telegram/status")]
+
+
+def test_proxy_mutation_without_session_is_rejected(anon_client, lab):
+    response = anon_client.post(SYNC, headers={"Origin": ORIGIN, "X-CSRF-Token": "x"})
+    assert response.status_code == 401
+    assert lab == []
+
+
+def test_explicit_wrong_write_key_is_not_replaced_by_session(anon_client, lab):
+    token = _login(anon_client).json["csrf_token"]
+    response = anon_client.post(SYNC, headers={"Origin": ORIGIN, "X-CSRF-Token": token,
+                                               "X-Hub-Write-Key": "wrong"})
+    assert response.status_code == 401
+    assert lab == []
+
+
+def test_other_blueprints_do_not_get_the_session_key(anon_client):
+    _login(anon_client)
+    response = anon_client.post("/api/campaign/missing/edit", json={}, headers={"Origin": ORIGIN})
+    assert response.status_code == 401

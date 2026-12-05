@@ -193,6 +193,7 @@ def _service_key_presented() -> bool:
     key = configured_key()
     supplied = request.headers.get(WRITE_KEY_HEADER)
     return (len(key) >= MIN_KEY_LENGTH and supplied is not None and not getattr(g, "hub_staff_email", None)
+            and not getattr(g, "hub_operator_delegated", False)
             and hmac.compare_digest(supplied.encode(), key.encode()))
 
 
