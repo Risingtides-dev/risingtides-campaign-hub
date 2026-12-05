@@ -12,27 +12,73 @@ import hashlib
 import hmac
 import ipaddress
 import os
+import secrets
 import time
 from urllib.parse import urlencode
 
 import requests
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, jsonify, request, session
 from sqlalchemy import func, select, text
 
 from campaign_manager import db
 from campaign_manager.models import SoundOperatorLoginState
 
-from campaign_manager.utils.hub_auth import guard_mutating_methods
+from campaign_manager.utils.hub_auth import MIN_KEY_LENGTH, SAFE_METHODS, configured_key, presented_key_valid
 
 sound_assignments_bp = Blueprint("sound_assignments", __name__, url_prefix="/api/sound-assignments")
-sound_assignments_bp.before_request(guard_mutating_methods)
 
 _MAX_OPERATOR_LOGIN_SOURCES = 10_000
 _OPERATOR_SOURCE_INSERT_LOCK = 0x6F70657261746F72
+_OPERATOR_ENDPOINTS = {"sound_assignments.login", "sound_assignments.operator_session", "sound_assignments.logout"}
 
 
 def _operator_password() -> str:
     return (os.environ.get("SOUND_ASSIGNMENTS_OPERATOR_PASSWORD") or "").strip()
+
+
+def _same_origin() -> bool:
+    origin = request.headers.get("Origin")
+    if origin is None:
+        return request.headers.get("Sec-Fetch-Site") == "same-origin"
+    scheme = "https" if current_app.config.get("IS_RAILWAY") else request.scheme
+    return origin == f"{scheme}://{request.host}"
+
+
+@sound_assignments_bp.before_request
+def require_operator_or_service_key():
+    key = configured_key()
+    if len(key) < MIN_KEY_LENGTH:
+        return jsonify(error="Hub write key is not configured.", code="hub_write_unconfigured"), 503
+    if request.endpoint not in _OPERATOR_ENDPOINTS and presented_key_valid(key):
+        return None
+
+    password = _operator_password()
+    if (
+        len(password) < 32 or hmac.compare_digest(password.encode(), key.encode())
+        or (not current_app.testing and not os.environ.get("SECRET_KEY", "").strip())
+        or not (current_app.config.get("CONTENT_LAB_HUB_API_KEY") or "").strip()
+    ):
+        return jsonify(error="Sound Assignments operator access is not configured."), 503
+
+    if request.endpoint == "sound_assignments.login":
+        if request.method == "POST" and not _same_origin():
+            return jsonify(error="Cross-origin request refused."), 403
+        return None
+
+    csrf = session.get("sound_csrf")
+    if not session.get("sound_operator") or not isinstance(csrf, str) or not csrf:
+        return jsonify(authenticated=False, error="Operator login required."), 401
+    if request.method not in SAFE_METHODS and (
+        not _same_origin()
+        or not hmac.compare_digest(request.headers.get("X-CSRF-Token", "").encode(), csrf.encode())
+    ):
+        return jsonify(error="CSRF validation failed."), 403
+
+
+@sound_assignments_bp.after_request
+def prevent_proxy_caching(response):
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def _operator_source_key() -> str | None:
@@ -77,6 +123,9 @@ def _check_operator_login(password: str) -> str:
         return "unavailable"
     now = int(time.time())
     try:
+        password_matches = hmac.compare_digest(
+            password.encode("utf-8", "surrogatepass"), _operator_password().encode()
+        )
         with db._SessionLocal.begin() as transaction:
             state = transaction.get(SoundOperatorLoginState, source_key, with_for_update=True)
             if state is None:
@@ -91,7 +140,7 @@ def _check_operator_login(password: str) -> str:
                         return "limited"
                 state = transaction.get(SoundOperatorLoginState, source_key, with_for_update=True)
                 if state is None:
-                    if hmac.compare_digest(password, _operator_password()):
+                    if password_matches:
                         return "ok"
                     if db._engine.dialect.name == "postgresql":
                         locked = transaction.scalar(text(
@@ -111,7 +160,7 @@ def _check_operator_login(password: str) -> str:
             if now - state.window_started_at >= 300:
                 state.window_started_at = now
                 state.failed_count = 0
-            if hmac.compare_digest(password, _operator_password()):
+            if password_matches:
                 state.failed_count = 0
                 state.locked_until = 0
                 return "ok"
@@ -155,6 +204,37 @@ def prune_sound_operator_login_state(*, now: int | None = None, max_seconds: flo
         if count < 500:
             break
     return removed
+
+
+@sound_assignments_bp.post("/login")
+def login():
+    body = request.get_json(silent=True)
+    password = body.get("password") if isinstance(body, dict) else None
+    result = _check_operator_login(password if isinstance(password, str) else "")
+    if result == "unavailable":
+        return jsonify(error="Operator login unavailable."), 503
+    if result == "limited":
+        return jsonify(error="Operator login temporarily limited."), 429
+    if result != "ok":
+        return jsonify(error="Invalid operator credentials."), 401
+
+    session.clear()
+    session.permanent = True
+    session["sound_operator"] = True
+    csrf = secrets.token_urlsafe(32)
+    session["sound_csrf"] = csrf
+    return jsonify(authenticated=True, csrf_token=csrf)
+
+
+@sound_assignments_bp.get("/session")
+def operator_session():
+    return jsonify(authenticated=True, csrf_token=session["sound_csrf"])
+
+
+@sound_assignments_bp.post("/logout")
+def logout():
+    session.clear()
+    return jsonify(authenticated=False)
 
 
 def _lab_url(path: str, query: dict | None = None) -> str:

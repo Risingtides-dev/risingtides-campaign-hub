@@ -2,6 +2,7 @@
 import logging
 import os
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 from flask import Flask, send_from_directory
@@ -115,6 +116,12 @@ def create_app(config=None):
     app.config.from_object(Config)
     if config:
         app.config.update(config)
+    app.config.update(
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Strict",
+        SESSION_COOKIE_SECURE=app.config["IS_RAILWAY"] or not (app.testing or app.debug),
+        PERMANENT_SESSION_LIFETIME=timedelta(minutes=30),
+    )
 
     # Initialize CORS
     CORS(app, origins=app.config["CORS_ORIGINS"])

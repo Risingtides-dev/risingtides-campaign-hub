@@ -1,15 +1,16 @@
 """Server-only Content Lab authentication; all upstream calls are test-owned."""
 from __future__ import annotations
 
-import json
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
-
 import pytest
 import requests
 
 
 KEY = "synthetic-content-lab-service-key"
+
+
+@pytest.fixture(autouse=True)
+def no_operator_configuration(monkeypatch):
+    monkeypatch.delenv("SOUND_ASSIGNMENTS_OPERATOR_PASSWORD", raising=False)
 
 
 @pytest.mark.parametrize(
@@ -61,8 +62,10 @@ def test_server_key_covers_existing_read_and_write_routes(
     })]
 
 
-def test_absent_key_preserves_legacy_options_and_ignores_browser_forgery(app, client, monkeypatch):
-    app.config.update(CONTENT_LAB_URL="https://content-lab.invalid", CONTENT_LAB_HUB_API_KEY="")
+@pytest.mark.parametrize("method,path,timeout", [("GET", "/pages", 30), ("POST", "/sync", 60)])
+def test_service_key_works_without_operator_settings(app, client, monkeypatch, method, path, timeout):
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    app.config.update(TESTING=False, CONTENT_LAB_URL="https://content-lab.invalid", CONTENT_LAB_HUB_API_KEY="")
     calls = []
 
     def upstream_request(method, url, **options):
@@ -74,8 +77,12 @@ def test_absent_key_preserves_legacy_options_and_ignores_browser_forgery(app, cl
         return response
 
     monkeypatch.setattr("campaign_manager.blueprints.sound_assignments.requests.request", upstream_request)
-    assert client.get("/api/sound-assignments/pages", headers={"X-API-Key": "browser-forgery"}).json == []
-    assert calls == [{"json": None, "timeout": 30}]
+    response = client.open("/api/sound-assignments" + path, method=method,
+                           headers={"X-API-Key": "browser-forgery"})
+    assert response.status_code == 200
+    assert response.json == []
+    assert calls == [{"json": None, "timeout": timeout}]
+    assert "Set-Cookie" not in response.headers
 
 
 def test_configured_key_is_not_reflected_from_transport_error(app, client, monkeypatch, caplog):
@@ -94,46 +101,30 @@ def test_configured_key_is_not_reflected_from_transport_error(app, client, monke
 
 @pytest.mark.parametrize("api_key,expected_requests", [(KEY, 1), ("", 2)])
 def test_redirect_cannot_forward_configured_key_to_another_origin(
-    app, client, api_key, expected_requests
+    app, client, monkeypatch, api_key, expected_requests
 ):
+    source = "https://content-lab.invalid/api/telegram/posters"
+    target = "https://other-origin.invalid/target"
     calls = []
 
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            calls.append((self.server.server_port, self.path, self.headers.get("X-API-Key")))
-            payload = json.dumps({"redirect": self.path != "/target"}).encode()
-            self.send_response(307 if self.path != "/target" else 200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            if self.path != "/target":
-                self.send_header("Location", f"http://127.0.0.1:{target.server_port}/target")
-            self.end_headers()
-            self.wfile.write(payload)
+    def send(adapter, prepared, **kwargs):
+        calls.append((prepared.url, prepared.headers.get("X-API-Key")))
+        response = requests.Response()
+        response.request = prepared
+        response.url = prepared.url
+        response.status_code = 307 if prepared.url == source else 200
+        response.headers["Content-Type"] = "application/json"
+        response._content = b"{}"
+        if prepared.url == source:
+            response.headers["Location"] = target
+        return response
 
-        def log_message(self, *args):
-            pass
-
-    source = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    target = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threads = [Thread(target=server.serve_forever, daemon=True) for server in (source, target)]
-    for thread in threads:
-        thread.start()
-    try:
-        app.config.update(
-            CONTENT_LAB_URL=f"http://127.0.0.1:{source.server_port}",
-            CONTENT_LAB_HUB_API_KEY=api_key,
-        )
-        response = client.get("/api/sound-assignments/posters")
-        assert response.status_code == (307 if api_key else 200)
-        assert len(calls) == expected_requests
-        assert calls[0] == (source.server_port, "/api/telegram/posters", api_key or None)
-        if api_key:
-            assert not any(port == target.server_port for port, _, _ in calls)
-        else:
-            assert calls[1] == (target.server_port, "/target", None)
-    finally:
-        for server in (source, target):
-            server.shutdown()
-            server.server_close()
-        for thread in threads:
-            thread.join(timeout=2)
+    # Stub transport while preserving requests' redirect handling.
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    app.config.update(CONTENT_LAB_URL="https://content-lab.invalid", CONTENT_LAB_HUB_API_KEY=api_key)
+    response = client.get("/api/sound-assignments/posters")
+    assert response.status_code == (307 if api_key else 200)
+    assert len(calls) == expected_requests
+    assert calls[0] == (source, api_key or None)
+    if not api_key:
+        assert calls[1] == (target, None)

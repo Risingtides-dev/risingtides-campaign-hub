@@ -191,10 +191,6 @@ class TestMissingHeader:
         r = anon_client.patch("/api/library/creators/testuser", json={"slow": True})
         _assert_refused(r, expected_status=401)
 
-    def test_sound_assignments_write(self, anon_client):
-        r = anon_client.post("/api/sound-assignments/sync")
-        _assert_refused(r, expected_status=401)
-
     def test_outreach_add(self, anon_client):
         r = anon_client.post("/api/campaign/test-slug/outreach/add", json={})
         _assert_refused(r, expected_status=401)
@@ -228,9 +224,3 @@ class TestSafeMethodsUnguarded:
         r = anon_client.get("/api/network")
         assert r.status_code != 401
         assert r.status_code != 503
-
-    def test_sound_assignments_get(self, anon_client):
-        # GET /api/sound-assignments/status proxies to the lab; in tests
-        # the lab is not configured — we just verify the guard doesn't fire.
-        r = anon_client.get("/api/sound-assignments/status")
-        assert r.status_code not in (401, 503)
