@@ -351,17 +351,60 @@ def test_a_campaign_without_a_crm_page_keeps_its_captions_here_only(db, client, 
     patched.assert_not_called()
 
 
-def test_the_write_back_checks_its_key_when_one_is_set(db, client, monkeypatch):
-    monkeypatch.setenv('HUB_WRITE_KEY', 'shared-secret-of-at-least-32-characters')
-    db.save_campaign('manual', {'title': 'Manual'})
-    assert _put(client, 'manual', {'internal_captions': 'x', 'expected': None}).status_code == 401
-    assert _put(client, 'manual', {'internal_captions': 'x', 'expected': None},
-                {'X-Hub-Write-Key': 'wrong'}).status_code == 401
-    assert _put(client, 'manual', {'internal_captions': 'x', 'expected': None},
-                {'X-Hub-Write-Key': 'shared-secret-of-at-least-32-characters'}).status_code == 200
-    monkeypatch.delenv('HUB_WRITE_KEY')
-    unconfigured = _put(client, 'manual', {'internal_captions': 'y', 'expected': 'x'})
-    assert (unconfigured.status_code, unconfigured.get_json()['code']) == (503, 'hub_write_unconfigured')
+def _seed_guarded(db, monkeypatch):
+    monkeypatch.setenv('NOTION_API_KEY', 'test-only')
+    db.save_campaign('active', {'title': 'Active', 'notion_page_id': 'crm-active',
+                                'internal_captions': 'old line'})
+
+
+def _assert_untouched(db, patched):
+    patched.assert_not_called()
+    assert db.get_campaign('active')['internal_captions'] == 'old line'
+
+
+def test_the_write_back_denies_missing_and_wrong_keys_before_any_write(db, anon_client, monkeypatch):
+    _seed_guarded(db, monkeypatch)
+    body = {'internal_captions': 'new line', 'expected': 'old line'}
+    with patch.object(notion.requests, 'patch') as patched:
+        missing = _put(anon_client, 'active', body)
+        wrong = _put(anon_client, 'active', body, {'X-Hub-Write-Key': 'wrong'})
+        bad_body = _put(anon_client, 'active', {'internal_captions': 5})
+        unknown = _put(anon_client, 'missing', body)
+    for reply in (missing, wrong, bad_body, unknown):
+        assert (reply.status_code, reply.get_json()['code']) == (401, 'unauthorized')
+    _assert_untouched(db, patched)
+
+
+@pytest.mark.parametrize('configured', [None, '', 'short-key'])
+def test_the_write_back_fails_closed_when_the_key_is_unset_or_short(db, client, monkeypatch, configured):
+    _seed_guarded(db, monkeypatch)
+    if configured is None:
+        monkeypatch.delenv('HUB_WRITE_KEY')
+    else:
+        monkeypatch.setenv('HUB_WRITE_KEY', configured)
+    with patch.object(notion.requests, 'patch') as patched:
+        reply = _put(client, 'active', {'internal_captions': 'new line', 'expected': 'old line'},
+                     {'X-Hub-Write-Key': configured or ''})
+    assert (reply.status_code, reply.get_json()['code']) == (503, 'hub_write_unconfigured')
+    _assert_untouched(db, patched)
+
+
+def test_the_write_back_limits_repeated_wrong_keys(db, anon_client, monkeypatch):
+    _seed_guarded(db, monkeypatch)
+    body = {'internal_captions': 'new line', 'expected': 'old line'}
+    with patch.object(notion.requests, 'patch') as patched:
+        statuses = [_put(anon_client, 'active', body, {'X-Hub-Write-Key': 'wrong'}).status_code
+                    for _ in range(12)]
+    assert statuses[:10] == [401] * 10 and 429 in statuses[10:]
+    _assert_untouched(db, patched)
+
+
+def test_the_write_back_with_a_valid_key_keeps_its_conflict_and_body_rules(db, client, monkeypatch):
+    _seed_guarded(db, monkeypatch)
+    with patch.object(notion.requests, 'patch') as patched:
+        assert _put(client, 'active', {'internal_captions': 'x', 'expected': 'stale'}).status_code == 409
+        assert _put(client, 'active', {'internal_captions': 'x'}).status_code == 400
+    _assert_untouched(db, patched)
 
 
 def test_the_write_back_refuses_bad_bodies_by_name(db, client, monkeypatch):
