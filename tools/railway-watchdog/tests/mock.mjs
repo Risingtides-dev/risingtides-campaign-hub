@@ -1,6 +1,7 @@
 // Local stand-in for the Railway GraphQL API, a health URL, and the GitHub issues API.
 // Test-only: driven by tests/smoke.sh. Usage: node tests/mock.mjs <port>
 //   POST /__set     merge JSON into the fake world (services, billing, billingFail, failIds, health, failRailway)
+//                   Omit billing.over to simulate an incomplete spending-cap response.
 //   GET  /__log     {calls: [...railway mutations...], issues: [...], comments: [...], authFails}
 import http from "node:http";
 

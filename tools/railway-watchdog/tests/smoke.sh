@@ -175,15 +175,22 @@ expect "healthy tick skips billing query"  "$(L | jq '.billingReads')" "$reads"
 expect "healthy tick opens no alert"       "$(L | jq '.issues|length')" "$issues"
 set_ '{"services":{"pg":{"latest":null,"active":[]}}}'
 saved_tries=$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null | jq -c '.tries')
-tick; tick
+tick
+expect "first billing failure counted"     "$(kv_state | jq '.billing_failures')" 1
+set_ '{"billingFail":false,"billing":{"usage":20,"hard":200}}'
+tick
+expect "incomplete billing counted too"    "$(kv_state | jq '.billing_failures')" 2
 expect "no alert before the third failure" "$(L | jq '.issues|length')" "$issues"
-tick; tick
+tick
+expect "third billing failure counted"     "$(kv_state | jq '.billing_failures')" 3
+tick
+expect "fourth billing failure counted"    "$(kv_state | jq '.billing_failures')" 4
 expect "no mutations on billing failure"   "$(calls_since "$n")" '[]'
 expect "no tries spent on billing failure" "$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null | jq -c '.tries')" "$saved_tries"
 expect "one billing issue"                 "$(L | jq '.issues|length')" "$((issues + 1))"
 expect "no duplicate billing alert"        "$(L | jq '.comments|length')" "$c"
 L | jq -r '.issues[-1].body' | grep -q 'could not verify the Railway spending cap' && ok "billing alert text" || bad "billing alert text"
-set_ '{"billingFail":false}'
+set_ '{"billingFail":false,"billing":{"over":false,"usage":20,"hard":200}}'
 tick
 expect "clear billing allows recovery"     "$(calls_since "$n")" '[["deploy","pg"]]'
 expect "billing streak reset"              "$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null | jq '.billing_failures')" 0

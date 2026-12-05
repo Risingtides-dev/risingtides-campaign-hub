@@ -18,7 +18,8 @@ anything inside Railway is stopped along with everything else.
    - **Spending cap first.** Recovery requires Railway to explicitly report no cap or a cap
      the workspace is under. A confirmed cap breach blocks recovery and opens one alert
      with the available numbers (used $X of a $Y limit). Failed or incomplete billing reads
-     also block recovery without spending any retry attempts. The watchdog queues one
+     (including a missing cap field) also block recovery without spending any retry attempts.
+     The watchdog queues one
      alert at the third consecutive recovery check with unreadable billing. A readable
      result or a check that needs no recovery resets the streak. A clear reading lets
      recovery resume within the usual retry limits.
@@ -65,8 +66,9 @@ wrangler secret put GITHUB_TOKEN               # optional: the token fleet-deadm
 
 `RAILWAY_TOKEN` must be a **workspace token** for risingtides-dev or a workspace member's
 account token (Railway: Account settings, Tokens). It must be able to list watched services,
-read the workspace's billing status, and perform recovery mutations. A project token cannot
-see other projects. Verify billing access with the chosen token before enablement. Keep the
+read the workspace's billing status, and perform recovery mutations. If billing is unreadable,
+recovery stays on hold and alerts after three consecutive recovery checks. A project token
+cannot see other projects. Verify billing access with the chosen token before enablement. Keep the
 watchdog off until authorized. Eric must approve the source merge and resulting Campaign Hub
 redeployment. Token provisioning, watchdog deployment, and enablement each require separate
 authorization.
@@ -86,8 +88,8 @@ closed), so a KV outage cannot turn recovery on during maintenance.
 
 A paused tick only reads Railway's inventory. It runs no health checks or billing calls and
 takes no recovery action, and it keeps saved tries, health counters, restore state and the
-read-failure streak as they were. A failed inventory read changes nothing. An open incident is
-closed (the usual "running again" note) only when the configured inventory shows every watched
+inventory and billing failure streaks as they were. A failed inventory read changes nothing.
+An open incident is closed (the usual "running again" note) only when the inventory shows every watched
 service up; a missing watched environment is not enough evidence. Alerts already queued still
 go out. Checks resume on their own once the key reads as missing or blank.
 

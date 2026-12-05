@@ -312,14 +312,26 @@ pub struct Billing {
     pub hard_limit: Option<f64>,
 }
 
+/// What the watchdog learned when it checked the spending cap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BillingRead {
+    /// No billing query was needed this tick.
+    Skipped,
+    /// Railway explicitly reported the cap status.
+    Known(Billing),
+    /// The query failed or the answer was incomplete.
+    Unknown,
+}
+
 #[cfg(test)]
-const CLEAR_BILLING: Option<Billing> = Some(Billing {
+const CLEAR_BILLING: BillingRead = BillingRead::Known(Billing {
     over_limit: false,
     usage: Some(12.5),
     hard_limit: Some(100.0),
 });
 
 /// Read `workspace { customer { currentUsage usageLimit { hardLimit isOverLimit } } }`.
+/// An absent or incomplete answer is unknown, not evidence of an uncapped workspace.
 pub fn parse_billing(data: &Value) -> Option<Billing> {
     let c = data.get("workspace")?.get("customer")?;
     let lim = c.get("usageLimit")?;
@@ -380,7 +392,7 @@ pub struct State {
     #[serde(default, alias = "read_failures")]
     pub read_fail_streak: u32,
     /// Recovery ticks in a row on which Railway's spending cap could not be read.
-    #[serde(default)]
+    #[serde(default, alias = "billing_unknown_streak")]
     pub billing_failures: u32,
 }
 
@@ -512,8 +524,8 @@ pub struct Inputs<'a> {
     /// Service key -> did its health URL answer 2xx this tick. Only services that are up
     /// and have a URL are checked.
     pub health: &'a BTreeMap<String, bool>,
-    /// None when Railway would not say (e.g. the token cannot read billing).
-    pub billing: Option<Billing>,
+    /// Skipped for a healthy tick; unknown if the spending cap cannot be verified.
+    pub billing: BillingRead,
 }
 
 /// Is anything wrong enough that the glue should spend an API call on the spending cap?
@@ -593,7 +605,7 @@ pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>)
         return (st, vec![]);
     }
 
-    let Some(billing) = inp.billing else {
+    let BillingRead::Known(billing) = inp.billing else {
         st.billing_failures = st.billing_failures.saturating_add(1);
         if st.billing_failures == BILLING_FAILURE_ALERT_AT {
             st.report(
@@ -601,7 +613,8 @@ pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>)
                 format!(
                     "The watchdog could not verify the Railway spending cap for \
                      {BILLING_FAILURE_ALERT_AT} consecutive recovery checks. Automatic recovery \
-                     is paused until Railway confirms the workspace can spend. Check the Railway \
+                     is paused until Railway confirms the workspace can spend. The watchdog is not \
+                     restarting services while billing is unknown. Check the Railway \
                      token's access to workspace billing and the Railway API status."
                 ),
             );
@@ -920,7 +933,7 @@ mod tests {
         now: i64,
         svcs: &[Svc],
         health: &[(&str, bool)],
-        billing: Option<Billing>,
+        billing: BillingRead,
         st: State,
     ) -> (State, Vec<Action>) {
         let h: BTreeMap<String, bool> = health
@@ -988,7 +1001,7 @@ mod tests {
             T0,
             &[up("Postgres", true), up("app", false)],
             &[("app", true)],
-            None,
+            BillingRead::Skipped,
             State::default(),
         );
         assert!(a.is_empty());
@@ -1080,7 +1093,7 @@ mod tests {
             up("app", false),
             up("Backup CRON", false),
         ];
-        let (st, a) = run(T0 + 300, &s3, &[], CLEAR_BILLING, st);
+        let (st, a) = run(T0 + 300, &s3, &[], BillingRead::Skipped, st);
         assert!(a.is_empty());
         assert!(st.incident.is_none());
         let last = st.outbox.last().unwrap();
@@ -1137,9 +1150,9 @@ mod tests {
             hard_limit: Some(100.0),
         };
         let s = [down("Postgres", true), down("app", false)];
-        let (st, _) = run(T0 - 60, &s, &[], None, State::default());
+        let (st, _) = run(T0 - 60, &s, &[], BillingRead::Unknown, State::default());
         assert_eq!(st.billing_failures, 1);
-        let (st, a) = run(T0, &s, &[], Some(b), st);
+        let (st, a) = run(T0, &s, &[], BillingRead::Known(b), st);
         assert!(a.is_empty());
         assert_eq!(st.billing_failures, 0);
         assert_eq!(st.outbox.len(), 1);
@@ -1151,7 +1164,7 @@ mod tests {
             st.outbox[0].text
         );
         assert!(st.tries.is_empty(), "no tries spent while capped");
-        let (st, a) = run(T0 + 60, &s, &[], Some(b), st);
+        let (st, a) = run(T0 + 60, &s, &[], BillingRead::Known(b), st);
         assert!(a.is_empty());
         assert_eq!(st.outbox.len(), 1, "cap is paged once");
         // Cap raised: it brings things back without waiting.
@@ -1159,7 +1172,7 @@ mod tests {
             over_limit: false,
             ..b
         };
-        let (_, a) = run(T0 + 120, &s, &[], Some(ok), st);
+        let (_, a) = run(T0 + 120, &s, &[], BillingRead::Known(ok), st);
         assert_eq!(names(&a), ["revive:Postgres:restore"]);
     }
 
@@ -1171,7 +1184,13 @@ mod tests {
         st.health_fails
             .insert("env1/lab".into(), DEFAULT_HEALTH_FAILS - 1);
         for tick in 1..=5 {
-            let (next, actions) = run(T0 + i64::from(tick), &services, &health, None, st);
+            let (next, actions) = run(
+                T0 + i64::from(tick),
+                &services,
+                &health,
+                BillingRead::Unknown,
+                st,
+            );
             st = next;
             assert!(actions.is_empty());
             assert!(st.tries.is_empty());
@@ -1183,9 +1202,16 @@ mod tests {
         assert!(st.outbox[0]
             .text
             .contains("could not verify the Railway spending cap"));
+        assert!(st.outbox[0].text.contains("not restarting"));
 
         let no_limit = parse_billing(&json!({"workspace": {"customer": {"usageLimit": null}}}));
-        let (mut st, actions) = run(T0 + 60, &services, &health, no_limit, st);
+        let (mut st, actions) = run(
+            T0 + 60,
+            &services,
+            &health,
+            BillingRead::Known(no_limit.unwrap()),
+            st,
+        );
         assert_eq!(names(&actions), ["revive:app:restore", "restart:lab"]);
         assert_eq!(st.tries["env1/app"], [T0 + 60]);
         assert_eq!(st.tries["env1/lab"], [T0 + 60]);
@@ -1193,23 +1219,85 @@ mod tests {
 
         let notes = st.outbox.len();
         for tick in 1..=4 {
-            st = run(T0 + 60 + i64::from(tick), &services, &health, None, st).0;
+            st = run(
+                T0 + 60 + i64::from(tick),
+                &services,
+                &health,
+                BillingRead::Unknown,
+                st,
+            )
+            .0;
             assert_eq!(st.outbox.len(), notes + usize::from(tick >= 3));
         }
         assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Comment);
     }
 
     #[test]
+    fn skipped_billing_cannot_authorize_recovery() {
+        let (st, actions) = run(
+            T0,
+            &[down("app", false)],
+            &[],
+            BillingRead::Skipped,
+            State::default(),
+        );
+        assert!(actions.is_empty());
+        assert!(st.tries.is_empty());
+        assert_eq!(st.billing_failures, 1);
+    }
+
+    #[test]
+    fn billing_streak_resets_after_healthy_tick_and_alerts_again() {
+        let services = [down("app", false)];
+        let mut st = State::default();
+        for i in 0..2 {
+            st = run(T0 + i, &services, &[], BillingRead::Unknown, st).0;
+        }
+        let (mut st, actions) = run(T0 + 60, &[up("app", false)], &[], BillingRead::Skipped, st);
+        assert!(actions.is_empty());
+        assert_eq!(st.billing_failures, 0);
+        for i in 1..=3 {
+            st = run(T0 + 60 + i, &services, &[], BillingRead::Unknown, st).0;
+            assert_eq!(st.outbox.len(), usize::from(i == 3));
+        }
+        assert_eq!(st.billing_failures, 3);
+    }
+
+    #[test]
     fn ticks_without_recovery_need_reset_billing_streak_quietly() {
-        let (st, _) = run(T0, &[down("app", false)], &[], None, State::default());
+        let (st, _) = run(
+            T0,
+            &[down("app", false)],
+            &[],
+            BillingRead::Unknown,
+            State::default(),
+        );
         let up_services = [up("app", false)];
-        let (st, actions) = run(T0 + 60, &up_services, &[("app", false)], None, st);
+        let (st, actions) = run(
+            T0 + 60,
+            &up_services,
+            &[("app", false)],
+            BillingRead::Unknown,
+            st,
+        );
         assert!(actions.is_empty());
         assert_eq!(st.billing_failures, 0);
         assert!(st.outbox.is_empty());
 
-        let (st, _) = run(T0 + 120, &[down("app", false)], &[], None, st);
-        let (st, actions) = run(T0 + 180, &up_services, &[("app", true)], None, st);
+        let (st, _) = run(
+            T0 + 120,
+            &[down("app", false)],
+            &[],
+            BillingRead::Unknown,
+            st,
+        );
+        let (st, actions) = run(
+            T0 + 180,
+            &up_services,
+            &[("app", true)],
+            BillingRead::Skipped,
+            st,
+        );
         assert!(actions.is_empty());
         assert_eq!(st, State::default());
     }
@@ -1230,7 +1318,7 @@ mod tests {
             .text
             .contains("health check failed 3 times in a row"));
         // Recovers: incident closes.
-        let (st, _) = run(T0 + 660, &s, &[("app", true)], CLEAR_BILLING, st);
+        let (st, _) = run(T0 + 660, &s, &[("app", true)], BillingRead::Skipped, st);
         assert!(st.incident.is_none());
         assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Close);
     }
@@ -1261,9 +1349,15 @@ mod tests {
     #[test]
     fn a_blip_that_recovers_resets_the_streak() {
         let s = [up("app", false)];
-        let (st, _) = run(T0, &s, &[("app", false)], None, State::default());
-        let (st, _) = run(T0 + 60, &s, &[("app", false)], None, st);
-        let (st, _) = run(T0 + 120, &s, &[("app", true)], None, st);
+        let (st, _) = run(
+            T0,
+            &s,
+            &[("app", false)],
+            BillingRead::Unknown,
+            State::default(),
+        );
+        let (st, _) = run(T0 + 60, &s, &[("app", false)], BillingRead::Unknown, st);
+        let (st, _) = run(T0 + 120, &s, &[("app", true)], BillingRead::Skipped, st);
         assert_eq!(st, State::default());
     }
 
@@ -1511,7 +1605,11 @@ mod tests {
         assert_eq!(
             parse_billing(&json!({"workspace": {"customer": {"currentUsage": 12.5,
                 "usageLimit": {"hardLimit": 100, "isOverLimit": false}}}})),
-            CLEAR_BILLING
+            Some(Billing {
+                over_limit: false,
+                usage: Some(12.5),
+                hard_limit: Some(100.0),
+            })
         );
     }
 
@@ -1618,6 +1716,7 @@ mod tests {
         let (mut saved, _) = run(T0, &svcs, &[], CLEAR_BILLING, State::default());
         saved.health_fails.insert("env1/db".into(), 2);
         saved.read_fail_streak = 3;
+        saved.billing_failures = 2;
         let after = paused_tick(T0 + 700, &svcs, false, saved.clone());
         assert_eq!(after, saved);
         // The same stopped services, once resumed, are still within their saved budget.
@@ -1697,7 +1796,13 @@ mod tests {
         }
         assert_eq!(st.outbox[0].kind, MsgKind::Open);
         assert!(st.incident.is_some());
-        let (st, a) = run(T0 + 60, &[up("db", true), up("app", false)], &[], None, st);
+        let (st, a) = run(
+            T0 + 60,
+            &[up("db", true), up("app", false)],
+            &[],
+            BillingRead::Skipped,
+            st,
+        );
         assert!(a.is_empty());
         assert_eq!(st.read_fail_streak, 0);
         assert!(st.incident.is_none());
@@ -1711,6 +1816,13 @@ mod tests {
             st.outbox.iter().filter(|m| m.kind == MsgKind::Open).count(),
             2
         );
+    }
+
+    #[test]
+    fn billing_streak_accepts_alternate_saved_field_name() {
+        let st: State = serde_json::from_value(json!({"billing_unknown_streak": 2})).unwrap();
+        assert_eq!(st.billing_failures, 2);
+        assert_eq!(serde_json::to_value(st).unwrap()["billing_failures"], 2);
     }
 
     #[test]

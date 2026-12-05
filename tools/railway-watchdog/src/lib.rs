@@ -12,7 +12,7 @@ pub mod core;
 
 #[cfg(target_arch = "wasm32")]
 mod worker_glue {
-    use crate::core::{self, Action, Billing, Inputs, Lease, Msg, MsgKind, State};
+    use crate::core::{self, Action, BillingRead, Inputs, Lease, Msg, MsgKind, State};
     use futures_util::future::{select, Either};
     use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
@@ -262,7 +262,7 @@ mod worker_glue {
         let billing = if core::needs_attention(&services, &health) {
             rw.billing(&ws).await
         } else {
-            None
+            BillingRead::Skipped
         };
         let limits = core::parse_limits(|k| var(env, k));
         core::decide(
@@ -381,19 +381,23 @@ mod worker_glue {
             Ok(v.get("data").cloned().unwrap_or(Value::Null))
         }
 
-        async fn billing(&self, ws: &str) -> Option<Billing> {
+        async fn billing(&self, ws: &str) -> BillingRead {
             let q = format!(
                 r#"{{ workspace(workspaceId: "{ws}") {{ customer {{ currentUsage usageLimit {{ hardLimit isOverLimit }} }} }} }}"#
             );
             let Ok(data) = self.query(&q).await else {
-                console_warn!("watchdog: spending cap query failed");
-                return None;
+                console_warn!("watchdog: spending cap query failed; holding recovery");
+                return BillingRead::Unknown;
             };
-            let billing = core::parse_billing(&data);
-            if billing.is_none() {
-                console_warn!("watchdog: spending cap response was incomplete");
+            match core::parse_billing(&data) {
+                Some(billing) => BillingRead::Known(billing),
+                None => {
+                    console_warn!(
+                        "watchdog: spending cap response was incomplete; holding recovery"
+                    );
+                    BillingRead::Unknown
+                }
             }
-            billing
         }
 
         async fn last_ran(&self, env_id: &str, service_id: &str) -> Option<String> {
