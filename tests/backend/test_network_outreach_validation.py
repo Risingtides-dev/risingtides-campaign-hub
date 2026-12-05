@@ -17,9 +17,9 @@ def _outreach_rows(db):
         return session.query(OutreachMessage).count()
 
 
-BAD_RATES = [-1, -0.01, True, False, "10", "abc", None, [], {}, float("inf"), float("nan"), 1e999]
-BAD_POSTS = [0, -1, 1.5, 2.0, True, False, "2", "x", None, [], {}, float("inf"), float("nan")]
-BAD_HANDLES = ["", "   ", "@", " @ ", None, 5, [], {}, True]
+BAD_RATES = [-1, -0.01, True, False, "10", "abc", None, [], {}, float("inf"), float("nan"), 1e999, 10.005, 0.001]
+BAD_POSTS = [0, -1, 1.5, 2147483648, 2.5, True, False, "2", "x", None, [], {}, float("inf"), float("nan")]
+BAD_HANDLES = ["", "   ", "@", " @ ", None, 5, [], {}, True, "a" * 256]
 
 
 @pytest.mark.parametrize("rate", BAD_RATES)
