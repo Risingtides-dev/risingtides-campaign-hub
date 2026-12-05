@@ -8,15 +8,120 @@ Single-origin frontend → no CORS, no exposing the lab URL in the bundle.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
+import ipaddress
+import os
+import time
 from urllib.parse import urlencode
 
 import requests
 from flask import Blueprint, current_app, jsonify, request
+from sqlalchemy import func, select, text
+
+from campaign_manager import db
+from campaign_manager.models import SoundOperatorLoginState
 
 from campaign_manager.utils.hub_auth import guard_mutating_methods
 
 sound_assignments_bp = Blueprint("sound_assignments", __name__, url_prefix="/api/sound-assignments")
 sound_assignments_bp.before_request(guard_mutating_methods)
+
+_MAX_OPERATOR_LOGIN_SOURCES = 10_000
+_OPERATOR_SOURCE_INSERT_LOCK = 0x6F70657261746F72
+
+
+def _operator_password() -> str:
+    return (os.environ.get("SOUND_ASSIGNMENTS_OPERATOR_PASSWORD") or "").strip()
+
+
+def _operator_source_key() -> str | None:
+    """Use only the socket peer or a forwarded chain from a verified edge."""
+    try:
+        peer = ipaddress.ip_address(request.remote_addr or "")
+        if current_app.config.get("TESTING"):
+            client = peer
+        else:
+            configured = (os.environ.get("SOUND_OPERATOR_TRUSTED_PROXY_CIDRS") or "").strip()
+            if not configured:
+                return None
+            trusted = [ipaddress.ip_network(value.strip(), strict=False)
+                       for value in configured.split(",") if value.strip()]
+            if not trusted or not any(peer in network for network in trusted):
+                return None
+            chain = [ipaddress.ip_address(value.strip())
+                     for value in request.headers.get("X-Forwarded-For", "").split(",") if value.strip()]
+            if not chain or len(chain) > 16:
+                return None
+            client = next((address for address in reversed(chain)
+                           if not any(address in network for network in trusted)), None)
+            if client is None:
+                return None
+        secret = current_app.secret_key
+        if not isinstance(secret, str) or not secret.strip():
+            return None
+        return hmac.new(secret.encode(), client.packed, hashlib.sha256).hexdigest()
+    except ValueError:
+        return None
+
+
+def _check_operator_login(password: str) -> str:
+    """Serialize attempts in PostgreSQL so all workers share one bounded lockout."""
+    if db._SessionLocal is None or (
+        getattr(getattr(db._engine, "dialect", None), "name", "") != "postgresql"
+        and not current_app.config.get("TESTING")
+    ):
+        return "unavailable"
+    source_key = _operator_source_key()
+    if source_key is None:
+        return "unavailable"
+    now = int(time.time())
+    try:
+        with db._SessionLocal.begin() as transaction:
+            state = transaction.get(SoundOperatorLoginState, source_key, with_for_update=True)
+            if state is None:
+                if db._engine.dialect.name == "postgresql":
+                    source_lock = int(source_key[:16], 16) & ((1 << 63) - 1)
+                    if source_lock == _OPERATOR_SOURCE_INSERT_LOCK:
+                        source_lock ^= 1
+                    locked = transaction.scalar(text(
+                        "SELECT pg_try_advisory_xact_lock(:source)"
+                    ), {"source": source_lock})
+                    if not locked:
+                        return "limited"
+                state = transaction.get(SoundOperatorLoginState, source_key, with_for_update=True)
+                if state is None:
+                    if hmac.compare_digest(password, _operator_password()):
+                        return "ok"
+                    if db._engine.dialect.name == "postgresql":
+                        locked = transaction.scalar(text(
+                            "SELECT pg_try_advisory_xact_lock(:key)"
+                        ), {"key": _OPERATOR_SOURCE_INSERT_LOCK})
+                        if not locked:
+                            return "limited"
+                    count = transaction.scalar(select(func.count()).select_from(SoundOperatorLoginState))
+                    if count >= _MAX_OPERATOR_LOGIN_SOURCES:
+                        return "limited"
+                    state = SoundOperatorLoginState(source_key=source_key, window_started_at=now,
+                                                    failed_count=0, locked_until=0)
+                    transaction.add(state)
+                    transaction.flush()
+            if state.locked_until > now:
+                return "limited"
+            if now - state.window_started_at >= 300:
+                state.window_started_at = now
+                state.failed_count = 0
+            if hmac.compare_digest(password, _operator_password()):
+                state.failed_count = 0
+                state.locked_until = 0
+                return "ok"
+            state.failed_count += 1
+            if state.failed_count >= 10:
+                state.locked_until = now + 300
+                return "limited"
+            return "invalid"
+    except Exception:
+        return "unavailable"
 
 
 def _lab_url(path: str, query: dict | None = None) -> str:
