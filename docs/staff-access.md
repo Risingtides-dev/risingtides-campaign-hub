@@ -14,6 +14,8 @@ A sign-in sets the `rt_hub_session` cookie (signed with `SECRET_KEY`, HttpOnly, 
 
 ## Integrations
 
+For the existing staff SPA, the server supplies `HUB_WRITE_KEY` to the current request only after signed-session and same-origin checks, for the explicit endpoint/method allowlist in `hub_auth.STAFF_WRITE_OPERATIONS`. It requires a configured 32+ character key and preserves explicit caller headers and route guards. Tracker group/link updates qualify; upstream renames, manual cron, migrations and internal captions require an explicit key. The key never goes to the browser. Services and open operations must supply their own write header.
+
 Set `HUB_STAFF_SERVICE_GRANTS` to issue separate bearer credentials to integrations. Each grant contains one key and the Flask endpoint and HTTP method pairs that it can call. A GET grant also allows HEAD. Example configuration with a placeholder:
 
 ```json

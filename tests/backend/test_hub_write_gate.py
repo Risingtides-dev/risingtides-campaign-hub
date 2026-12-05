@@ -12,7 +12,9 @@ from flask import jsonify
 
 from campaign_manager import create_app
 from campaign_manager.utils import staff_access
-from campaign_manager.utils.hub_auth import _failure_limiter, write_gate_exempt
+from campaign_manager.utils.hub_auth import (
+    STAFF_WRITE_OPERATIONS, _failure_limiter, require_hub_write_key, write_gate_exempt,
+)
 
 KEY = "gate-test-hub-write-key-of-40-characters"
 HDR = {"X-Hub-Write-Key": KEY}
@@ -72,6 +74,8 @@ def test_exemption_inventory_is_exact(app):
     mutating = {endpoint for endpoint, _m, _p in _mutations(app)}
     assert {ep for ep in mutating if write_gate_exempt(ep)} == EXEMPT
     assert len(mutating - EXEMPT) >= 70
+    routes = {(method, endpoint) for endpoint, method, _path in _mutations(app)}
+    assert all((method, ep) in routes for method, endpoints in STAFF_WRITE_OPERATIONS.items() for ep in endpoints)
 
 
 @pytest.mark.parametrize("headers,status,code", [
@@ -173,14 +177,25 @@ def staff_app(db):
         "HUB_STAFF_SERVICE_GRANTS": json.dumps({
             "poster": {"key": SERVICE_KEY, "operations": ["POST inbox.inbox_add"]},
         }),
+        "HUB_STAFF_OPEN_OPERATIONS": json.dumps(["POST inbox.inbox_dismiss"]),
         "SLACK_SIGNING_SECRET": SLACK_SECRET,
     })
     _sentinels(app, keep={"staff_auth.login", "staff_auth.logout"})
+    app.view_functions["inbox.inbox_add"] = require_hub_write_key(app.view_functions["inbox.inbox_add"])
     return app
 
 
-def test_staff_sign_in_answers_before_the_gate(staff_app):
+@pytest.mark.parametrize("method,path,body", [
+    ("POST", "/api/campaign/x/edit", {"completion_status": "completed"}),
+    ("POST", "/api/campaign/x/creator/add", {}), ("POST", "/api/inbox", {}),
+    ("PATCH", "/api/library/creators/x", {}), ("POST", "/api/campaign/x/outreach/add", {}),
+    ("POST", "/api/sound-assignments/pages/x/playlist/songs", {}), ("POST", "/api/tracker-groups", {}),
+    ("PATCH", "/api/trackers/x", {"group_id": 1}),
+    ("PATCH", "/api/trackers/x", {"campaign_slug": "x"}),
+])
+def test_staff_sign_in_answers_before_the_gate(staff_app, monkeypatch, method, path, body):
     client = staff_app.test_client()
+    client.set_cookie("rt_hub_session", "forged.value", domain="campaignhub.risingtidesviral.com")
     for headers in ({}, HDR):
         anon = client.post("/api/inbox", base_url=HUB, headers={"Origin": HUB, **headers})
         assert anon.status_code == 401 and anon.headers["X-Hub-Auth"] == "sign-in"
@@ -188,13 +203,34 @@ def test_staff_sign_in_answers_before_the_gate(staff_app):
     login = client.post("/api/auth/login", base_url=HUB, headers={"Origin": HUB},
                         json={"email": "john@risingtidesent.com", "password": PASSWORD})
     assert login.status_code == 200
-    keyless = client.post("/api/inbox", base_url=HUB, headers={"Origin": HUB})
-    assert (keyless.status_code, _code(keyless)) == (401, "unauthorized")
-    cross = client.post("/api/inbox", base_url=HUB, headers={"Origin": "https://evil.test", **HDR})
-    assert cross.status_code == 403
+    keyless = client.open(path, method=method, base_url=HUB, headers={"Origin": HUB}, json=body)
+    assert keyless.status_code == 200 and "sentinel" in keyless.json
+    assert KEY not in keyless.get_data(as_text=True) and KEY not in str(keyless.headers)
+    for headers in ({}, {"Origin": "https://evil.test"}, {"Origin": HUB, "Sec-Fetch-Site": "cross-site"}):
+        assert client.post("/api/inbox", base_url=HUB, headers={**headers, **HDR}).status_code == 403
+    for supplied in ("", "wrong", KEY[:-1] + "\u00e9"):
+        wrong = client.post("/api/inbox", base_url=HUB, headers={"Origin": HUB, "X-Hub-Write-Key": supplied})
+        assert (wrong.status_code, _code(wrong)) == (401, "unauthorized")
     assert client.post("/api/inbox", base_url=HUB, headers={"Origin": HUB, **HDR}).json == {
         "sentinel": "inbox.inbox_add"}
+    for configured in ("", "short-key"):
+        monkeypatch.setenv("HUB_WRITE_KEY", configured)
+        unavailable = client.post("/api/inbox", base_url=HUB, headers={"Origin": HUB})
+        assert (unavailable.status_code, _code(unavailable)) == (503, "hub_write_unconfigured")
     assert client.post("/api/auth/logout", base_url=HUB).status_code == 200
+
+
+def test_staff_browser_forwarding_excludes_server_operations(staff_app):
+    client = staff_app.test_client()
+    assert client.post("/api/auth/login", base_url=HUB, headers={"Origin": HUB},
+                       json={"email": "john@risingtidesent.com", "password": PASSWORD}).status_code == 200
+    for method, path, body in (
+        ("POST", "/api/cron/trigger", {}), ("POST", "/api/migrate/campaign-full", {}),
+        ("PUT", "/api/campaign/x/internal-captions", {}), ("POST", "/api/trackers/sync-status", {}),
+        *(("PATCH", "/api/trackers/x", value) for value in ({"name": "new"}, {"name": "new", "group_id": 1}, {}, [], {"unknown": 1})),
+    ):
+        response = client.open(path, method=method, base_url=HUB, headers={"Origin": HUB}, json=body)
+        assert (response.status_code, _code(response)) == (401, "unauthorized"), (path, body)
 
 
 def test_service_grants_still_need_the_key_and_stay_scoped(staff_app):
@@ -205,3 +241,5 @@ def test_service_grants_still_need_the_key_and_stay_scoped(staff_app):
     assert client.post("/api/inbox", base_url=HUB, headers={**bearer, **HDR}).status_code == 200
     ungranted = client.post("/api/internal/creators", base_url=HUB, headers={**bearer, **HDR})
     assert ungranted.status_code == 401 and ungranted.headers["X-Hub-Auth"] == "sign-in"
+    opened = client.post("/api/inbox/x/dismiss", base_url=HUB)
+    assert (opened.status_code, _code(opened)) == (401, "unauthorized")
