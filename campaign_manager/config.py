@@ -44,6 +44,9 @@ class Config:
     # Anthropic Claude API (for Slack message parsing)
     ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 
+    # ManyChat provider credential (server-side only)
+    MANYCHAT_API_KEY = os.environ.get("MANYCHAT_API_KEY", "")
+
     # Apify (TikTok scraping via clockworks/tiktok-scraper)
     APIFY_API_TOKEN = os.environ.get("APIFY_API_TOKEN", "")
 
