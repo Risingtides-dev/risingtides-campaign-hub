@@ -139,6 +139,27 @@ def test_false_settlement_is_not_reported_sent(db, client, delivery):
     assert row["status"] == "sending" and not row["sent_at"]
 
 
+def test_mixed_batch_eligible_and_ineligible(db, client, delivery):
+    """One creator with a valid subscriber is sent; one without is skipped."""
+    from campaign_manager.models import NetworkCreator
+    with db.get_session() as session:
+        session.add(NetworkCreator(username="bob"))
+        session.commit()
+    db.add_outreach_messages(delivery, [{"username": "bob", "rate": 50, "posts": 1}])
+
+    provider = Mock(status_code=200)
+    provider.json.return_value = {"status": "success"}
+    with patch("requests.post", return_value=provider) as post:
+        resp = client.post(SEND_URL, json=SEND_PAYLOAD)
+    body = resp.get_json()
+    assert body["sent"] == ["alice"]
+    assert body["errors"] == [{"username": "bob", "error": "No ManyChat subscriber ID"}]
+    assert body["ok"] is True
+    post.assert_called_once()
+    assert db.get_outreach_message(delivery, "alice")["status"] == "sent"
+    assert db.get_outreach_message(delivery, "bob")["status"] == "draft"
+
+
 def test_send_requires_write_key(db, anon_client, delivery):
     with patch("requests.post") as post:
         assert anon_client.post(SEND_URL, json=SEND_PAYLOAD).status_code == 401

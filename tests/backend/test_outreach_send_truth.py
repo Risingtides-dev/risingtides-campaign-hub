@@ -98,6 +98,9 @@ def test_200_with_success_body_marks_sent(db, app):
     assert msg["sent_at"] != ""
 
 
+_RECONCILE_MSG = "Delivery outcome unknown; reconcile before retry"
+
+
 @pytest.mark.parametrize("mc_body", [
     {"status": "failed"},
     {"status": "error"},
@@ -132,6 +135,25 @@ def test_200_with_non_success_body_goes_to_unknown_with_reconcile_error(db, app,
     assert row["status"] == "unknown"
     assert not row["sent_at"]
     assert "private-provider-body" not in resp.get_data(as_text=True) + caplog.text
+
+
+def test_confirmed_provider_not_reported_sent_when_finish_returns_false(db, app):
+    slug = "false-settle"
+    campaign_id = _make_campaign(db, slug=slug)
+    _add_draft(db, campaign_id)
+    app.config["MANYCHAT_API_KEY"] = "valid-key"
+
+    from campaign_manager import db as _db
+    with patch("campaign_manager.blueprints.outreach.requests.post", return_value=_success_response()), \
+         patch.object(_db, "finish_outreach_delivery", return_value=False):
+        with app.test_client() as c:
+            c.environ_base["HTTP_X_HUB_WRITE_KEY"] = "test-hub-write-key-xxxxxxxxxxxxxxxx"
+            resp = c.post(f"/api/campaign/{slug}/outreach/send", json={"message_template": "Hi"})
+
+    body = resp.get_json()
+    assert body["ok"] is False
+    assert body["sent"] == []
+    assert body["errors"] == [{"username": "alice", "error": _RECONCILE_MSG}]
 
 
 # ── Rate formatting ───────────────────────────────────────────────────
