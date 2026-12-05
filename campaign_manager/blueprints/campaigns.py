@@ -743,10 +743,9 @@ def create_campaign():
     }
 
     if _db.is_active():
-        if _db.campaign_exists(slug):
-            return jsonify({"error": f"Campaign '{slug}' already exists."}), 409
         result = _db.save_campaign(
-            slug, meta, expected_official_sound="" if sound_url is not None else None,
+            slug, meta,
+            expected_official_sound="" if sound_url is not None else None,
             create_only=True,
         )
         if result not in (None, "updated"):

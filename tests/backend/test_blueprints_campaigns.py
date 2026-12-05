@@ -93,6 +93,32 @@ class TestCampaignCreateSaveOutcomes:
         assert db.get_campaign("sam_barber_fever_dream")["budget"] == 1000
         assert [c["username"] for c in db.get_creators("sam_barber_fever_dream")] == ["booked"]
 
+    def test_save_campaign_called_with_create_only(self, client, monkeypatch):
+        """create_campaign must pass create_only=True so racing creates are serialised."""
+        from campaign_manager import db as db_module
+        from campaign_manager.services import chartmetric_autolink
+
+        captured = {}
+        real_save = db_module.save_campaign
+
+        def spy(*args, **kwargs):
+            captured.update(kwargs)
+            return real_save(*args, **kwargs)
+
+        monkeypatch.setattr(db_module, "save_campaign", spy)
+        monkeypatch.setattr(chartmetric_autolink, "request_immediate_resolve", lambda slug: None)
+        resp = _create(client, title="Spy Artist - Track")
+        assert resp.status_code == 201
+        assert captured.get("create_only") is True
+
+    def test_exists_result_maps_to_409(self, client, monkeypatch):
+        """save_campaign returning 'exists' must map to 409, not 500."""
+        from campaign_manager import db as db_module
+
+        monkeypatch.setattr(db_module, "save_campaign", lambda *a, **kw: "exists")
+        resp = _create(client, title="Existing Title")
+        assert resp.status_code == 409
+
     def test_summary_exposes_active_boolean_not_dead_status(self, client):
         _create(client)
         item = client.get("/api/campaigns").get_json()[0]

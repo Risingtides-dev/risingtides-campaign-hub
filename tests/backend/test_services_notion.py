@@ -264,3 +264,96 @@ class TestQueryNewClients:
         with patch("campaign_manager.services.notion.requests.post", return_value=resp):
             results = query_new_clients(set())
         assert results[0]["title"].startswith("Untitled (")
+
+    def test_follows_pagination_cursor(self, monkeypatch):
+        """Two pages of results are both included in the returned list."""
+        monkeypatch.setenv("NOTION_API_KEY", "test-key")
+        page1 = {"id": "page-p1", "properties": {"Artist Name": {"title": [{"plain_text": "A1"}]}}}
+        page2 = {"id": "page-p2", "properties": {"Artist Name": {"title": [{"plain_text": "A2"}]}}}
+        resp1 = MagicMock(status_code=200)
+        resp1.json.return_value = {"results": [page1], "has_more": True, "next_cursor": "cur-abc"}
+        resp2 = MagicMock(status_code=200)
+        resp2.json.return_value = {"results": [page2], "has_more": False}
+        with patch("campaign_manager.services.notion.requests.post", side_effect=[resp1, resp2]) as post:
+            results = query_new_clients(set())
+        assert len(results) == 2
+        # Second call must carry the cursor
+        second_payload = post.call_args_list[1][1]["json"]
+        assert second_payload["start_cursor"] == "cur-abc"
+
+    def test_stops_pagination_on_missing_cursor(self, monkeypatch):
+        """has_more=True with a null cursor yields no entries rather than a partial list."""
+        monkeypatch.setenv("NOTION_API_KEY", "test-key")
+        page = {"id": "page-x", "properties": {}}
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"results": [page], "has_more": True, "next_cursor": None}
+        with patch("campaign_manager.services.notion.requests.post", return_value=resp) as post:
+            results = query_new_clients(set())
+        # Should have made exactly one call and stopped
+        assert post.call_count == 1
+        assert results == []
+
+    def test_canonical_property_returns_none_when_absent(self, monkeypatch):
+        """Absent Content Niche Targets -> content_types is None, not []."""
+        monkeypatch.setenv("NOTION_API_KEY", "test-key")
+        page = {
+            "id": "page-no-niche",
+            "properties": {
+                "Artist Name": {"title": [{"plain_text": "X"}]},
+                # No "Content Niche Targets" key at all
+            },
+        }
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"results": [page]}
+        with patch("campaign_manager.services.notion.requests.post", return_value=resp):
+            results = query_new_clients(set())
+        assert results[0]["content_types"] is None
+
+    def test_canonical_property_returns_empty_list_when_explicit_empty(self, monkeypatch):
+        """Explicit empty multi_select -> content_types is [], not None."""
+        monkeypatch.setenv("NOTION_API_KEY", "test-key")
+        page = {
+            "id": "page-empty-niche",
+            "properties": {
+                "Artist Name": {"title": [{"plain_text": "X"}]},
+                "Content Niche Targets": {"multi_select": []},
+            },
+        }
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"results": [page]}
+        with patch("campaign_manager.services.notion.requests.post", return_value=resp):
+            results = query_new_clients(set())
+        assert results[0]["content_types"] == []
+
+    def test_canonical_property_wins_over_legacy(self, monkeypatch):
+        """When both properties present, canonical value is used."""
+        monkeypatch.setenv("NOTION_API_KEY", "test-key")
+        page = {
+            "id": "page-both",
+            "properties": {
+                "Artist Name": {"title": [{"plain_text": "X"}]},
+                "Content Niche Targets": {"multi_select": [{"name": "POV"}]},
+                "Types of Content Creators": {"multi_select": [{"name": "UGC"}]},
+            },
+        }
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"results": [page]}
+        with patch("campaign_manager.services.notion.requests.post", return_value=resp):
+            results = query_new_clients(set())
+        assert results[0]["content_types"] == ["POV"]
+
+    def test_legacy_fallback_used_when_canonical_absent(self, monkeypatch):
+        """When only legacy property present, its value is used."""
+        monkeypatch.setenv("NOTION_API_KEY", "test-key")
+        page = {
+            "id": "page-legacy",
+            "properties": {
+                "Artist Name": {"title": [{"plain_text": "X"}]},
+                "Types of Content Creators": {"multi_select": [{"name": "UGC"}]},
+            },
+        }
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"results": [page]}
+        with patch("campaign_manager.services.notion.requests.post", return_value=resp):
+            results = query_new_clients(set())
+        assert results[0]["content_types"] == ["UGC"]

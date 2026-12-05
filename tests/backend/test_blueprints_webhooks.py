@@ -425,6 +425,82 @@ class TestNotionSync:
         assert db.get_campaign("x_y")["budget"] == 300
         assert [c["username"] for c in db.get_creators("x_y")] == ["booked"]
 
+    def test_different_page_id_does_not_overwrite_content_types(self, client, db):
+        """A same-slug entry from a different CRM row must not refresh content_types."""
+        db.save_campaign("b_two", {
+            "title": "B - Two", "notion_page_id": "page-original",
+            "content_types": ["POV"],
+        })
+        entries = [{
+            "notion_page_id": "page-other", "title": "B - Two", "slug": "b_two",
+            "artist": "B", "song": "Two", "official_sound": "", "sound_id": "",
+            "start_date": "", "budget": 0, "content_types": ["Trucktok"],
+            "internal_captions": None,
+        }]
+        with patch(
+            "campaign_manager.services.notion.query_new_clients",
+            return_value=entries,
+        ), patch(
+            "campaign_manager.services.notion.fetch_page_campaign_fields",
+            return_value=None,
+        ):
+            client.post("/api/webhooks/notion/sync")
+        assert db.get_campaign("b_two")["content_types"] == ["POV"]
+
+    def test_unreadable_content_types_none_not_applied(self, client, db):
+        """content_types=None from CRM (unreadable) must not overwrite existing value."""
+        db.save_campaign("b_two", {
+            "title": "B - Two", "notion_page_id": "page-x", "content_types": ["POV"],
+        })
+        entries = [{
+            "notion_page_id": "page-x", "title": "B - Two", "slug": "b_two",
+            "artist": "B", "song": "Two", "official_sound": "", "sound_id": "",
+            "start_date": "", "budget": 0, "content_types": None,
+        }]
+        with patch(
+            "campaign_manager.services.notion.query_new_clients",
+            return_value=entries,
+        ), patch(
+            "campaign_manager.services.notion.fetch_page_campaign_fields",
+            return_value=None,
+        ):
+            resp = client.post("/api/webhooks/notion/sync")
+        assert resp.status_code == 200
+        assert db.get_campaign("b_two")["content_types"] == ["POV"]
+
+    def test_already_linked_page_id_is_skipped_not_created(self, client, db):
+        """A new slug but the same notion_page_id as an existing campaign is skipped."""
+        db.save_campaign("existing_slug", {"title": "Existing", "notion_page_id": "page-linked"})
+        entries = [{
+            "notion_page_id": "page-linked", "title": "New Title", "slug": "new_slug",
+            "artist": "New", "song": "Track", "official_sound": "", "sound_id": "",
+            "start_date": "", "budget": 0,
+        }]
+        with patch(
+            "campaign_manager.services.notion.query_new_clients",
+            return_value=entries,
+        ), patch(
+            "campaign_manager.services.notion.fetch_page_campaign_fields",
+            return_value=None,
+        ):
+            resp = client.post("/api/webhooks/notion/sync")
+        body = resp.get_json()
+        assert body["created"] == []
+        assert any(s["slug"] == "new_slug" for s in body["skipped"])
+        assert not db.campaign_exists("new_slug")
+
+    def test_notion_webhook_already_linked_page_id_returns_409(self, client, db):
+        """POST /api/webhooks/notion with a notion_page_id already in use returns 409."""
+        db.save_campaign("existing_slug", {"title": "Existing", "notion_page_id": "page-taken"})
+        resp = client.post(
+            "/api/webhooks/notion",
+            json={"artist": "New", "song": "Track", "notion_page_id": "page-taken"},
+            headers=_NOTION_HEADER,
+        )
+        assert resp.status_code == 409
+        assert resp.get_json()["code"] == "linked"
+        assert not db.campaign_exists("new_track")
+
 
 class TestSlackSoundsHook:
     def test_returns_500_without_channel_configured(self, client, monkeypatch):

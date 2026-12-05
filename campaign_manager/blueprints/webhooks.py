@@ -89,10 +89,7 @@ def notion_webhook():
 
     slug = data.get("slug") or slugify(title)
 
-    if _db.is_active():
-        if _db.campaign_exists(slug):
-            return jsonify({"error": f"Campaign '{slug}' already exists", "slug": slug}), 409
-    else:
+    if not _db.is_active():
         return jsonify({"error": "Database not configured"}), 500
 
     # Extract sound ID from TikTok sound link if provided
