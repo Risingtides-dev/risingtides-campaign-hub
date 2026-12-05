@@ -72,3 +72,84 @@ def test_finish_on_non_sending_row_changes_nothing(db):
         assert db.finish_outreach_delivery(cid, "alice", True) is False
         assert db.finish_outreach_delivery(cid, "alice", False) is False
         assert _row(db, cid) == before
+
+
+
+def test_first_claim_returns_true_and_stores_text(db):
+    campaign_id = _make_campaign(db, slug="claim-1")
+    _add_draft(db, campaign_id)
+
+    result = db.claim_outreach_delivery(campaign_id, "alice", "Hey alice!")
+    assert result is True
+
+    msg = db.get_outreach_message(campaign_id, "alice")
+    assert msg["status"] == "sending"
+    assert msg["message_text"] == "Hey alice!"
+
+
+def test_second_claim_returns_false(db):
+    campaign_id = _make_campaign(db, slug="claim-2")
+    _add_draft(db, campaign_id)
+
+    assert db.claim_outreach_delivery(campaign_id, "alice", "first") is True
+    assert db.claim_outreach_delivery(campaign_id, "alice", "second") is False
+
+    msg = db.get_outreach_message(campaign_id, "alice")
+    assert msg["message_text"] == "first"
+    assert msg["status"] == "sending"
+
+
+def test_claim_on_sent_row_returns_false(db):
+    campaign_id = _make_campaign(db, slug="claim-3")
+    _add_draft(db, campaign_id)
+    db.claim_outreach_delivery(campaign_id, "alice", "msg")
+    db.finish_outreach_delivery(campaign_id, "alice", confirmed=True)
+
+    assert db.claim_outreach_delivery(campaign_id, "alice", "retry") is False
+    assert db.get_outreach_message(campaign_id, "alice")["status"] == "sent"
+
+
+def test_claim_on_unknown_row_returns_false(db):
+    campaign_id = _make_campaign(db, slug="claim-4")
+    _add_draft(db, campaign_id)
+    db.claim_outreach_delivery(campaign_id, "alice", "msg")
+    db.finish_outreach_delivery(campaign_id, "alice", confirmed=False)
+
+    assert db.claim_outreach_delivery(campaign_id, "alice", "retry") is False
+    assert db.get_outreach_message(campaign_id, "alice")["status"] == "unknown"
+
+
+def test_finish_confirmed_gives_sent_with_sent_at(db):
+    campaign_id = _make_campaign(db, slug="finish-1")
+    _add_draft(db, campaign_id)
+    db.claim_outreach_delivery(campaign_id, "alice", "msg")
+
+    db.finish_outreach_delivery(campaign_id, "alice", confirmed=True)
+
+    msg = db.get_outreach_message(campaign_id, "alice")
+    assert msg["status"] == "sent"
+    assert msg["sent_at"] != ""
+
+
+def test_finish_not_confirmed_gives_unknown(db):
+    campaign_id = _make_campaign(db, slug="finish-2")
+    _add_draft(db, campaign_id)
+    db.claim_outreach_delivery(campaign_id, "alice", "msg")
+
+    db.finish_outreach_delivery(campaign_id, "alice", confirmed=False)
+
+    msg = db.get_outreach_message(campaign_id, "alice")
+    assert msg["status"] == "unknown"
+    assert msg["sent_at"] == ""
+
+
+def test_finish_on_non_sending_row_is_noop(db):
+    campaign_id = _make_campaign(db, slug="finish-3")
+    _add_draft(db, campaign_id)
+
+    # Row is still in 'draft'; finish should not touch it
+    db.finish_outreach_delivery(campaign_id, "alice", confirmed=True)
+
+    msg = db.get_outreach_message(campaign_id, "alice")
+    assert msg["status"] == "draft"
+    assert msg["sent_at"] == ""
