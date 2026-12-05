@@ -38,7 +38,10 @@ def login(client, headers=ORIGIN, password=PASSWORD):
 def test_browser_session_requires_origin_and_csrf(anon_client, upstream):
     assert anon_client.get(PREFIX + "/pages").status_code == 401
     assert anon_client.post(PREFIX + "/sync", headers=ORIGIN).status_code == 401
-    assert anon_client.get(PREFIX + "/session").status_code == 401
+    # frontend/src/lib/soundOperatorApi.ts shows the login form on this exact body.
+    signed_out = anon_client.get(PREFIX + "/session")
+    assert signed_out.status_code == 401
+    assert signed_out.json == {"authenticated": False, "error": "Operator login required."}
     with anon_client.session_transaction() as state:
         state["before_login"] = True
 

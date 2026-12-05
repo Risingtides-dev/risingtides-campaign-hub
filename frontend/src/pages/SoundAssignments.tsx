@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Search, RefreshCw, Send, Eye, AlertTriangle, X, Music, CheckCircle2, Loader2, CheckCheck, CircleSlash } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -10,6 +11,14 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import {
+  operatorLogin,
+  operatorLoginAvailable,
+  operatorLogout,
+  operatorSession,
+  soundOperatorApi as api,
+  SOUND_OPERATOR_EXPIRED,
+} from "@/lib/soundOperatorApi"
 
 // ---- Types (mirrors lab API responses) ----
 
@@ -152,29 +161,106 @@ function TelegramPreview({ html }: { html: string }) {
   )
 }
 
-// ---- API client ----
-
-// Honor VITE_API_URL when defined (including empty string for relative URLs
-// via Vite dev proxy). Only fall back to localhost when the var is absent.
-const API_BASE = import.meta.env.VITE_API_URL !== undefined
-  ? import.meta.env.VITE_API_URL
-  : (import.meta.env.DEV ? "http://localhost:5055" : "")
-
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}/api/sound-assignments${path}`, {
-    headers: { "Content-Type": "application/json" },
-    ...init,
-  })
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}))
-    throw new Error(body.detail || body.error || `Request failed (${res.status})`)
-  }
-  return res.json()
-}
-
-// ---- Page ----
+const operatorSessionKey = ["sound-assignments", "operator-session"] as const
 
 export default function SoundAssignments() {
+  const queryClient = useQueryClient()
+  const [signingIn, setSigningIn] = useState(false)
+  const [loggingOut, setLoggingOut] = useState(false)
+  const [loginError, setLoginError] = useState<string | null>(null)
+  const session = useQuery({
+    queryKey: operatorSessionKey,
+    queryFn: ({ signal }) => operatorSession(signal),
+    gcTime: 0,
+    networkMode: "always",
+    retry: false,
+    refetchOnMount: "always",
+    refetchOnReconnect: false,
+  })
+
+  useEffect(() => {
+    function expire() {
+      setLoginError("Operator session expired. Sign in again.")
+      queryClient.setQueryData(operatorSessionKey, false)
+    }
+    window.addEventListener(SOUND_OPERATOR_EXPIRED, expire)
+    return () => window.removeEventListener(SOUND_OPERATOR_EXPIRED, expire)
+  }, [queryClient])
+
+  async function signIn(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (signingIn || loggingOut) return
+    const form = event.currentTarget
+    const password = String(new FormData(form).get("password") ?? "")
+    form.reset()
+    setSigningIn(true)
+    setLoginError(null)
+    try {
+      await operatorLogin(password)
+      queryClient.setQueryData(operatorSessionKey, true)
+    } catch (error) {
+      setLoginError(error instanceof Error ? error.message : "Sign in failed.")
+    } finally {
+      setSigningIn(false)
+    }
+  }
+
+  async function signOut() {
+    setLoggingOut(true)
+    try {
+      await operatorLogout()
+      queryClient.setQueryData(operatorSessionKey, false)
+    } finally {
+      setLoggingOut(false)
+    }
+  }
+
+  if (session.isFetching) {
+    return <div className="p-8" role="status">Checking operator session…</div>
+  }
+  if (session.isError || !session.data) {
+    return (
+      <div className="p-6">
+        <h1 className="text-2xl font-bold text-rt-fg">Sound Assignments</h1>
+        {session.isError ? (
+          <div className="mt-4 space-y-3">
+            <p role="alert" className="text-sm text-rt-red">{session.error.message}</p>
+            <Button variant="outline" onClick={() => void session.refetch()}>Try again</Button>
+          </div>
+        ) : (
+          <form className="mt-4 max-w-sm space-y-3" onSubmit={signIn}>
+            <label htmlFor="sound-operator-password" className="text-sm font-medium">
+              Operator password
+            </label>
+            <Input
+              id="sound-operator-password"
+              name="password"
+              type="password"
+              autoComplete="current-password"
+              disabled={signingIn || loggingOut}
+              required
+            />
+            {loginError && <p role="alert" className="text-sm text-rt-red">{loginError}</p>}
+            <Button type="submit" disabled={signingIn || loggingOut}>
+              {signingIn ? "Signing in…" : "Sign in"}
+            </Button>
+          </form>
+        )}
+      </div>
+    )
+  }
+  return (
+    <SoundAssignmentsWorkspace
+      onLogout={operatorLoginAvailable() ? signOut : undefined}
+      loggingOut={loggingOut}
+    />
+  )
+}
+
+function SoundAssignmentsWorkspace({ onLogout, loggingOut }: {
+  onLogout?: () => Promise<void>
+  loggingOut: boolean
+}) {
   const [posters, setPosters] = useState<Poster[]>([])
   const [pages, setPages] = useState<RosterPage[]>([])
   const [sounds, setSounds] = useState<Sound[]>([])
@@ -277,6 +363,16 @@ export default function SoundAssignments() {
   }, [sounds, soundFilter])
 
   // ---- Mutations ----
+
+  async function logOut() {
+    if (!onLogout) return
+    setError(null)
+    try {
+      await onLogout()
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Sign out failed.")
+    }
+  }
 
   // Toggle the selected sound across ALL of a poster's pages in one motion.
   // Checking the poster row = assign sound to every page they own.
@@ -515,7 +611,12 @@ export default function SoundAssignments() {
             </div>
           )}
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          {onLogout && (
+            <Button variant="outline" onClick={logOut} disabled={loggingOut}>
+              {loggingOut ? "Signing out…" : "Sign out"}
+            </Button>
+          )}
           <Button variant="outline" onClick={syncSounds} disabled={syncing}>
             {syncing ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : <RefreshCw className="w-4 h-4 mr-2" />}
             Sync Sounds
@@ -548,7 +649,7 @@ export default function SoundAssignments() {
 
       {/* Error banner */}
       {error && (
-        <div className="bg-rt-red/10 border border-red-200 text-rt-red rounded-md p-3 flex items-start justify-between">
+        <div role="alert" className="bg-rt-red/10 border border-red-200 text-rt-red rounded-md p-3 flex items-start justify-between">
           <div className="flex gap-2 items-start">
             <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
             <span className="text-sm">{error}</span>
