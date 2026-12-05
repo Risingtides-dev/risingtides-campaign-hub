@@ -236,6 +236,7 @@ class TestCreateCampaign:
                 response = thread_client.post(
                     "/api/campaign/create",
                     json={"title": title, "official_sound": url},
+                    headers={"X-Hub-Write-Key": "test-hub-write-key-xxxxxxxxxxxxxxxx"},
                 )
                 return response.status_code, response.get_json()
 

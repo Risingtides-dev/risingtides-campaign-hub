@@ -72,3 +72,41 @@ def guard_mutating_methods():
     if request.method in SAFE_METHODS:
         return None
     return hub_write_guard()
+
+
+# Endpoints with their own independent authentication — bypassed by the global gate.
+_WRITE_GATE_EXEMPT = frozenset({
+    # Creator public endpoints authenticated by the creator's link token.
+    "payouts.payout_lookup",
+    "payouts.creator_dashboard",
+    "payouts.payout_submit",
+    # Slack events: authenticated by Slack HMAC v0 signature.
+    "slack_events.slack_events",
+    # Notion webhook: authenticated by X-Notion-Webhook-Secret.
+    "webhooks.notion_webhook",
+})
+
+# Endpoint prefixes that bypass the global gate (each blueprint uses its own key).
+_WRITE_GATE_EXEMPT_PREFIXES = (
+    "payouts.admin_",    # payout admin key (X-Payout-Admin-Key)
+    "payout_batches.",   # same payout admin key
+    "staff_auth.",       # the auth endpoints themselves (login / logout / session)
+)
+
+
+def install_write_gate(app):
+    """Register an app-level before_request hook that requires the write key on
+    all non-safe, non-exempt mutations.
+
+    Call this after staff_access.install(app) so the staff gate runs first.
+    """
+    @app.before_request
+    def _write_gate():
+        if request.method in SAFE_METHODS:
+            return None
+        endpoint = request.endpoint or ""
+        if endpoint in _WRITE_GATE_EXEMPT:
+            return None
+        if endpoint.startswith(_WRITE_GATE_EXEMPT_PREFIXES):
+            return None
+        return hub_write_guard()
