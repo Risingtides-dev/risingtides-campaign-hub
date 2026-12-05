@@ -18,6 +18,8 @@ const world = {
     e1: { project: "campaign-hub", name: "production" },
     e2: { project: "content-lab", name: "production" },
   },
+  // deployments: [id, status, createdAt] triples, served oldest-first to exercise timestamp-based
+  // selection (the watchdog must sort by createdAt rather than trust Railway's response order).
   services: {
     pg: { env: "e1", name: "Postgres", image: true, cron: false, latest: "SUCCESS", active: [["pg-live", "SUCCESS"]], deployments: [["pg-old", "REMOVED", "2026-10-06T12:00:00Z"]] },
     app: { env: "e1", name: "app", image: false, cron: false, latest: "SUCCESS", active: [["app-live", "SUCCESS"]], deployments: [

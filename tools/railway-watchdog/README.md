@@ -25,7 +25,7 @@ anything inside Railway is stopped along with everything else.
      recovery resume within the usual retry limits.
    - **Databases first.** Code services wait until the databases (image-based services such
      as Postgres) in their environment are up.
-   - **First try: restore.** It reuses the built image of the newest deployment that ran
+   - **First try: restore.** It reuses the built image (no rebuild) of the newest deployment that ran
      (`REMOVED`, `CRASHED`, `SUCCESS` or `SLEEPING`). It compares `createdAt` in UTC,
      including fractional seconds, and skips failed builds. Short histories can arrive in
      any order. A full 20-row page must arrive newest first because it may omit deployments.
