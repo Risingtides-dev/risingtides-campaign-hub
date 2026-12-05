@@ -1513,6 +1513,50 @@ mod tests {
     }
 
     #[test]
+    fn read_failures_default_on_legacy_state() {
+        // State serialized before the streak existed must deserialize with read_failures=0.
+        let legacy = r#"{"tries":{},"health_fails":{},"restored":[],"incident":null,"outbox":[]}"#;
+        let st: State = serde_json::from_str(legacy).unwrap();
+        assert_eq!(st.read_failures, 0);
+        let with_streak = State {
+            read_failures: 3,
+            ..State::default()
+        };
+        let round: State =
+            serde_json::from_str(&serde_json::to_string(&with_streak).unwrap()).unwrap();
+        assert_eq!(round.read_failures, 3);
+    }
+
+    #[test]
+    fn read_failure_reuses_open_incident() {
+        let mut st = State::default();
+        st.report(T0, "service is down".into());
+        let n_outbox = st.outbox.len();
+        assert_eq!(st.outbox[0].kind, MsgKind::Open);
+        for i in 0..5_i64 {
+            st = record_read_failure(T0 + 10 + i, st);
+        }
+        assert!(st.incident.is_some(), "existing incident is preserved");
+        assert_eq!(st.read_failures, 5);
+        assert_eq!(st.outbox.len(), n_outbox + 1);
+        assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Comment);
+    }
+
+    #[test]
+    fn read_failures_preserve_existing_counters() {
+        let mut st = State::default();
+        st.tries.insert("env/svc".into(), vec![T0 - 60]);
+        st.health_fails.insert("env/svc".into(), 2);
+        st.restored.insert("env/svc".into());
+        for i in 0..6_i64 {
+            st = record_read_failure(T0 + i, st);
+        }
+        assert_eq!(st.tries.get("env/svc").map(Vec::len), Some(1));
+        assert_eq!(st.health_fails.get("env/svc").copied(), Some(2));
+        assert!(st.restored.contains("env/svc"));
+    }
+
+    #[test]
     fn issue_key_and_time() {
         assert!(body_has_key(&issue_body("hello")));
         assert!(!body_has_key("key: RAILWAY-WATCHDOG-OTHER"));
