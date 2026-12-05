@@ -18,6 +18,8 @@ script depends on (find-orphans + insert) is what we verify here.
 """
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
 from campaign_manager.blueprints import trackers
@@ -253,3 +255,57 @@ class TestNameLookupResolution:
         db.set_tracker_campaign_link("tracker-aaa", "summer-2026", display_name="Summer 2026")
 
         assert db.get_tracker_id_for_campaign("summer-2026") == "tracker-aaa"
+
+
+# ---------------------------------------------------------------------------
+# UUID normalization via update_tracker (issue #347)
+# ---------------------------------------------------------------------------
+
+_UP = "ABC12345-E89B-12D3-A456-426614174000"
+_LO = "abc12345-e89b-12d3-a456-426614174000"
+
+
+class TestUppercaseUuidNormalization:
+    """PATCH /api/trackers/<UPPERCASE-UUID> canonicalizes route UUID to lowercase."""
+
+    def test_overlays_stored_as_lowercase(self, db, client):
+        resp = client.patch(f"/api/trackers/{_UP}",
+                            json={"campaign_slug": "c", "group_id": None},
+                            content_type="application/json")
+        assert resp.status_code == 200
+        assert resp.get_json()["id"] == _LO
+        assert _LO in db.get_tracker_campaign_links()
+        assert _UP not in db.get_tracker_campaign_links()
+
+    def test_canonical_id_in_list_tracker_ids(self, db, client):
+        from campaign_manager.services.tides_tracker import _list_tracker_ids
+        db.set_tracker_name(_LO, "T")
+        client.patch(f"/api/trackers/{_UP}", json={"campaign_slug": "c"},
+                     content_type="application/json")
+        ids = _list_tracker_ids()
+        assert _LO in ids and _UP not in ids
+
+    def test_get_trackers_sees_patched_values(self, db, client):
+        client.patch(f"/api/trackers/{_UP}", json={"campaign_slug": "c"},
+                     content_type="application/json")
+        fake = {"id": _LO, "name": "T", "slug": "t", "cobrand_share_link": "",
+                "is_active": True, "created_at": "", "client": None}
+        with patch("campaign_manager.blueprints.trackers.list_tracker_campaigns",
+                   return_value=[fake]):
+            resp = client.get("/api/trackers")
+        assert resp.status_code == 200
+        assert resp.get_json()[0]["campaign_slug"] == "c"
+
+    def test_clearing_via_uppercase_clears_lowercase_row(self, db, client):
+        db.set_tracker_campaign_link(_LO, "c", display_name="N")
+        client.patch(f"/api/trackers/{_UP}", json={"campaign_slug": None},
+                     content_type="application/json")
+        assert db.get_tracker_campaign_links() == {}
+
+    def test_invalid_group_id_leaves_both_overlays_unchanged(self, db, client):
+        resp = client.patch(f"/api/trackers/{_UP}",
+                            json={"group_id": "bad", "campaign_slug": "c"},
+                            content_type="application/json")
+        assert resp.status_code == 400
+        assert db.get_tracker_campaign_links() == {}
+        assert db.get_tracker_assignments() == {}
