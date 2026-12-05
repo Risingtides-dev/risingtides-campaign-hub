@@ -125,6 +125,12 @@ def test_invalid_provider_key_disables_delivery(db, app, client, key, url):
     assert db.get_outreach_message(cid, "alice") == before
 
 
+def test_configured_key_unknown_campaign_returns_404(app, client):
+    app.config["MANYCHAT_API_KEY"] = "valid-key"
+    response = client.post("/api/campaign/ghost-slug/outreach/send", json=SEND_PAYLOAD)
+    assert response.status_code == 404
+
+
 def _forbid_draft_access():
     return Mock(side_effect=AssertionError("draft accessed"))
 
