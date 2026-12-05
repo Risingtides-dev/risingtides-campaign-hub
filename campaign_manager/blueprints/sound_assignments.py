@@ -5,6 +5,12 @@ APIs. The lab is the source of truth for Telegram state (posters, pages,
 sounds, page playlists). Campaign Hub provides the user-facing UI on top.
 
 Single-origin frontend → no CORS, no exposing the lab URL in the bundle.
+
+Access model:
+  - Service callers: X-Hub-Write-Key matching HUB_WRITE_KEY bypasses the
+    operator session for all routes except /login and /session.
+  - Browser callers: authenticated operator session with CSRF token.
+  - HUB_WRITE_KEY must always be set; missing config returns 503.
 """
 from __future__ import annotations
 
@@ -12,27 +18,28 @@ import hashlib
 import hmac
 import ipaddress
 import os
+import secrets
 import time
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import requests
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, jsonify, request, session
 from sqlalchemy import func, select, text
 
 from campaign_manager import db
 from campaign_manager.models import SoundOperatorLoginState
 
-from campaign_manager.utils.hub_auth import guard_mutating_methods
-
 sound_assignments_bp = Blueprint("sound_assignments", __name__, url_prefix="/api/sound-assignments")
-sound_assignments_bp.before_request(guard_mutating_methods)
 
 _MAX_OPERATOR_LOGIN_SOURCES = 10_000
 _OPERATOR_SOURCE_INSERT_LOCK = 0x6F70657261746F72
 
 
 def _operator_password() -> str:
-    return (os.environ.get("SOUND_ASSIGNMENTS_OPERATOR_PASSWORD") or "").strip()
+    configured = os.environ.get("SOUND_ASSIGNMENTS_OPERATOR_PASSWORD")
+    if configured is None:
+        configured = current_app.config.get("SOUND_ASSIGNMENTS_OPERATOR_PASSWORD")
+    return (configured or "").strip()
 
 
 def _operator_source_key() -> str | None:
@@ -155,6 +162,121 @@ def prune_sound_operator_login_state(*, now: int | None = None, max_seconds: flo
         if count < 500:
             break
     return removed
+
+
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _same_origin() -> bool:
+    """True when the request is same-origin (browser fetch safety check)."""
+    origin = request.headers.get("Origin")
+    if origin:
+        parsed = urlsplit(origin)
+        expected_scheme = "https" if current_app.config.get("IS_RAILWAY") else request.scheme
+        return (
+            parsed.scheme == expected_scheme
+            and parsed.netloc == request.host
+            and not parsed.path.rstrip("/")
+        )
+    return request.headers.get("Sec-Fetch-Site") == "same-origin"
+
+
+@sound_assignments_bp.before_request
+def _require_operator_or_server_key():
+    """Gate: HUB_WRITE_KEY required; service key or operator session grants access."""
+    write_key = (current_app.config.get("HUB_WRITE_KEY") or "").strip()
+    if not write_key:
+        return jsonify({"error": "Sound Assignments is not configured."}), 503
+
+    # Service-to-server callers: existing explicit-key contract, no session needed.
+    # Excluded from /login and /session so those endpoints stay operator-only.
+    supplied = request.headers.get("X-Hub-Write-Key", "")
+    if (
+        request.endpoint not in {"sound_assignments.login", "sound_assignments.operator_session"}
+        and supplied
+        and hmac.compare_digest(supplied, write_key)
+    ):
+        return None
+
+    # Browser path: verify operator config is complete before accepting any request.
+    pw = _operator_password()
+    secret_ok = current_app.config.get("TESTING") or bool(
+        (os.environ.get("SECRET_KEY") or "").strip()
+    )
+    if (
+        len(pw) < 32
+        or hmac.compare_digest(write_key, pw)
+        or not secret_ok
+        or not current_app.config.get("CONTENT_LAB_HUB_API_KEY")
+    ):
+        return jsonify({"error": "Sound Assignments operator access is not configured."}), 503
+
+    # /login and /session handle their own auth; just enforce same-origin on mutations.
+    if request.endpoint in {"sound_assignments.login", "sound_assignments.operator_session"}:
+        if request.method not in _SAFE_METHODS and not _same_origin():
+            return jsonify({"error": "Cross-origin request refused."}), 403
+        return None
+
+    # All other routes require an authenticated operator session.
+    if not session.get("sound_operator") or not session.get("sound_csrf"):
+        return jsonify({"error": "Operator login required."}), 401
+
+    # Non-safe mutations additionally require a same-origin CSRF token.
+    if request.method not in _SAFE_METHODS:
+        token = session.get("sound_csrf", "")
+        if not _same_origin() or not hmac.compare_digest(
+            request.headers.get("X-CSRF-Token", ""), token
+        ):
+            return jsonify({"error": "CSRF validation failed."}), 403
+
+
+# ── Operator session management ────────────────────────────────────────────
+
+
+@sound_assignments_bp.post("/login")
+def login():
+    """Authenticate an operator. Same-origin enforced by before_request."""
+    body = request.get_json(silent=True) or {}
+    result = _check_operator_login(body.get("password", ""))
+    if result == "unavailable":
+        return jsonify({"error": "Login unavailable."}), 503
+    if result == "limited":
+        return jsonify({"error": "Too many attempts."}), 429
+    if result != "ok":
+        return jsonify({"error": "Invalid password."}), 401
+    session.clear()
+    session.permanent = True
+    csrf_token = secrets.token_urlsafe(32)
+    session["sound_operator"] = True
+    session["sound_csrf"] = csrf_token
+    return jsonify({"authenticated": True, "csrf_token": csrf_token})
+
+
+@sound_assignments_bp.get("/session")
+def operator_session():
+    """Return the current operator session status.
+
+    A live session returns its CSRF token too: the token lives only in the
+    HttpOnly cookie and the page's memory, so a reload or a new tab must be
+    able to resume the valid session without asking for the password again.
+    """
+    token = session.get("sound_csrf", "")
+    authenticated = bool(session.get("sound_operator") and token)
+    payload = {"authenticated": authenticated}
+    if authenticated:
+        payload["csrf_token"] = token
+    # Per-session GET body that carries the token: keep it out of shared caches.
+    return jsonify(payload), 200, {"Cache-Control": "no-store"}
+
+
+@sound_assignments_bp.post("/logout")
+def logout():
+    """Terminate the operator session. Requires a live session and CSRF token."""
+    session.clear()
+    return jsonify({"authenticated": False})
+
+
+# ── Proxy helpers ──────────────────────────────────────────────────────────
 
 
 def _lab_url(path: str, query: dict | None = None) -> str:
