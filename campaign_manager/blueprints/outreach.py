@@ -225,13 +225,13 @@ def confirm_outreach_endpoint(slug):
 @outreach_bp.route("/api/campaign/<slug>/outreach/send", methods=["POST"])
 def send_outreach(slug):
     """Send draft outreach messages through the configured ManyChat provider."""
-    campaign_id = db.get_campaign_id(slug)
-    if not campaign_id:
-        return jsonify({"error": "Campaign not found"}), 404
-
     manychat_key = current_app.config.get("MANYCHAT_API_KEY", "")
     if not isinstance(manychat_key, str) or not manychat_key.strip():
         return jsonify({"ok": False, "error": "Outreach delivery is not configured", "sent": [], "errors": []}), 503
+
+    campaign_id = db.get_campaign_id(slug)
+    if not campaign_id:
+        return jsonify({"error": "Campaign not found"}), 404
 
     data = request.get_json(force=True, silent=True)
     message_template = data.get("message_template") if isinstance(data, dict) else None

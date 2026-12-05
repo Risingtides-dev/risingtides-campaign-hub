@@ -102,8 +102,9 @@ SEND_URL = "/api/campaign/truth/outreach/send"
 SEND_PAYLOAD = {"message_template": "Hi {creator}, {artist} - {song}: ${rate} for {posts}"}
 
 
+@pytest.mark.parametrize("url", [SEND_URL, "/api/campaign/missing/outreach/send"])
 @pytest.mark.parametrize("key", [None, "", "   ", 12345])
-def test_invalid_provider_key_disables_delivery(db, app, client, key):
+def test_invalid_provider_key_disables_delivery(db, app, client, key, url):
     cid = _delivery_draft(db)
     before = db.get_outreach_message(cid, "alice")
     if key is None:
@@ -113,9 +114,10 @@ def test_invalid_provider_key_disables_delivery(db, app, client, key):
     with patch.multiple(
         db, get_outreach_messages=_forbid_draft_access(), get_outreach_message=_forbid_draft_access(),
         claim_outreach_delivery=_forbid_draft_access(), finish_outreach_delivery=_forbid_draft_access(),
-        update_outreach_message=_forbid_draft_access(),
+        update_outreach_message=_forbid_draft_access(), get_campaign_id=_forbid_draft_access(),
+        get_campaign=_forbid_draft_access(), get_network_creators=_forbid_draft_access(),
     ), patch("requests.post", side_effect=AssertionError("provider called")):
-        response = client.post(SEND_URL, json=SEND_PAYLOAD)
+        response = client.post(url, json=SEND_PAYLOAD)
     assert response.status_code == 503
     assert response.get_json() == {
         "ok": False, "error": "Outreach delivery is not configured", "sent": [], "errors": [],
@@ -125,6 +127,14 @@ def test_invalid_provider_key_disables_delivery(db, app, client, key):
 
 def _forbid_draft_access():
     return Mock(side_effect=AssertionError("draft accessed"))
+
+
+def test_configured_key_unknown_campaign_is_404(db, app, client):
+    app.config["MANYCHAT_API_KEY"] = "test-key"
+    with patch("requests.post", side_effect=AssertionError("provider called")):
+        response = client.post("/api/campaign/missing/outreach/send", json=SEND_PAYLOAD)
+    assert response.status_code == 404
+    assert response.get_json() == {"error": "Campaign not found"}
 
 
 @pytest.mark.parametrize("body", [
