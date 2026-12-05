@@ -161,5 +161,5 @@ def test_mark_sent_requires_usernames(db, client):
     assert client.post("/api/campaign/missing/outreach/mark-sent", json={"usernames": ["a"]}).status_code == 404
 
 
-def test_manychat_webhook_route_is_gone(client):
+def test_manychat_webhook_route_is_gone(db, client):
     assert client.post("/api/manychat/webhook", json={"subscriber_id": "x"}).status_code in (404, 405)
