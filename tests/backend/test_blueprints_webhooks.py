@@ -6,6 +6,8 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.backend.conftest import TEST_HUB_WRITE_KEY
+
 
 pytestmark = pytest.mark.integration
 

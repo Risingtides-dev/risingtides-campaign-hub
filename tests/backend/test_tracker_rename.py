@@ -7,7 +7,7 @@ import campaign_manager.db as _real_db
 
 _UUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 _CFG = ("http://api", "svc-key", "http://base")
-_GOOD_HDR = {"X-Hub-Write-Key": "test-write-key"}
+_GOOD_HDR = {"X-Hub-Write-Key": "tracker-rename-test-key-not-real-0000"}
 
 
 class _Resp:
@@ -36,7 +36,7 @@ def _seq(monkeypatch, *resps):
 
 
 @pytest.fixture
-def _env_key(monkeypatch): monkeypatch.setenv("HUB_WRITE_KEY", "test-write-key")
+def _env_key(monkeypatch): monkeypatch.setenv("HUB_WRITE_KEY", "tracker-rename-test-key-not-real-0000")
 
 @pytest.fixture
 def _detail_ok(monkeypatch):
@@ -179,7 +179,7 @@ def test_route_clear_caches_canonical(app, client, db, monkeypatch, _env_key):
 ])
 def test_route_auth_failures_no_writes(app, client, db, monkeypatch, hdr, code, has_key):
     if has_key:
-        monkeypatch.setenv("HUB_WRITE_KEY", "test-write-key")
+        monkeypatch.setenv("HUB_WRITE_KEY", "tracker-rename-test-key-not-real-0000")
     else:
         monkeypatch.delenv("HUB_WRITE_KEY", raising=False)
     wrote = []
