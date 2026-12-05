@@ -229,8 +229,17 @@ class TestSafeMethodsUnguarded:
         assert r.status_code != 401
         assert r.status_code != 503
 
-    def test_sound_assignments_get(self, anon_client):
-        # GET /api/sound-assignments/status proxies to the lab; in tests
-        # the lab is not configured — we just verify the guard doesn't fire.
+    def test_sound_assignments_get_is_operator_gated(self, anon_client):
+        # Sound Assignments is the exception: its gate covers reads too,
+        # so a GET without a key gets 401 just like a write.
         r = anon_client.get("/api/sound-assignments/status")
-        assert r.status_code not in (401, 503)
+        assert r.status_code == 401
+
+    def test_sound_assignments_non_ascii_key_is_rejected_not_500(self, anon_client):
+        for method, path in (("get", "/status"), ("post", "/sync")):
+            r = getattr(anon_client, method)(
+                "/api/sound-assignments" + path,
+                headers={"X-Hub-Write-Key": "é"},
+            )
+            assert r.status_code == 401
+            assert r.get_json() == {"error": "Operator login required."}
