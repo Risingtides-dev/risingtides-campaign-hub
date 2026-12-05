@@ -178,7 +178,7 @@ mod worker_glue {
                             }
                         }
                         None => console_log!(
-                            "watchdog: no earlier deployment to restore; building latest"
+                            "watchdog: no unambiguous earlier deployment to restore; building latest"
                         ),
                     }
                 }
@@ -268,21 +268,12 @@ mod worker_glue {
         }
 
         async fn last_ran(&self, env_id: &str, service_id: &str) -> Option<String> {
+            let limit = core::DEPLOYMENT_HISTORY_LIMIT;
             let q = format!(
-                r#"{{ deployments(first: 20, input: {{ serviceId: "{service_id}", environmentId: "{env_id}" }}) {{ edges {{ node {{ id status }} }} }} }}"#
+                r#"{{ deployments(first: {limit}, input: {{ serviceId: "{service_id}", environmentId: "{env_id}" }}) {{ edges {{ node {{ id status createdAt }} }} }} }}"#
             );
             let d = self.query(&q).await.ok()?;
-            let list: Vec<(String, String)> = d["deployments"]["edges"]
-                .as_array()?
-                .iter()
-                .filter_map(|e| {
-                    Some((
-                        e["node"]["id"].as_str()?.to_string(),
-                        e["node"]["status"].as_str()?.to_string(),
-                    ))
-                })
-                .collect();
-            core::last_ran(&list)
+            core::last_ran(&d).map(str::to_owned)
         }
     }
 

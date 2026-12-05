@@ -17,11 +17,16 @@ const world = {
     e2: { project: "content-lab", name: "production" },
   },
   services: {
-    pg: { env: "e1", name: "Postgres", image: true, cron: false, latest: "SUCCESS", active: [["pg-live", "SUCCESS"]], deployments: [["pg-old", "REMOVED"]] },
-    app: { env: "e1", name: "app", image: false, cron: false, latest: "SUCCESS", active: [["app-live", "SUCCESS"]], deployments: [["f3", "FAILED"], ["f2", "FAILED"], ["app-old", "REMOVED"]] },
-    bk: { env: "e1", name: "Backup CRON", image: false, cron: true, latest: "SUCCESS", active: [], deployments: [["bk-old", "REMOVED"]] },
-    wk: { env: "e2", name: "wk", image: false, cron: false, latest: "SUCCESS", active: [["wk-live", "SUCCESS"]], deployments: [["wk-old", "REMOVED"]] },
-    lab: { env: "e2", name: "lab", image: false, cron: false, latest: "SUCCESS", active: [["lab-live", "SUCCESS"]], deployments: [["lab-old", "REMOVED"]] },
+    pg: { env: "e1", name: "Postgres", image: true, cron: false, latest: "SUCCESS", active: [["pg-live", "SUCCESS"]], deployments: [["pg-old", "REMOVED", "2026-10-06T12:00:00Z"]] },
+    app: { env: "e1", name: "app", image: false, cron: false, latest: "SUCCESS", active: [["app-live", "SUCCESS"]], deployments: [
+      ["f3", "FAILED", "2026-10-06T13:00:00Z"],
+      ["f2", "FAILED", "2026-10-06T12:30:00Z"],
+      ["app-old", "REMOVED", "2026-10-06T12:00:00.2Z"],
+      ["app-older", "CRASHED", "2026-10-06T12:00:00Z"],
+    ] },
+    bk: { env: "e1", name: "Backup CRON", image: false, cron: true, latest: "SUCCESS", active: [], deployments: [["bk-old", "REMOVED", "2026-10-06T12:00:00Z"]] },
+    wk: { env: "e2", name: "wk", image: false, cron: false, latest: "SUCCESS", active: [["wk-live", "SUCCESS"]], deployments: [["wk-old", "REMOVED", "2026-10-06T12:00:00Z"]] },
+    lab: { env: "e2", name: "lab", image: false, cron: false, latest: "SUCCESS", active: [["lab-live", "SUCCESS"]], deployments: [["lab-old", "REMOVED", "2026-10-06T12:00:00Z"]] },
   },
 };
 const log = { calls: [], issues: [], comments: [], authFails: 0 };
@@ -80,7 +85,10 @@ function graphql(q) {
   }
   if (q.includes("deployments(")) {
     const s = world.services[arg("serviceId")];
-    return { data: { deployments: { edges: (s?.deployments || []).map(([id, status]) => ({ node: { id, status } })) } } };
+    const edges = (s?.deployments || []).slice().reverse().map(([id, status, createdAt]) => ({
+      node: { id, status, ...(q.includes("createdAt") ? { createdAt } : {}) },
+    }));
+    return { data: { deployments: { edges } } };
   }
   if (q.includes("workspace(")) {
     log.billingReads = (log.billingReads || 0) + 1;
