@@ -99,4 +99,30 @@ describe("Sound Assignments operator client", () => {
     await client.soundOperatorApi("/sync", { method: "POST" })
     expect(csrfHeader()).toBe("session-token")
   })
+
+  it.each([
+    ["an unregistered route", new Response("Not Found", { status: 404, headers: { "Content-Type": "text/html" } })],
+    ["the SPA fallback", new Response("<!doctype html>", { status: 200, headers: { "Content-Type": "text/html" } })],
+  ])("keeps working without a session when the Hub lacks the session endpoint (%s)", async (_, response) => {
+    fetchMock.mockResolvedValueOnce(response)
+    await expect(client.operatorSession()).resolves.toBe(true)
+    expect(client.operatorLoginAvailable()).toBe(false)
+
+    respond({})
+    await client.soundOperatorApi("/sync", { method: "POST" })
+    expect(csrfHeader()).toBeNull()
+
+    const expired = vi.fn()
+    window.addEventListener(client.SOUND_OPERATOR_EXPIRED, expired)
+    try {
+      respond({ error: "Operator login required." }, 401)
+      await expect(client.soundOperatorApi("/sounds")).rejects.toThrow("Operator login required.")
+      expect(expired).toHaveBeenCalledOnce()
+      expect(client.operatorLoginAvailable()).toBe(true)
+      await expect(client.soundOperatorApi("/sounds")).rejects.toThrow("Operator login required.")
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+    } finally {
+      window.removeEventListener(client.SOUND_OPERATOR_EXPIRED, expired)
+    }
+  })
 })

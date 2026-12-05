@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/dialog"
 import {
   operatorLogin,
+  operatorLoginAvailable,
   operatorLogout,
   operatorSession,
   soundOperatorApi as api,
@@ -248,11 +249,16 @@ export default function SoundAssignments() {
       </div>
     )
   }
-  return <SoundAssignmentsWorkspace onLogout={signOut} loggingOut={loggingOut} />
+  return (
+    <SoundAssignmentsWorkspace
+      onLogout={operatorLoginAvailable() ? signOut : undefined}
+      loggingOut={loggingOut}
+    />
+  )
 }
 
 function SoundAssignmentsWorkspace({ onLogout, loggingOut }: {
-  onLogout: () => Promise<void>
+  onLogout?: () => Promise<void>
   loggingOut: boolean
 }) {
   const [posters, setPosters] = useState<Poster[]>([])
@@ -359,6 +365,7 @@ function SoundAssignmentsWorkspace({ onLogout, loggingOut }: {
   // ---- Mutations ----
 
   async function logOut() {
+    if (!onLogout) return
     setError(null)
     try {
       await onLogout()
@@ -605,9 +612,11 @@ function SoundAssignmentsWorkspace({ onLogout, loggingOut }: {
           )}
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" onClick={logOut} disabled={loggingOut}>
-            {loggingOut ? "Signing out…" : "Sign out"}
-          </Button>
+          {onLogout && (
+            <Button variant="outline" onClick={logOut} disabled={loggingOut}>
+              {loggingOut ? "Signing out…" : "Sign out"}
+            </Button>
+          )}
           <Button variant="outline" onClick={syncSounds} disabled={syncing}>
             {syncing ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : <RefreshCw className="w-4 h-4 mr-2" />}
             Sync Sounds
