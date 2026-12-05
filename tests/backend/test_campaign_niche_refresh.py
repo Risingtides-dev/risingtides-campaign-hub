@@ -291,7 +291,6 @@ def _put(client, slug, body, headers=None):
 
 def test_captions_written_back_go_to_the_crm_page_first_and_are_then_stored(db, client, monkeypatch):
     monkeypatch.setenv('NOTION_API_KEY', 'test-only')
-    monkeypatch.delenv('HUB_WRITE_KEY', raising=False)
     db.save_campaign('active', {'title': 'Active', 'notion_page_id': 'crm-active',
                                 'internal_captions': 'old line'})
     response = Mock(status_code=200)
@@ -353,17 +352,19 @@ def test_a_campaign_without_a_crm_page_keeps_its_captions_here_only(db, client, 
 
 
 def test_the_write_back_checks_its_key_when_one_is_set(db, client, monkeypatch):
-    monkeypatch.setenv('HUB_WRITE_KEY', 'shared-secret')
+    monkeypatch.setenv('HUB_WRITE_KEY', 'shared-secret-of-at-least-32-characters')
     db.save_campaign('manual', {'title': 'Manual'})
     assert _put(client, 'manual', {'internal_captions': 'x', 'expected': None}).status_code == 401
     assert _put(client, 'manual', {'internal_captions': 'x', 'expected': None},
                 {'X-Hub-Write-Key': 'wrong'}).status_code == 401
     assert _put(client, 'manual', {'internal_captions': 'x', 'expected': None},
-                {'X-Hub-Write-Key': 'shared-secret'}).status_code == 200
+                {'X-Hub-Write-Key': 'shared-secret-of-at-least-32-characters'}).status_code == 200
+    monkeypatch.delenv('HUB_WRITE_KEY')
+    unconfigured = _put(client, 'manual', {'internal_captions': 'y', 'expected': 'x'})
+    assert (unconfigured.status_code, unconfigured.get_json()['code']) == (503, 'hub_write_unconfigured')
 
 
 def test_the_write_back_refuses_bad_bodies_by_name(db, client, monkeypatch):
-    monkeypatch.delenv('HUB_WRITE_KEY', raising=False)
     db.save_campaign('manual', {'title': 'Manual'})
     assert _put(client, 'manual', {'internal_captions': 'x'}).status_code == 400
     assert _put(client, 'manual', {'internal_captions': 5, 'expected': None}).status_code == 400

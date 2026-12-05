@@ -1,6 +1,8 @@
 """Integration tests for the /api/campaign(s) endpoints."""
 from __future__ import annotations
 
+import os
+
 import pytest
 
 
@@ -236,6 +238,7 @@ class TestCreateCampaign:
                 response = thread_client.post(
                     "/api/campaign/create",
                     json={"title": title, "official_sound": url},
+                    headers={"X-Hub-Write-Key": os.environ["HUB_WRITE_KEY"]},
                 )
                 return response.status_code, response.get_json()
 

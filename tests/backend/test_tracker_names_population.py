@@ -31,30 +31,30 @@ TRACKER_ID = "aabbccdd-1234-5678-abcd-123456789abc"
 PATCH_URL = f"/api/trackers/{TRACKER_ID.upper()}"
 
 
-def test_uppercase_patch_updates_and_clears_canonical_overlays(anon_client, db, monkeypatch):
+def test_uppercase_patch_updates_and_clears_canonical_overlays(client, db, monkeypatch):
     monkeypatch.setattr(trackers, "list_tracker_campaigns", lambda: [{"id": TRACKER_ID, "name": "Live Name"}])
     group_id = db.create_tracker_group("label", "Label")["id"]
     db.save_campaign("my-campaign", {"title": "Hub Title"})
 
-    response = anon_client.patch(PATCH_URL, json={"group_id": str(group_id), "campaign_slug": " my-campaign "})
+    response = client.patch(PATCH_URL, json={"group_id": str(group_id), "campaign_slug": " my-campaign "})
     assert response.status_code == 200
     assert response.json == {"ok": True, "id": TRACKER_ID, "group_id": group_id, "campaign_slug": "my-campaign"}
     assert db.get_tracker_assignments() == {TRACKER_ID: group_id}
     assert db.get_tracker_campaign_links() == {TRACKER_ID: "my-campaign"}
     assert db.get_tracker_names() == {TRACKER_ID: "Live Name"}
     assert _list_tracker_ids() == [TRACKER_ID]
-    row, = anon_client.get("/api/trackers").json
+    row, = client.get("/api/trackers").json
     assert (row["id"], row["group_id"], row["campaign_slug"], row["name"]) == (
         TRACKER_ID, group_id, "my-campaign", "Live Name",
     )
 
-    response = anon_client.patch(PATCH_URL, json={"group_id": None, "campaign_slug": "null"})
+    response = client.patch(PATCH_URL, json={"group_id": None, "campaign_slug": "null"})
     assert response.status_code == 200
     assert response.json == {"ok": True, "id": TRACKER_ID, "group_id": None, "campaign_slug": None}
     assert db.get_tracker_assignments() == db.get_tracker_campaign_links() == {}
     assert db.get_tracker_names() == {TRACKER_ID: "Live Name"}
     assert _list_tracker_ids() == [TRACKER_ID]
-    row, = anon_client.get("/api/trackers").json
+    row, = client.get("/api/trackers").json
     assert row["group_id"] is None and row["campaign_slug"] is None
 
 
@@ -67,13 +67,13 @@ def test_uppercase_patch_updates_and_clears_canonical_overlays(anon_client, db, 
     {"group_id": 2**31, "campaign_slug": None},
     ["group_id"],
 ])
-def test_invalid_patch_leaves_overlays_intact(anon_client, db, monkeypatch, payload):
+def test_invalid_patch_leaves_overlays_intact(client, db, monkeypatch, payload):
     monkeypatch.setattr(trackers, "list_tracker_campaigns", lambda: [])
     group_id = db.create_tracker_group("label", "Label")["id"]
     db.set_tracker_assignment(TRACKER_ID, group_id)
     db.set_tracker_campaign_link(TRACKER_ID, "original", display_name="Original")
 
-    response = anon_client.patch(PATCH_URL, json=payload)
+    response = client.patch(PATCH_URL, json=payload)
     assert response.status_code == 400
     assert db.get_tracker_assignments() == {TRACKER_ID: group_id}
     assert db.get_tracker_campaign_links() == {TRACKER_ID: "original"}

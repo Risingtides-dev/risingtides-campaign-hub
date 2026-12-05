@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 
-_MIGRATION_KEY = "migration-test-secret"
+_MIGRATION_KEY = "migration-test-secret-at-least-32-chars"
 _MIGRATION_HEADERS = {"X-Hub-Write-Key": _MIGRATION_KEY}
 
 
@@ -46,8 +46,9 @@ class TestCampaignFullMigration:
         response = client.post("/api/migrate/campaign-full?overwrite=1", json={
             "slug": "protected_campaign", "campaign": {"title": "Disabled", "budget": 0},
         }, headers=_MIGRATION_HEADERS)
+        # The app-wide write gate answers before the route's own check.
         assert response.status_code == 503
-        assert response.get_json()["code"] == "migration_auth_unconfigured"
+        assert response.get_json()["code"] == "hub_write_unconfigured"
         saved = db.get_campaign("protected_campaign")
         assert saved["title"] == "Protected"
         assert saved["budget"] == 100

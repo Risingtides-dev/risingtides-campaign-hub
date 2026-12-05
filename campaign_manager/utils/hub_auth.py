@@ -72,3 +72,34 @@ def guard_mutating_methods():
     if request.method in SAFE_METHODS:
         return None
     return hub_write_guard()
+
+
+# Mutating endpoints with their own independent credential checks.
+WRITE_GATE_EXEMPT_ENDPOINTS = frozenset({
+    "payouts.payout_lookup",    # creator link token
+    "payouts.creator_dashboard",  # creator link token
+    "payouts.payout_submit",    # creator link token
+    "slack_events.slack_events",  # Slack v0 signature
+    "webhooks.notion_webhook",  # NOTION_WEBHOOK_SECRET
+})
+# Payout admin key and staff sign-in/sign-out.
+WRITE_GATE_EXEMPT_PREFIXES = ("payouts.admin_", "payout_batches.", "staff_auth.")
+
+
+def write_gate_exempt(endpoint: str) -> bool:
+    return endpoint in WRITE_GATE_EXEMPT_ENDPOINTS or endpoint.startswith(WRITE_GATE_EXEMPT_PREFIXES)
+
+
+def install_write_gate(app) -> None:
+    """Require the Hub write key on every non-exempt mutating request.
+
+    Registered after staff access so sign-in, origin and service-grant
+    checks answer first; this hook only adds the key requirement.
+    """
+
+    @app.before_request
+    def require_hub_write_key_for_mutations():
+        endpoint = request.endpoint
+        if request.method in SAFE_METHODS or not endpoint or write_gate_exempt(endpoint):
+            return None
+        return hub_write_guard()
