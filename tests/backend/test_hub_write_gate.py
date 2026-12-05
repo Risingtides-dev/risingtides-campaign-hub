@@ -317,3 +317,83 @@ class TestNotionWebhookExempt:
         monkeypatch.delenv("NOTION_WEBHOOK_SECRET")
         unconfigured = client.post("/api/webhooks/notion", json={})
         assert (unconfigured.status_code, _code(unconfigured)) == (503, "notion_webhook_unconfigured")
+
+
+_SENTINEL = "/api/inbox"
+_SENTINEL_METHOD = "post"
+_PUT_ROUTE = "/api/campaign/x/internal-captions"
+
+
+class TestKeyValidation:
+    @pytest.fixture(autouse=True)
+    def _sentinel_app(self, app):
+        _sentinels(app)
+        return app
+
+    def _send(self, app, headers=None):
+        return getattr(app.test_client(), _SENTINEL_METHOD)(_SENTINEL, headers=headers or {}, json={})
+
+    def test_unset_key_answers_503(self, app, monkeypatch):
+        monkeypatch.delenv("HUB_WRITE_KEY")
+        response = self._send(app, HDR)
+        assert (response.status_code, _code(response)) == (503, "hub_write_unconfigured")
+
+    def test_31_char_key_answers_503(self, app, monkeypatch):
+        short = "k" * 31
+        monkeypatch.setenv("HUB_WRITE_KEY", short)
+        response = self._send(app, {"X-Hub-Write-Key": short})
+        assert (response.status_code, _code(response)) == (503, "hub_write_unconfigured")
+
+    def test_32_char_key_is_accepted(self, app, monkeypatch):
+        exact = "k" * 32
+        monkeypatch.setenv("HUB_WRITE_KEY", exact)
+        response = self._send(app, {"X-Hub-Write-Key": exact})
+        assert response.status_code == 200
+        assert response.get_json() == {"sentinel": "inbox.inbox_add"}
+
+    def test_wrong_key_answers_401(self, app):
+        response = self._send(app, {"X-Hub-Write-Key": "wrong"})
+        assert (response.status_code, _code(response)) == (401, "unauthorized")
+
+    def test_missing_header_answers_401(self, app):
+        response = self._send(app)
+        assert (response.status_code, _code(response)) == (401, "unauthorized")
+
+    def test_non_ascii_header_answers_401(self, app):
+        response = self._send(app, {"X-Hub-Write-Key": KEY[:-1] + "\u00e9"})
+        assert (response.status_code, _code(response)) == (401, "unauthorized")
+
+    def test_correct_key_passes_the_gate(self, app):
+        response = self._send(app, HDR)
+        assert response.status_code == 200
+        assert response.get_json() == {"sentinel": "inbox.inbox_add"}
+
+
+class TestRateLimiting:
+    @pytest.fixture(autouse=True)
+    def _sentinel_app(self, app):
+        _sentinels(app)
+        return app
+
+    def test_eleventh_failure_from_one_ip_answers_429(self, app):
+        client = app.test_client()
+        send = getattr(client, _SENTINEL_METHOD)
+        statuses = [send(_SENTINEL, headers={"X-Hub-Write-Key": "wrong"}).status_code for _ in range(11)]
+        assert statuses == [401] * 10 + [429]
+
+    def test_correct_key_still_passes_after_limit(self, app):
+        client = app.test_client()
+        send = getattr(client, _SENTINEL_METHOD)
+        for _ in range(11):
+            send(_SENTINEL, headers={"X-Hub-Write-Key": "wrong"})
+        assert send(_SENTINEL, headers=HDR).status_code == 200
+
+
+class TestOptionsUnblocked:
+    @pytest.mark.parametrize("path", [_SENTINEL, _PUT_ROUTE])
+    def test_options_is_never_blocked_by_the_gate(self, app, monkeypatch, path):
+        _sentinels(app)
+        monkeypatch.delenv("HUB_WRITE_KEY")
+        response = app.test_client().options(path)
+        assert response.status_code not in (401, 403, 429, 503)
+        assert _code(response) not in ("unauthorized", "hub_write_unconfigured")
