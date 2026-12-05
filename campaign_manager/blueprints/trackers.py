@@ -74,7 +74,8 @@ def _resolve_tracker_display_name(tracker_id: str, campaign_slug: str) -> str:
 
     tracker_api_error: str | None = None
 
-    # 1. TidesTracker is the source of truth for tracker names.
+    # 1. TidesTracker is the source of truth. Prefer display_name (effective
+    # name) over the canonical name when seeding tracker_names.
     try:
         for t in list_tracker_campaigns():
             if (t.get("id") or "") == tid:
