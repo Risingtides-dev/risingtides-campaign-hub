@@ -17,20 +17,29 @@ fails=0
 ok()   { echo "PASS $1"; }
 bad()  { echo "FAIL $1"; fails=$((fails+1)); }
 expect() { [ "$2" = "$3" ] && ok "$1" || bad "$1 (want $3, got $2)"; }
-tick() { curl -s -o /dev/null "$W/__scheduled?cron=*+*+*+*+*"; sleep 1; }
+tick() { curl -fsS -o /dev/null "$W/__scheduled?cron=*+*+*+*+*" || bad "scheduled tick failed"; sleep 1; }
 set_() { curl -s -o /dev/null -X POST -H 'Content-Type: application/json' -d "$1" "$M/__set"; }
 L() { curl -s "$M/__log"; }
 ncalls() { L | jq '.calls|length'; }
 calls_since() { L | jq -c --argjson n "$1" '[.calls[$n:][]|[.op,(.id//.service)]]'; }
+read_streak() { wrangler kv key get state --text --binding WATCHDOG --local --persist-to "$TMP/state" | jq -r '.read_fail_streak'; }
+
+start_worker() {
+  wrangler dev --port "$DEV_PORT" --ip 127.0.0.1 --test-scheduled --persist-to "$TMP/state" \
+    --env-file "$1" \
+    --var "RAILWAY_API:$M/graphql" --var "GITHUB_API_BASE:$M" --var "WORKSPACE_ID:$2" \
+    --var "COOLDOWN_S:60" --var "WATCH:$3" \
+    >> "$TMP/dev.log" 2>&1 & DEV_PID=$!
+  for _ in $(seq 1 240); do
+    kill -0 "$DEV_PID" 2>/dev/null || break
+    curl -s -o /dev/null "$W/" && return
+    sleep 1
+  done
+  echo "wrangler dev did not start"; tail -30 "$TMP/dev.log"; exit 1
+}
 
 node tests/mock.mjs "$MOCK_PORT" > "$TMP/mock.log" 2>&1 & MOCK_PID=$!
-wrangler dev --port "$DEV_PORT" --ip 127.0.0.1 --test-scheduled --persist-to "$TMP/state" \
-  --env-file "$TMP/secrets.env" \
-  --var "RAILWAY_API:$M/graphql" --var "GITHUB_API_BASE:$M" --var "WORKSPACE_ID:abc-123" \
-  --var "COOLDOWN_S:60" --var "WATCH:$WATCH" \
-  > "$TMP/dev.log" 2>&1 & DEV_PID=$!
-for _ in $(seq 1 240); do curl -s -o /dev/null "$W/" && break; sleep 1; done
-curl -s -o /dev/null "$W/" || { echo "wrangler dev did not start"; tail -30 "$TMP/dev.log"; exit 1; }
+start_worker "$TMP/secrets.env" abc-123 "$WATCH"
 
 echo "== everything running"
 tick
@@ -93,11 +102,55 @@ set_ '{"billing":{"over":false,"usage":20,"hard":200}}'
 n=$(ncalls); tick
 expect "cap lifted: brought back"           "$(calls_since "$n")" '[["redeploy","lab-old"]]'
 
-echo "== paused"
-wrangler kv key put paused 1 --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
-set_ '{"services":{"pg":{"latest":null,"active":[]}}}'
+echo "== pause: nonblank value suppresses actions; a stopped service stays stopped"
+# Redeploy requests do not change the mock inventory. Mark lab healthy after its restore.
+set_ '{"services":{"lab":{"latest":"SUCCESS","active":[["lab-new","SUCCESS"]]},"app":{"latest":null,"active":[]}}}'
+wrangler kv key put paused "1" --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null || exit 1
 n=$(ncalls); tick
-expect "no actions while paused"            "$(calls_since "$n")" '[]'
+expect "no actions while paused (nonblank)"   "$(calls_since "$n")" '[]'
+
+echo "== pause: blank/whitespace value is treated as absent (not paused)"
+wrangler kv key put paused "   " --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null || exit 1
+n=$(ncalls); tick
+expect "blank pause permits recovery"       "$(calls_since "$n")" '[["deploy","app"]]'
+
+echo "== pause: resume by deleting the key"
+wrangler kv key delete paused --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null || exit 1
+set_ '{"services":{"app":{"latest":"SUCCESS","active":[["app-new","SUCCESS"]]},"pg":{"latest":null,"active":[]}}}'
+n=$(ncalls); tick
+expect "deleting pause permits recovery"   "$(calls_since "$n")" '[["deploy","pg"]]'
+set_ '{"services":{"pg":{"latest":"SUCCESS","active":[["pg-new2","SUCCESS"]]}}}'
+tick
+expect "prior incident closed"              "$(L | jq '[.issues[]|select(.state=="open")]|length')" 0
+
+echo "== Railway read failures: streak alert fires once after 5 consecutive failures"
+set_ '{"failRailway":true}'
+n_issues=$(L | jq '.issues|length')
+for _ in $(seq 1 4); do tick; done
+expect "no alert before 5 failures"  "$(L | jq '.issues|length')" "$n_issues"
+tick
+expect "alert at 5th failure"        "$(L | jq '.issues|length')" "$((n_issues+1))"
+L | jq -r ".issues[$n_issues].body" | grep -q 'failed to read Railway' \
+  && ok "read-fail alert text correct" || bad "read-fail alert text correct"
+n_comments=$(L | jq '.comments|length')
+tick
+expect "no second alert"             "$(L | jq '.issues|length')" "$((n_issues+1))"
+expect "no duplicate alert comment"  "$(L | jq '.comments|length')" "$n_comments"
+
+echo "== Railway read failure: normal evaluation resumes after Railway recovers"
+set_ '{"failRailway":false}'
+n=$(ncalls); tick
+expect "no recovery mutations"       "$(calls_since "$n")" '[]'
+expect "successful read clears streak" "$(read_streak)" 0
+
+echo "== no Railway token: malformed config leaves the streak unchanged"
+printf '%s\n' 'GITHUB_TOKEN=fake-github-token' > "$TMP/unarmed.env"
+for workspace in invalid abc-123; do
+  kill "$DEV_PID"; wait "$DEV_PID" 2>/dev/null
+  start_worker "$TMP/unarmed.env" "$workspace" invalid
+  tick
+  expect "unarmed with WORKSPACE_ID=$workspace and invalid WATCH" "$(read_streak)" 0
+done
 
 echo "== secrets never logged"
 grep -q -e fake-railway-token -e fake-github-token "$TMP/dev.log" && bad "a token appeared in the Worker log" || ok "no token in the Worker log"

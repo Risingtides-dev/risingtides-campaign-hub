@@ -21,6 +21,8 @@ pub const MAX_ACTIONS_PER_TICK: usize = 10;
 pub const MAX_OUTBOX: usize = 20;
 /// Every alert issue carries this exact line, so later updates find the same issue.
 pub const ISSUE_KEY_LINE: &str = "key: RAILWAY-WATCHDOG";
+/// Alert once after this many consecutive Railway inventory or config read failures.
+pub const READ_FAIL_ALERT_THRESHOLD: u32 = 5;
 
 // ---------- config ----------
 
@@ -304,6 +306,9 @@ pub struct State {
     /// Alert messages not yet delivered, oldest first.
     #[serde(default)]
     pub outbox: Vec<Msg>,
+    /// Consecutive Railway inventory or watch-config read failures; resets on a good read.
+    #[serde(default)]
+    pub read_fail_streak: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,6 +368,45 @@ impl State {
             self.push(MsgKind::Comment, String::new(), text);
         }
     }
+}
+
+// ---------- read-failure tracking ----------
+
+/// Increment the consecutive Railway read-failure streak and alert once at the threshold.
+/// Call this on any Railway inventory or watch-config failure; skip for missing-token early exits.
+pub fn record_read_failure(st: &mut State, now: i64) {
+    st.read_fail_streak += 1;
+    if st.read_fail_streak == READ_FAIL_ALERT_THRESHOLD {
+        st.report(now, read_fail_text(st.read_fail_streak));
+    }
+}
+
+// ---------- paused path ----------
+
+/// When actions are paused (KV read error or nonblank `paused` key), skip recovery and
+/// preserve saved attempts and health state. Still close an open incident if all watched
+/// services appear up — the normal lease-release path.
+pub fn actions_paused(inp: &Inputs, mut st: State) -> State {
+    // Don't expire tries or health_fails so the attempt budget is intact when pause lifts.
+    let phases: BTreeMap<&str, Phase> = inp
+        .services
+        .iter()
+        .map(|s| (s.key.as_str(), phase(s)))
+        .collect();
+    let all_ok = inp
+        .services
+        .iter()
+        .all(|s| phases[s.key.as_str()] == Phase::Up);
+    if all_ok {
+        if let Some(inc) = st.incident.take() {
+            st.push(
+                MsgKind::Close,
+                String::new(),
+                resolved_text(inc.opened_at, inp.now),
+            );
+        }
+    }
+    st
 }
 
 // ---------- the decision ----------
@@ -648,6 +692,14 @@ fn cap_text(b: Billing, down: usize) -> String {
          the workspace is under its cap again, the watchdog brings everything back on its own.",
         money(b.usage),
         money(b.hard_limit)
+    )
+}
+
+fn read_fail_text(streak: u32) -> String {
+    format!(
+        "The watchdog has failed to read Railway {streak} times in a row. It is still running and \
+         will keep trying, but it cannot see the current service state. If this continues, \
+         check the Railway API key and the WORKSPACE_ID / WATCH configuration."
     )
 }
 
@@ -1220,6 +1272,163 @@ mod tests {
         assert!(!body_has_key("key: RAILWAY-WATCHDOG-OTHER"));
         assert_eq!(fmt_et(1_791_287_027), "Tue Oct 6, 7:43 AM EDT");
         assert_eq!(fmt_et(1_796_000_000), "Sun Nov 29, 7:53 PM EST");
+    }
+
+    // ---- actions_paused / fail-closed pause ----
+
+    #[test]
+    fn paused_does_not_revive_stopped_service() {
+        let s = [down("app", false)];
+        let h = BTreeMap::new();
+        let st = actions_paused(
+            &Inputs {
+                now: T0,
+                services: &s,
+                health: &h,
+                billing: None,
+            },
+            State::default(),
+        );
+        // No tries recorded, no actions queued.
+        assert!(st.tries.is_empty());
+        assert!(st.outbox.is_empty());
+        assert!(st.incident.is_none());
+    }
+
+    #[test]
+    fn paused_preserves_tries_and_health_fails() {
+        let initial = State {
+            tries: [("env1/app".into(), vec![T0])].into(),
+            health_fails: [("env1/app".into(), 2u32)].into(),
+            ..Default::default()
+        };
+        let s = [down("app", false)];
+        let h = BTreeMap::new();
+        let st = actions_paused(
+            &Inputs {
+                now: T0 + 60,
+                services: &s,
+                health: &h,
+                billing: None,
+            },
+            initial.clone(),
+        );
+        assert_eq!(st.tries, initial.tries, "tries not expired while paused");
+        assert_eq!(
+            st.health_fails, initial.health_fails,
+            "health streak preserved"
+        );
+    }
+
+    #[test]
+    fn paused_closes_incident_when_all_services_up() {
+        let mut initial = State {
+            incident: Some(Incident {
+                opened_at: T0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        initial.push(
+            MsgKind::Open,
+            "Railway down".into(),
+            "Postgres stopped".into(),
+        );
+        let s = [up("Postgres", true), up("app", false)];
+        let h = BTreeMap::new();
+        let st = actions_paused(
+            &Inputs {
+                now: T0 + 300,
+                services: &s,
+                health: &h,
+                billing: None,
+            },
+            initial,
+        );
+        assert!(
+            st.incident.is_none(),
+            "incident cleared when all up while paused"
+        );
+        assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Close);
+        assert!(st.outbox.last().unwrap().text.contains("about 5 minutes"));
+    }
+
+    #[test]
+    fn paused_does_not_close_incident_while_service_down() {
+        let initial = State {
+            incident: Some(Incident {
+                opened_at: T0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let s = [down("app", false)];
+        let h = BTreeMap::new();
+        let st = actions_paused(
+            &Inputs {
+                now: T0 + 60,
+                services: &s,
+                health: &h,
+                billing: None,
+            },
+            initial,
+        );
+        assert!(
+            st.incident.is_some(),
+            "incident stays open while service is down"
+        );
+        assert!(st.outbox.is_empty());
+    }
+
+    // ---- record_read_failure ----
+
+    #[test]
+    fn read_fail_streak_alerts_at_threshold() {
+        let mut st = State::default();
+        for i in 1..READ_FAIL_ALERT_THRESHOLD {
+            record_read_failure(&mut st, T0);
+            assert_eq!(st.read_fail_streak, i);
+            assert!(st.outbox.is_empty(), "no alert before threshold");
+        }
+        record_read_failure(&mut st, T0);
+        assert_eq!(st.read_fail_streak, READ_FAIL_ALERT_THRESHOLD);
+        assert_eq!(st.outbox.len(), 1, "alert fired at threshold");
+        assert!(st.outbox[0].text.contains("failed to read Railway"));
+    }
+
+    #[test]
+    fn read_fail_streak_alerts_only_once() {
+        let mut st = State::default();
+        for _ in 0..READ_FAIL_ALERT_THRESHOLD + 3 {
+            record_read_failure(&mut st, T0);
+        }
+        assert_eq!(
+            st.outbox.len(),
+            1,
+            "only one alert no matter how many failures"
+        );
+    }
+
+    #[test]
+    fn read_fail_streak_preserves_incident_and_tries() {
+        let mut st = State {
+            incident: Some(Incident {
+                opened_at: T0,
+                ..Default::default()
+            }),
+            tries: [("env1/app".into(), vec![T0])].into(),
+            ..Default::default()
+        };
+        let incident_before = st.incident.clone();
+        let tries_before = st.tries.clone();
+        for _ in 0..READ_FAIL_ALERT_THRESHOLD + 1 {
+            record_read_failure(&mut st, T0 + 60);
+        }
+        assert_eq!(
+            st.incident, incident_before,
+            "incident untouched on read failures"
+        );
+        assert_eq!(st.tries, tries_before, "tries untouched on read failures");
     }
 }
 

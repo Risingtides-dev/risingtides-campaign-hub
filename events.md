@@ -648,3 +648,12 @@ area:      [backend]
 
 Root-caused the ~3 s `GET /api/campaigns`: Cloudflare (162.158.155.159) polls it every minute with the all-campaigns variant (the `get_campaigns slow` log line shows completion=None, n=552), so every poll loads every campaign's matched_videos (rows ~2.0 s) plus the stats pass (~1.3 s) and nothing is shared between polls. No N+1 and no live upstream call remain in the path (the tracker pre-warm is already stale-while-revalidate). Added a per-worker stale-while-revalidate cache on the list response (30 s fresh via CAMPAIGNS_LIST_CACHE_TTL_SECONDS, served stale up to 300 s while one background thread rebuilds, cleared by any successful API write, 32-key bound, X-Hub-Cache header). A plain 30 s TTL would never hit a 60 s poller, hence stale-serving. Response body unchanged. tests/backend/test_campaign_list_cache.py proves equality with the cache off, zero queries on a warm hit, and cold 0.3 s vs warm under 0.1 s; tests/backend passes (1213). Read-only prod checks: outreach_messages.platform exists (varchar), so the #322 gate is satisfied; no prod writes.
 _________________________________________________________________________________
+_________________________________________________________________________________
+time:      [23:38] [12-04-26]
+agent:     [claude] [sonnet 4.6]
+worktree:  claude/issue-369-fail-closed-pause-railway-failures
+type:      [feature]
+area:      [infra]
+
+Added fail-closed pause and Railway read-failure alerting to tools/railway-watchdog (issue #369, part of #255). KV `paused` read now fails closed: an error is treated as nonblank so a flaky KV never re-enables recovery during maintenance; absent and whitespace-only values permit normal checks. Added `actions_paused()` in core.rs — when paused it preserves saved attempts and health state, skips recovery, and still closes an open incident if all services come back up. Added `read_fail_streak` to State and `record_read_failure()`: WORKSPACE_ID, WATCH, and Railway query failures each increment a consecutive-failure counter; a single alert fires at 5 and the streak resets on a successful read. Missing-token path stays unarmed. Updated mock.mjs with `failRailway` flag, expanded smoke.sh with pause/blank/delete and Railway-failure-streak scenarios, added read-failure section to README, and recorded ownership + rollout holds in tools/railway-watchdog/AGENTS.md and root AGENTS.md. All cargo checks clean (fmt, test, clippy, check wasm32).
+_________________________________________________________________________________
