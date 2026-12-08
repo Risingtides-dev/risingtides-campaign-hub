@@ -153,19 +153,48 @@ fn edges<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a Value> {
         .filter_map(|e| e.get("node"))
 }
 
+/// `<list_key>.pageInfo.hasNextPage` of a connection; absent means no further page.
+pub fn has_next_page(node: &Value, list_key: &str) -> bool {
+    node.get(list_key)
+        .and_then(|x| x.get("pageInfo"))
+        .and_then(|x| x.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// What one read of the Railway inventory shows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    /// The watched services, in WATCH order.
+    pub services: Vec<Svc>,
+    /// Watched environment ids Railway did not list (a typo or a deleted environment).
+    pub missing: Vec<String>,
+    /// A nested page was cut short (a project's environments, or a watched environment's
+    /// service instances), so `services` and `missing` may be incomplete.
+    pub truncated: bool,
+}
+
 /// Turn the `projects(workspaceId)` answer into the watched services. Also returns the
-/// watched environment ids Railway did not list (a typo or a deleted environment).
-pub fn collect(data: &Value, watch: &[WatchEnv]) -> (Vec<Svc>, Vec<String>) {
+/// watched environment ids Railway did not list (a typo or a deleted environment) and
+/// whether a nested page was truncated.
+pub fn collect(data: &Value, watch: &[WatchEnv]) -> View {
     let mut found = BTreeSet::new();
+    let mut truncated = false;
     let mut by_env: BTreeMap<String, Vec<Svc>> = BTreeMap::new();
     for p in edges(data, "projects") {
         let project = s(p, "name").unwrap_or_default();
+        if has_next_page(p, "environments") {
+            truncated = true;
+        }
         for e in edges(p, "environments") {
             let Some(env_id) = s(e, "id") else { continue };
             let Some(w) = watch.iter().find(|w| w.env == env_id) else {
                 continue;
             };
             found.insert(env_id.clone());
+            if has_next_page(e, "serviceInstances") {
+                truncated = true;
+            }
             let place = format!("{project} / {}", s(e, "name").unwrap_or_default());
             for si in edges(e, "serviceInstances") {
                 let (Some(service_id), Some(name)) = (s(si, "serviceId"), s(si, "serviceName"))
@@ -211,7 +240,11 @@ pub fn collect(data: &Value, watch: &[WatchEnv]) -> (Vec<Svc>, Vec<String>) {
         .map(|w| w.env.clone())
         .filter(|e| !found.contains(e))
         .collect();
-    (out, missing)
+    View {
+        services: out,
+        missing,
+        truncated,
+    }
 }
 
 pub const DEPLOYMENT_HISTORY_LIMIT: usize = 20;
@@ -1462,7 +1495,9 @@ mod tests {
             r#"[{"env":"e1","health":{"Postgres":"https://x/health"},"skip":["scratch"]},{"env":"e2"},{"env":"e404"}]"#,
         )
         .unwrap();
-        let (svcs, missing) = collect(&data, &watch);
+        let view = collect(&data, &watch);
+        assert!(!view.truncated);
+        let (svcs, missing) = (view.services, view.missing);
         let got: Vec<(&str, bool, bool, Phase)> = svcs
             .iter()
             .map(|s| (s.name.as_str(), s.image, s.cron, phase(s)))
@@ -1479,6 +1514,39 @@ mod tests {
         assert_eq!(svcs[0].place, "campaign-hub / production");
         assert_eq!(svcs[0].health_url.as_deref(), Some("https://x/health"));
         assert_eq!(missing, ["e404"]);
+    }
+
+    fn one_service_env(env_page_info: Value, si_page_info: Value) -> Value {
+        json!({"projects": {"edges": [
+            {"node": {"name": "campaign-hub", "environments": {"pageInfo": env_page_info, "edges": [
+                {"node": {"id": "e1", "name": "production", "serviceInstances": {"pageInfo": si_page_info, "edges": [
+                    {"node": {"serviceId": "s1", "serviceName": "web", "cronSchedule": null, "source": {"image": null},
+                              "latestDeployment": {"status": "SUCCESS"}, "activeDeployments": [{"id": "d1", "status": "SUCCESS"}]}}
+                ]}}}
+            ]}}}
+        ]}})
+    }
+
+    #[test]
+    fn collect_detects_serviceinstances_next_page() {
+        let watch = parse_watch(r#"[{"env":"e1"}]"#).unwrap();
+        let data = one_service_env(json!({"hasNextPage": false}), json!({"hasNextPage": true}));
+        let view = collect(&data, &watch);
+        assert!(view.truncated);
+        assert_eq!(view.services.len(), 1);
+        assert!(view.missing.is_empty());
+        let clean = one_service_env(json!({"hasNextPage": false}), json!({"hasNextPage": false}));
+        assert!(!collect(&clean, &watch).truncated);
+    }
+
+    #[test]
+    fn collect_detects_environments_next_page() {
+        let watch = parse_watch(r#"[{"env":"e1"},{"env":"e2"}]"#).unwrap();
+        let data = one_service_env(json!({"hasNextPage": true}), json!({"hasNextPage": false}));
+        let view = collect(&data, &watch);
+        assert!(view.truncated);
+        assert_eq!(view.services.len(), 1);
+        assert_eq!(view.missing, ["e2"]);
     }
 
     fn deployment_history(rows: &[(&str, &str, &str)]) -> Value {
@@ -1876,7 +1944,11 @@ mod dry_run {
         .unwrap();
         let data = snap.get("data").unwrap_or(&snap);
         let watch = parse_watch(&std::env::var("WATCH").unwrap()).unwrap();
-        let (svcs, missing) = collect(data, &watch);
+        let View {
+            services: svcs,
+            missing,
+            truncated,
+        } = collect(data, &watch);
         for s in &svcs {
             println!(
                 "{:?}\t{}\t{}{}",
@@ -1887,6 +1959,7 @@ mod dry_run {
             );
         }
         println!("missing environments: {missing:?}");
+        println!("truncated: {truncated}");
         let h = BTreeMap::new();
         let (_, actions) = decide(
             &Inputs {

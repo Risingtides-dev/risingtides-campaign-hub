@@ -230,14 +230,21 @@ mod worker_glue {
                 return (unread(st), vec![]);
             }
         };
-        let (services, missing) = core::collect(&data, &watch);
+        let core::View {
+            services,
+            missing,
+            truncated,
+        } = core::collect(&data, &watch);
         if !missing.is_empty() {
             console_error!("watchdog: Railway does not list watched environment(s) {missing:?}");
+        }
+        if truncated {
+            console_warn!("watchdog: Railway inventory has more pages than were read");
         }
 
         if paused {
             return (
-                core::paused_tick(now_s(), &services, !missing.is_empty(), st),
+                core::paused_tick(now_s(), &services, !missing.is_empty() || truncated, st),
                 vec![],
             );
         }
