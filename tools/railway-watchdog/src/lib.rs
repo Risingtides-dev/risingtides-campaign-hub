@@ -12,7 +12,7 @@ pub mod core;
 
 #[cfg(target_arch = "wasm32")]
 mod worker_glue {
-    use crate::core::{self, Action, BillingRead, Inputs, Lease, Msg, MsgKind, State};
+    use crate::core::{self, Action, BillingRead, Inputs, Lease, Msg, MsgKind, State, View};
     use futures_util::future::{select, Either};
     use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
@@ -191,6 +191,9 @@ mod worker_glue {
         Ok(())
     }
 
+    /// Maximum project pages to fetch per tick (25 items each = up to 200 projects).
+    const MAX_PROJECT_PAGES: usize = 8;
+
     /// Read Railway and propose a decision. Failure to read Railway or the watch settings counts toward
     /// the read-failure streak and changes nothing else. A missing token is not counted. When `paused`,
     /// only the read-only inventory is read (no health checks, billing or actions), read failures are
@@ -223,21 +226,60 @@ mod worker_glue {
                 return (unread(st), vec![]);
             }
         };
-        let data = match rw.query(&services_query(&ws)).await {
-            Ok(d) => d,
-            Err(e) => {
-                console_warn!("watchdog: could not read Railway: {e}");
-                return (unread(st), vec![]);
+        // Paginate the project listing.  Collect all project edges then hand the merged
+        // document to `collect`, which also checks nested pageInfo for further truncation.
+        let mut all_edges: Vec<Value> = Vec::new();
+        let mut page_truncated = false;
+        let mut cursor: Option<String> = None;
+        for page in 0..MAX_PROJECT_PAGES {
+            let q = services_query(&ws, cursor.as_deref());
+            let data = match rw.query(&q).await {
+                Ok(d) => d,
+                Err(e) => {
+                    console_warn!("watchdog: could not read Railway (page {page}): {e}");
+                    return (unread(st), vec![]);
+                }
+            };
+            if let Some(edges) = data["projects"]["edges"].as_array() {
+                all_edges.extend(edges.clone());
             }
-        };
-        let (services, missing) = core::collect(&data, &watch);
+            let has_next = data["projects"]["pageInfo"]["hasNextPage"]
+                .as_bool()
+                .unwrap_or(false);
+            if !has_next {
+                break;
+            }
+            cursor = data["projects"]["pageInfo"]["endCursor"]
+                .as_str()
+                .map(str::to_string);
+            if cursor.is_none() {
+                page_truncated = true;
+                break;
+            }
+            if page + 1 == MAX_PROJECT_PAGES {
+                // Budget exhausted with more pages remaining.
+                page_truncated = true;
+            }
+        }
+
+        let merged = json!({ "projects": { "edges": all_edges } });
+        let View {
+            services,
+            missing,
+            truncated: nested_truncated,
+        } = core::collect(&merged, &watch);
+        let truncated = page_truncated || nested_truncated;
+
         if !missing.is_empty() {
             console_error!("watchdog: Railway does not list watched environment(s) {missing:?}");
+        }
+        if truncated {
+            console_warn!("watchdog: service inventory is truncated (page_truncated={page_truncated} nested={nested_truncated}); deferring all actions");
         }
 
         if paused {
             return (
-                core::paused_tick(now_s(), &services, !missing.is_empty(), st),
+                core::paused_tick(now_s(), &services, !missing.is_empty() || truncated, st),
                 vec![],
             );
         }
@@ -271,6 +313,7 @@ mod worker_glue {
                 services: &services,
                 health: &health,
                 billing,
+                truncated,
             },
             &limits,
             st,
@@ -326,11 +369,19 @@ mod worker_glue {
         }
     }
 
-    fn services_query(ws: &str) -> String {
+    fn services_query(ws: &str, after: Option<&str>) -> String {
+        let after_arg = after
+            .map(|c| format!(r#", after: "{c}""#))
+            .unwrap_or_default();
         format!(
-            r#"{{ projects(workspaceId: "{ws}") {{ edges {{ node {{ name environments {{ edges {{ node {{ id name
-            serviceInstances {{ edges {{ node {{ serviceId serviceName cronSchedule source {{ image }}
-            latestDeployment {{ status }} activeDeployments {{ id status }} }} }} }} }} }} }} }} }} }} }}"#
+            r#"{{ projects(workspaceId: "{ws}", first: 25{after_arg}) {{
+                pageInfo {{ endCursor hasNextPage }}
+                edges {{ node {{ name
+                environments {{ pageInfo {{ hasNextPage }} edges {{ node {{ id name
+                serviceInstances {{ pageInfo {{ hasNextPage }} edges {{ node {{
+                    serviceId serviceName cronSchedule source {{ image }}
+                    latestDeployment {{ status }} activeDeployments {{ id status }}
+                }} }} }} }} }} }} }} }} }} }}"#
         )
     }
 

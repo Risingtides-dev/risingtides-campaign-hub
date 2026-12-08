@@ -10,9 +10,31 @@ $100 hard spending cap, or billing). Nothing restarted them, so the sites stayed
 This is a tiny Cloudflare Worker (Rust, workers-rs). It runs **outside** Railway on purpose:
 anything inside Railway is stopped along with everything else.
 
+## Pagination guard
+
+Railway's project listing is paginated (25 per page). The watchdog fetches up to eight pages
+per tick. A view is **truncated** when:
+
+- the project page budget (8 pages × 25) is exhausted and there are more pages, or
+- any project's `environments` list or any environment's `serviceInstances` list signals a
+  next page (meaning services may be missing from the response).
+
+When the view is truncated, or when no services are returned at all:
+
+- **No recovery actions are taken.** Try counts and health-fail streaks are left untouched.
+- **Any open incident stays open.** Declaring "all clear" on a partial picture would mask
+  an ongoing problem.
+- After **three consecutive** truncated or empty views the watchdog posts one alert and
+  stops re-alerting until a complete view is seen.
+
+An **absent environment** (one the watchdog is configured to watch but Railway no longer
+lists) is different: it is logged but does not block recovery in environments that are
+visible and fully enumerated.
+
 ## What it does, every minute
 
-1. Asks Railway (one API call) for the state of every service in the watched environments.
+1. Asks Railway (up to eight paginated calls) for the state of every service in the
+   watched environments.
 2. Checks the health URLs it was given (Campaign Hub: `/health`).
 3. If something is down:
    - **Spending cap first.** Recovery requires Railway to explicitly report no cap or a cap
