@@ -322,6 +322,47 @@ def test_reply_to_uses_rest_field_name(db):
     assert "replyTo" not in msg
 
 
+def test_button_href_equals_tracker_link(db):
+    _add(db)
+    send = Recorder()
+    tce.run_tracker_email_pass(cfg=_cfg(), send=send)
+    msg = send.calls[0]
+    expected_url = "https://risingtides-tracker.com/uuid-1"
+    assert f'href="{expected_url}"' in msg["html"]
+    assert msg["html"].count(f'href="{expected_url}"') >= 2  # button + fallback
+
+
+def test_reply_line_present_with_reply_to(db):
+    _add(db)
+    send = Recorder()
+    tce.run_tracker_email_pass(cfg=_cfg(reply_to="team@example.test"), send=send)
+    msg = send.calls[0]
+    assert "&middot; Questions? Just reply to this email." in msg["html"]
+    assert "Questions? Just reply to this email." in msg["text"]
+
+
+def test_reply_line_absent_without_reply_to(db):
+    _add(db)
+    send = Recorder()
+    tce.run_tracker_email_pass(cfg=_cfg(reply_to=""), send=send)
+    msg = send.calls[0]
+    assert "Questions?" not in msg["html"]
+    assert "Questions?" not in msg["text"]
+
+
+def test_braces_in_campaign_title_do_not_break_substitution(db):
+    _add(db)
+    with db.get_session() as s:
+        s.query(Campaign).filter_by(slug="c1").update({"song": "Track {Remix}", "artist": ""})
+        s.commit()
+    send = Recorder()
+    tce.run_tracker_email_pass(cfg=_cfg(), send=send)
+    msg = send.calls[0]
+    assert "Track {Remix}" in msg["text"]
+    assert "Track {Remix}" in msg["subject"]
+    assert "Track {Remix}" in msg["html"]
+
+
 def test_dropped_connection_keeps_claim_and_never_resends(db):
     _add(db)
 
