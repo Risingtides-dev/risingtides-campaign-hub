@@ -360,3 +360,59 @@ def test_html_escapes_campaign_text(db):
     tce.run_tracker_email_pass(cfg=_cfg(), send=send)
     assert "<b>x</b>" not in send.calls[0]["html"]
     assert "&lt;b&gt;x&lt;/b&gt;" in send.calls[0]["html"]
+
+
+def _build(cfg=None, *, song="Song", artist="Artist", url="https://risingtides-tracker.com/uuid-1"):
+    c = Campaign(slug="b1", title="T", artist=artist, song=song, client_email=" client@example.test ")
+    return tce.build_message(c, url, cfg or _cfg())
+
+
+def test_build_message_envelope_unchanged():
+    msg = _build(_cfg(reply_to="team@example.test"))
+    assert msg["to"] == "client@example.test"
+    assert msg["from"] == {"address": "campaigns@example.test", "name": "Rising Tides"}
+    assert msg["subject"] == "Your live tracker for Song by Artist"
+    assert msg["reply_to"] == "team@example.test"
+    assert "reply_to" not in _build()
+
+
+def test_html_button_href_is_tracker_link_with_fallback_text():
+    url = "https://risingtides-tracker.com/uuid-1?a=1&b=2"
+    msg = _build(url=url)
+    e_url = "https://risingtides-tracker.com/uuid-1?a=1&amp;b=2"
+    body = msg["html"]
+    assert f'<a href="{e_url}" target="_blank" style="display:inline-block;' in body
+    assert f">{e_url}</a>" in body
+    assert body.count(f'href="{e_url}"') == 2
+    assert "Song by Artist</td>" in body
+    assert "<title>Your live tracker for Song by Artist</title>" in body
+    assert ">Rising Tides</td>" in body
+    assert "{{" not in body and "<style" not in body and "<img" not in body
+    assert msg["text"] == (
+        "Your campaign is live: Song by Artist\n\n"
+        "Videos are going up now. Your tracker shows every post and its views in one place, "
+        "and it updates on its own, so you can check back any time.\n\n"
+        "Open your tracker:\n"
+        f"{url}\n\n"
+        "Rising Tides\n"
+    )
+
+
+def test_reply_line_only_when_reply_to_configured():
+    without = _build()
+    assert "reply to this email" not in without["html"]
+    assert "reply to this email" not in without["text"]
+    with_reply = _build(_cfg(reply_to="team@example.test"))
+    assert "Rising Tides &middot; Questions? Just reply to this email.</td>" in with_reply["html"]
+    assert with_reply["text"].endswith("Rising Tides\n\nQuestions? Just reply to this email.\n")
+
+
+def test_braces_and_specials_in_campaign_text_render_literally():
+    msg = _build(song='{{URL}} {x} & "<i>"', artist="{0}", url='https://t.example/{{LABEL}}?q="a"&b')
+    body = msg["html"]
+    label = "{{URL}} {x} &amp; &quot;&lt;i&gt;&quot; by {0}"
+    assert f"{label}</td>" in body
+    assert "<i>" not in body
+    assert body.count('href="https://t.example/{{LABEL}}?q=&quot;a&quot;&amp;b"') == 2
+    assert msg["text"].startswith('Your campaign is live: {{URL}} {x} & "<i>" by {0}\n')
+    assert msg["subject"] == 'Your live tracker for {{URL}} {x} & "<i>" by {0}'

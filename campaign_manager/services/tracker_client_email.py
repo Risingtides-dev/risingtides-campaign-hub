@@ -158,24 +158,76 @@ def _campaign_label(campaign: Campaign) -> str:
     return song or artist or (campaign.title or "").strip() or "your campaign"
 
 
+# Branded HTML body. Table layout with inline styles only: email clients drop
+# <style> blocks, web fonts, SVG and external CSS. The bgcolor attributes are
+# fallbacks for clients that ignore gradients. Placeholders are filled in one
+# pass by ``_fill_template`` so substituted (untrusted) text is never rescanned.
+TRACKER_EMAIL_HTML_TEMPLATE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="supported-color-schemes" content="dark">
+<title>Your live tracker for {{LABEL}}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#060606;">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:#060606;">Your campaign is live. Follow the results as they come in.</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#060606" style="background-color:#060606;">
+<tr><td align="center" style="padding:32px 16px;">
+<table role="presentation" width="560" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:560px;">
+<tr><td style="padding:0 4px 20px 4px;font-family:Poppins,'Segoe UI',Helvetica,Arial,sans-serif;font-size:13px;line-height:20px;font-weight:700;letter-spacing:3px;color:#FAFCFF;">RISING TIDES</td></tr>
+<tr><td bgcolor="#E100C3" style="height:4px;line-height:4px;font-size:0;background-color:#E100C3;background-image:linear-gradient(90deg,#E100C3 0%,#8500D7 100%);border-radius:12px 12px 0 0;">&nbsp;</td></tr>
+<tr><td bgcolor="#141414" style="background-color:#141414;border-radius:0 0 12px 12px;padding:36px 32px 32px 32px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+<tr><td style="font-family:Poppins,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;font-weight:600;letter-spacing:2px;color:#E100C3;padding-bottom:12px;">YOUR CAMPAIGN IS LIVE</td></tr>
+<tr><td style="font-family:Poppins,'Segoe UI',Helvetica,Arial,sans-serif;font-size:26px;line-height:34px;font-weight:700;color:#FAFCFF;padding-bottom:16px;">{{LABEL}}</td></tr>
+<tr><td style="font-family:Poppins,'Segoe UI',Helvetica,Arial,sans-serif;font-size:16px;line-height:26px;color:#B8B9BB;padding-bottom:28px;">Videos are going up now. Your tracker shows every post and its views in one place, and it updates on its own, so you can check back any time.</td></tr>
+<tr><td style="padding-bottom:28px;">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+<td align="center" bgcolor="#E100C3" style="background-color:#E100C3;background-image:linear-gradient(90deg,#E100C3 0%,#8500D7 100%);border-radius:999px;">
+<a href="{{URL}}" target="_blank" style="display:inline-block;padding:14px 32px;font-family:Poppins,'Segoe UI',Helvetica,Arial,sans-serif;font-size:15px;line-height:20px;font-weight:600;color:#FFFFFF;text-decoration:none;border-radius:999px;">Open your tracker</a>
+</td></tr></table>
+</td></tr>
+<tr><td style="border-top:1px solid #2A2A2A;padding-top:20px;font-family:Poppins,'Segoe UI',Helvetica,Arial,sans-serif;font-size:13px;line-height:20px;color:#909098;">Or paste this link into your browser:<br><a href="{{URL}}" target="_blank" style="color:#B8B9BB;text-decoration:underline;word-break:break-all;">{{URL}}</a></td></tr>
+</table>
+</td></tr>
+<tr><td style="padding:20px 4px 0 4px;font-family:Poppins,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;color:#5A5C63;">{{FROM_NAME}}{{REPLY_LINE}}</td></tr>
+</table>
+</td></tr>
+</table>
+</body>
+</html>
+"""
+
+_PLACEHOLDER_RE = re.compile(r"\{\{(LABEL|URL|FROM_NAME|REPLY_LINE)\}\}")
+_REPLY_TEXT = "Questions? Just reply to this email."
+
+
+def _fill_template(template: str, values: dict) -> str:
+    """Replace every placeholder in one pass; substituted text is not rescanned."""
+    return _PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], template)
+
+
 def build_message(campaign: Campaign, url: str, cfg: EmailConfig) -> dict:
     label = _campaign_label(campaign)
     subject = f"Your live tracker for {label}"
     text = (
-        "Hi,\n\n"
-        f"Your campaign for {label} is live. You can follow its results here:\n"
+        f"Your campaign is live: {label}\n\n"
+        "Videos are going up now. Your tracker shows every post and its views in one place, "
+        "and it updates on its own, so you can check back any time.\n\n"
+        "Open your tracker:\n"
         f"{url}\n\n"
-        "The dashboard updates on its own as videos go up, so you can check back any time.\n\n"
         f"{cfg.from_name}\n"
     )
-    e_label, e_url = html.escape(label), html.escape(url, quote=True)
-    body_html = (
-        "<p>Hi,</p>"
-        f"<p>Your campaign for {e_label} is live. You can follow its results here:<br>"
-        f'<a href="{e_url}">{e_url}</a></p>'
-        "<p>The dashboard updates on its own as videos go up, so you can check back any time.</p>"
-        f"<p>{html.escape(cfg.from_name)}</p>"
-    )
+    if cfg.reply_to:
+        text += f"\n{_REPLY_TEXT}\n"
+    body_html = _fill_template(TRACKER_EMAIL_HTML_TEMPLATE, {
+        "LABEL": html.escape(label),
+        "URL": html.escape(url, quote=True),
+        "FROM_NAME": html.escape(cfg.from_name),
+        "REPLY_LINE": f" &middot; {_REPLY_TEXT}" if cfg.reply_to else "",
+    })
     msg = {
         "to": campaign.client_email.strip(),
         "from": {"address": cfg.from_address, "name": cfg.from_name},
