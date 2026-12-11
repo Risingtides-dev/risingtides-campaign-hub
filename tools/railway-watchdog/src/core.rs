@@ -1974,6 +1974,119 @@ mod tests {
         assert!(collect(&data, &watch).truncated);
     }
 
+    fn two_project_pages_data() -> Value {
+        json!({"projects": {"pageInfo": {"hasNextPage": false}, "edges": [
+            {"node": {"name": "project-a", "environments": {"pageInfo": {"hasNextPage": false}, "edges": [
+                {"node": {"id": "ea", "name": "production", "serviceInstances": {"pageInfo": {"hasNextPage": false}, "edges": [
+                    {"node": {"serviceId": "sa1", "serviceName": "db", "cronSchedule": null, "source": {"image": "pg:17"},
+                              "latestDeployment": {"status": "SUCCESS"}, "activeDeployments": [{"id": "da1", "status": "SUCCESS"}]}}
+                ]}}}
+            ]}}},
+            {"node": {"name": "project-b", "environments": {"pageInfo": {"hasNextPage": false}, "edges": [
+                {"node": {"id": "eb", "name": "production", "serviceInstances": {"pageInfo": {"hasNextPage": false}, "edges": [
+                    {"node": {"serviceId": "sb1", "serviceName": "app", "cronSchedule": null, "source": {"image": null},
+                              "latestDeployment": {"status": "SUCCESS"}, "activeDeployments": [{"id": "db1", "status": "SUCCESS"}]}}
+                ]}}}
+            ]}}}
+        ]}})
+    }
+
+    #[test]
+    fn collect_merges_two_project_pages_without_truncation() {
+        let watch = parse_watch(r#"[{"env":"ea"},{"env":"eb"}]"#).unwrap();
+        let data = two_project_pages_data();
+        let view = collect(&data, &watch);
+        assert!(
+            !view.truncated,
+            "complete two-project merge must not be truncated"
+        );
+        assert_eq!(view.services.len(), 2);
+        assert_eq!(view.services[0].name, "db");
+        assert_eq!(view.services[1].name, "app");
+        assert!(view.missing.is_empty());
+    }
+
+    #[test]
+    fn collect_missing_service_id_marks_truncated() {
+        let watch = parse_watch(r#"[{"env":"ea"}]"#).unwrap();
+        let mut data = two_project_pages_data();
+        data["projects"]["edges"][0]["node"]["environments"]["edges"][0]["node"]
+            ["serviceInstances"]["edges"][0]["node"]
+            .as_object_mut()
+            .unwrap()
+            .remove("serviceId");
+        let view = collect(&data, &watch);
+        assert!(view.truncated, "missing serviceId must mark view truncated");
+        assert!(
+            view.services.is_empty(),
+            "malformed node must not be collected"
+        );
+    }
+
+    #[test]
+    fn collect_missing_service_name_marks_truncated() {
+        let watch = parse_watch(r#"[{"env":"ea"}]"#).unwrap();
+        let mut data = two_project_pages_data();
+        data["projects"]["edges"][0]["node"]["environments"]["edges"][0]["node"]
+            ["serviceInstances"]["edges"][0]["node"]
+            .as_object_mut()
+            .unwrap()
+            .remove("serviceName");
+        let view = collect(&data, &watch);
+        assert!(
+            view.truncated,
+            "missing serviceName must mark view truncated"
+        );
+        assert!(
+            view.services.is_empty(),
+            "malformed node must not be collected"
+        );
+    }
+
+    #[test]
+    fn app_only_cutoff_preserves_saved_recovery_state() {
+        // Open an incident on app + db, save the state, then simulate a truncated tick
+        // where only app was visible (db cut off by pagination).
+        let (st_with_incident, _) = run(
+            T0,
+            &[down("Postgres", true), down("app", false)],
+            &[],
+            CLEAR_BILLING,
+            State::default(),
+        );
+        assert!(st_with_incident.incident.is_some());
+        let tries_before = st_with_incident.tries.clone();
+        let outbox_len = st_with_incident.outbox.len();
+
+        // A truncated view with only app visible must leave all state intact.
+        let st_after = truncated_tick(T0 + 60, st_with_incident);
+        assert!(st_after.incident.is_some(), "incident must remain open");
+        assert_eq!(st_after.tries, tries_before, "tries must be unchanged");
+        assert_eq!(
+            st_after.outbox.len(),
+            outbox_len,
+            "no extra messages on the first truncated tick"
+        );
+        assert_eq!(st_after.truncated_streak, 1);
+    }
+
+    #[test]
+    fn complete_view_after_truncated_restores_db_first_even_when_app_listed_first() {
+        // A truncated tick leaves no tries.  The subsequent complete view must still use
+        // database-first ordering (by image flag) even when app appears before Postgres.
+        let st_truncated = truncated_tick(T0, State::default());
+        assert_eq!(st_truncated.truncated_streak, 1);
+
+        // Complete view: app listed first, Postgres listed second.
+        let svcs_app_first = [down("app", false), down("Postgres", true)];
+        let (_, actions) = run(T0 + 60, &svcs_app_first, &[], CLEAR_BILLING, st_truncated);
+        assert_eq!(
+            names(&actions),
+            ["revive:Postgres:restore"],
+            "Postgres must be revived before app even when app is listed first"
+        );
+    }
+
     #[test]
     fn truncated_ticks_alert_once_at_three_and_keep_state() {
         let svcs = [up("db", true), down("app", false)];

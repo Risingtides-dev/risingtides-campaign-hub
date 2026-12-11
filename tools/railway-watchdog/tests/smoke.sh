@@ -276,6 +276,44 @@ tick
 expect "last issue closed"                    "$(L | jq -r '.issues[-1].state')" closed
 expect "full view reset the truncated streak" "$(kv_state | jq '.truncated_streak')" 0
 
+echo "== paginated inventory: continuation failure counts one read failure then truncated tick"
+# Reset to a fully healthy world before pagination tests.
+set_ '{"failRailway":false,"paginateAt":0,"failContinuation":false,"blankCursor":false,"repeatCursor":false}'
+n=$(ncalls); tick
+expect "healthy world before pagination tests: no calls" "$(calls_since "$n")" '[]'
+# Split projects across two pages; fail the continuation request.
+set_ '{"paginateAt":2,"failContinuation":true}'
+n=$(ncalls); tick
+expect "continuation failure: no Railway actions"       "$(calls_since "$n")" '[]'
+expect "continuation failure: truncated_streak=1"       "$(kv_state | jq '.truncated_streak')" 1
+expect "continuation failure: read_fail_streak=1"       "$(kv_state | jq '.read_fail_streak')" 1
+# Allow continuation to succeed; a complete view must reset both streaks.
+set_ '{"failContinuation":false,"paginateAt":0}'
+tick
+expect "complete view resets streaks after failure"     "$(kv_state | jq '.read_fail_streak')" 0
+expect "complete view resets truncated streak"          "$(kv_state | jq '.truncated_streak')" 0
+
+echo "== paginated inventory: blank cursor marks tick truncated without incrementing read_fail_streak"
+set_ '{"paginateAt":2,"blankCursor":true}'
+n=$(ncalls); rf=$(kv_state | jq '.read_fail_streak')
+tick
+expect "blank cursor: no Railway actions"               "$(calls_since "$n")" '[]'
+expect "blank cursor: truncated_streak incremented"     "$(kv_state | jq '.truncated_streak')" 1
+expect "blank cursor: read_fail_streak unchanged"       "$(kv_state | jq '.read_fail_streak')" "$rf"
+set_ '{"blankCursor":false,"paginateAt":0}'
+tick
+
+echo "== paginated inventory: repeated cursor marks tick truncated without incrementing read_fail_streak"
+set_ '{"paginateAt":2,"repeatCursor":true}'
+n=$(ncalls); rf=$(kv_state | jq '.read_fail_streak')
+tick
+expect "repeated cursor: no Railway actions"            "$(calls_since "$n")" '[]'
+expect "repeated cursor: truncated_streak incremented"  "$(kv_state | jq '.truncated_streak')" 1
+expect "repeated cursor: read_fail_streak unchanged"    "$(kv_state | jq '.read_fail_streak')" "$rf"
+set_ '{"repeatCursor":false,"paginateAt":0}'
+tick
+expect "complete view resets truncated streak"          "$(kv_state | jq '.truncated_streak')" 0
+
 echo "== missing Railway token takes precedence over either configuration failure"
 set_ '{"failRailway":true}'
 tick; tick; tick; tick

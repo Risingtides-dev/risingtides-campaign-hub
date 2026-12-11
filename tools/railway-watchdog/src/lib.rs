@@ -899,6 +899,10 @@ mod inventory_tests {
             assert!(!pages.add(page(true, cursor, "e1", false), &watch()));
             assert!(pages.view(&watch()).truncated);
         }
+        let mut repeated = Pages::default();
+        assert!(repeated.add(page(true, json!("same"), "e1", false), &watch()));
+        assert!(!repeated.add(page(true, json!("same"), "e1", false), &watch()));
+        assert!(repeated.view(&watch()).truncated);
         let mut pages = Pages::default();
         assert!(pages.add(page(true, json!("a"), "e1", false), &watch()));
         assert!(pages.add(page(true, json!("b"), "e1", false), &watch()));

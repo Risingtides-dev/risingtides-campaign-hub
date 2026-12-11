@@ -107,6 +107,11 @@ is missing, blank or repeated, an advertised continuation request fails, or any 
 Malformed connections or missing identity fields also truncate the whole tick. A truncated
 view is also treated as incomplete — see below.
 
+Blank and repeated cursors are normal pagination cutoffs: they do not increment
+`read_fail_streak`. A network or API error on a continuation page additionally counts
+one read failure while preserving the partial inventory as truncated evidence. An error
+on the initial page uses the read-failure-only path, without truncated-tick logic.
+
 Empty views, missing watched environments, and truncated views share one consecutive
 incomplete-inventory streak (`state.incomplete_views`). Each unpaused tick increments it
 once. The third queues one inventory alert; later incomplete views do not alert again,
@@ -191,6 +196,8 @@ wrangler kv key get state --binding WATCHDOG --remote         # tries, incident,
 
 - `src/core.rs`: pure decisions and lease checks. `src/lib.rs`: Worker and Durable Object glue.
 - `cargo test`: unit tests, including a replay of the 2026-10-06 outage.
+- `node --test tests/mock.test.mjs`: local HTTP checks of both pagination mock modes,
+  escaped cursors, blank/repeated cursors and continuation failures; no Worker build needed.
 - `bash tests/smoke.sh`: end-to-end against `wrangler dev` and `tests/mock.mjs` (a fake Railway,
   health URL and GitHub). Fake secrets only. Needs wrangler, node, jq, worker-build. ~4 min.
   Covers pause, blank pause value and resume (a stopped service with an unused attempt budget), closing an incident while paused, and a streak of
