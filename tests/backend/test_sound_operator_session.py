@@ -121,10 +121,63 @@ def test_session_allows_reads_and_enforces_origin_and_csrf_on_writes(anon_client
     assert lab[-1] == ("POST", "https://lab.invalid/api/telegram/sounds/sync")
 
 
-def test_server_key_skips_operator_session_but_not_for_auth_routes(app, client, lab):
-    assert client.get("/api/sound-assignments/status").status_code == 200
+@pytest.mark.parametrize("method,path", [("GET", "status"), ("POST", "sync")])
+def test_server_key_skips_operator_session_but_not_for_auth_routes(app, client, lab, monkeypatch, method, path):
+    monkeypatch.delenv("SOUND_ASSIGNMENTS_OPERATOR_PASSWORD")
+    app.config["CONTENT_LAB_HUB_API_KEY"] = ""
+    app.secret_key = ""
+    assert client.open("/api/sound-assignments/" + path, method=method).status_code == 200
     # The service key does not log anyone in or expose a token.
-    assert client.get("/api/sound-assignments/session").json == {"authenticated": False}
+    assert client.get("/api/sound-assignments/session").status_code == 503
+
+
+@pytest.mark.parametrize("key", [None, "  ", "short"])
+def test_missing_hub_configuration_blocks_live_sessions(anon_client, lab, monkeypatch, key):
+    _login(anon_client)
+    if key is None:
+        monkeypatch.delenv("HUB_WRITE_KEY")
+    else:
+        monkeypatch.setenv("HUB_WRITE_KEY", key)
+    for method, path in [("GET", "status"), ("GET", "session"), ("POST", "login"), ("POST", "logout")]:
+        response = anon_client.open("/api/sound-assignments/" + path, method=method,
+                                    headers={"Origin": ORIGIN})
+        assert response.status_code == 503
+        assert response.headers["Cache-Control"] == "no-store"
+    assert lab == []
+
+
+def test_same_origin_fetch_metadata_allows_login_and_csrf_write(anon_client, lab):
+    headers = {"Sec-Fetch-Site": "same-origin"}
+    response = anon_client.post("/api/sound-assignments/login", json={"password": PASSWORD}, headers=headers)
+    assert response.status_code == 200
+    assert anon_client.post(SYNC, headers=headers).status_code == 403
+    headers["X-CSRF-Token"] = response.json["csrf_token"]
+    assert anon_client.post(SYNC, headers=headers).status_code == 200
+    assert lab == [("POST", "https://lab.invalid/api/telegram/sounds/sync")]
+
+
+@pytest.mark.parametrize("headers", [
+    {"Origin": "https://evil.test", "Sec-Fetch-Site": "same-origin"},
+    {"Origin": ORIGIN, "Sec-Fetch-Site": "cross-site"},
+    {"Sec-Fetch-Site": "same-site"},
+])
+def test_conflicting_origin_or_fetch_metadata_cannot_login(anon_client, headers):
+    assert anon_client.post("/api/sound-assignments/login", json={"password": PASSWORD},
+                            headers=headers).status_code == 403
+
+
+def test_railway_requires_https_origin_even_in_testing(app, anon_client):
+    app.config["IS_RAILWAY"] = True
+    assert _login(anon_client).status_code == 403
+    assert _login(anon_client, origin="https://localhost").status_code == 200
+
+
+def test_cookie_without_csrf_is_not_a_live_session(anon_client, lab):
+    with anon_client.session_transaction() as state:
+        state["sound_operator"] = True
+    assert anon_client.get("/api/sound-assignments/session").json == {"authenticated": False}
+    assert anon_client.post(SYNC, headers={"Origin": ORIGIN, "X-CSRF-Token": "forged"}).status_code == 401
+    assert lab == []
 
 
 @pytest.mark.parametrize("setup", [

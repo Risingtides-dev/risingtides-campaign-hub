@@ -207,12 +207,16 @@ def _service_key_presented() -> bool:
 
 
 def _same_origin() -> bool:
-    if request.headers.get("Sec-Fetch-Site") not in (None, "same-origin"):
+    fetch_site = request.headers.get("Sec-Fetch-Site")
+    if fetch_site not in (None, "same-origin"):
         return False
+    origin = request.headers.get("Origin")
+    if origin is None:
+        return fetch_site == "same-origin"
     allowed = {f"https://{request.host}"}
-    if current_app.config.get("TESTING") or current_app.debug:
+    if not current_app.config.get("IS_RAILWAY") and (current_app.testing or current_app.debug):
         allowed.add(f"http://{request.host}")
-    return request.headers.get("Origin") in allowed
+    return origin in allowed
 
 
 def _live_session() -> bool:
@@ -224,6 +228,8 @@ def _live_session() -> bool:
 def operator_gate():
     endpoint = request.endpoint
     auth_route = endpoint in _OPERATOR_AUTH_ENDPOINTS
+    if len(configured_key()) < MIN_KEY_LENGTH:
+        return _operator_error("Hub write key is not configured.", 503, "hub_write_unconfigured")
     if request.method == "OPTIONS":
         return None
     if not auth_route and _service_key_presented():
