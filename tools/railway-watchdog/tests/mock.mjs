@@ -15,6 +15,9 @@ const world = {
   inventoryDelayMs: 0,
   paginate: false,
   failContinuation: false,
+  paginateAt: 0, // >0: split the project listing after this many projects
+  blankCursor: false, // true: return a blank continuation cursor
+  repeatCursor: false, // true: repeat the continuation cursor
   truncatedEnvs: [], // env ids whose serviceInstances connection reports hasNextPage: true
   // env id -> project/env names and services
   envs: {
@@ -55,7 +58,9 @@ const send = (res, code, obj) => {
   res.end(typeof obj === "string" ? obj : JSON.stringify(obj));
 };
 
-function projects() {
+const PAGE_1_CURSOR = "mock-page-2-cursor";
+
+function buildProjectEdges() {
   const byProject = {};
   for (const [envId, e] of Object.entries(world.envs)) {
     const allSis = Object.entries(world.services)
@@ -80,12 +85,30 @@ function projects() {
       },
     });
   }
+  return Object.entries(byProject).map(([name, envs]) => ({
+    node: { name, environments: { pageInfo: { hasNextPage: false }, edges: envs } },
+  }));
+}
+
+function projects(afterCursor) {
+  const all = buildProjectEdges();
+  const n = world.paginateAt;
+  if (n <= 0 || n >= all.length) {
+    // Single page — no pagination needed.
+    return { projects: { pageInfo: { hasNextPage: false, endCursor: null }, edges: all } };
+  }
+  const isContinuation = !!afterCursor;
+  if (!isContinuation) {
+    // First page: serve n projects.
+    const endCursor = world.blankCursor ? "" : PAGE_1_CURSOR;
+    return { projects: { pageInfo: { hasNextPage: true, endCursor }, edges: all.slice(0, n) } };
+  }
+  // Continuation page: serve the rest, with a possible repeated cursor.
+  const endCursor = world.repeatCursor ? afterCursor : null;
   return {
     projects: {
-      pageInfo: { hasNextPage: false, endCursor: null },
-      edges: Object.entries(byProject).map(([name, envs]) => ({
-        node: { name, environments: { pageInfo: { hasNextPage: false }, edges: envs } },
-      })),
+      pageInfo: { hasNextPage: world.repeatCursor, endCursor },
+      edges: all.slice(n),
     },
   };
 }
@@ -121,10 +144,10 @@ function graphql(q) {
     return { data: { workspace: { customer: { currentUsage: b.usage, usageLimit: { softLimit: b.hard, hardLimit: b.hard, isOverLimit: b.over } } } } };
   }
   if (q.includes("projects(")) {
-    const data = projects();
     const match = q.match(/after: ("(?:[^"\\]|\\.)*")/);
     const cursor = match ? JSON.parse(match[1]) : null;
     log.cursors.push(cursor);
+    const data = projects(cursor);
     if (world.paginate) {
       const next = 'page "two"\\cursor\n☃';
       if (cursor !== null) {
@@ -169,6 +192,8 @@ http
       if (json.query.includes("projects(")) {
         log.inventoryReads++;
         if (world.failRailway) return send(res, 503, { message: "mock: inventory unavailable" });
+        if (/after:/.test(json.query) && world.failContinuation)
+          return send(res, 503, { message: "mock: continuation unavailable" });
         if (world.inventoryDelayMs > 0) {
           await new Promise((resolve) => setTimeout(resolve, world.inventoryDelayMs));
         }
