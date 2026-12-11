@@ -163,12 +163,12 @@ expect "no Railway mutations on read failure" "$(calls_since "$n")" '[]'
 
 echo "== advertised continuation fails: partial evidence cannot authorize recovery or close"
 set_ '{"failRailway":false,"paginate":true,"failContinuation":true}'
-before=$(kv_state | jq -cS 'del(.read_fail_streak,.truncated_streak)')
+before=$(kv_state | jq -cS 'del(.read_fail_streak,.truncated_streak,.incomplete_views)')
 reads=$(L | jq -c '[.healthReads,.billingReads,.historyReads]')
 tick
 expect "continuation failure counted once" "$(kv_state | jq '.read_fail_streak')" 7
 expect "failed continuation is truncated" "$(kv_state | jq '.truncated_streak')" 1
-expect "saved recovery state preserved" "$(kv_state | jq -cS 'del(.read_fail_streak,.truncated_streak)')" "$before"
+expect "saved recovery state preserved" "$(kv_state | jq -cS 'del(.read_fail_streak,.truncated_streak,.incomplete_views)')" "$before"
 expect "no health, billing or deployment-history reads" "$(L | jq -c '[.healthReads,.billingReads,.historyReads]')" "$reads"
 expect "no recovery on failed continuation" "$(calls_since "$n")" '[]'
 expect "failed continuation keeps incident open" "$(L | jq -r '.issues[-1].state')" open

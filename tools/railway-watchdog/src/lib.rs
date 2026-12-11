@@ -388,6 +388,7 @@ mod worker_glue {
                 health: &health,
                 billing,
                 truncated,
+                missing_env: !missing.is_empty(),
             },
             &limits,
             st,
@@ -789,6 +790,7 @@ mod inventory_tests {
         let mut expected = saved.clone();
         expected.read_fail_streak += 1;
         expected.truncated_streak += 1;
+        expected.incomplete_views += 1;
         assert_eq!(after, expected);
         // A new tick fetches both pages; app is still listed first, but only Postgres revives.
         let mut complete = Pages::default();
@@ -816,6 +818,7 @@ mod inventory_tests {
                     hard_limit: Some(100.0),
                 }),
                 truncated: false,
+                missing_env: !view.missing.is_empty(),
             },
             &Limits::default(),
             after,

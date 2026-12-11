@@ -41,7 +41,7 @@ anything inside Railway is stopped along with everything else.
    a minute and 40 an hour across everything.
 5. If it cannot read Railway's inventory (bad `WORKSPACE_ID`, invalid `WATCH`, or a failed
    API call) for **5 ticks in a row**, it opens an alert saying so. The streak resets on the
-   next successful read; no duplicate alert is sent on ticks 6, 7, etc. A missing
+   next nontruncated successful read (even if a watched environment is missing); no duplicate alert is sent on ticks 6, 7, etc. A missing
    `RAILWAY_TOKEN` (unarmed Worker) is treated as a configuration choice, not a failure —
    the streak is preserved unchanged until the token is set.
 6. Alerts: one GitHub issue per incident in `ecfromthedc/fleet-alerts` (the repo Instinct
@@ -107,22 +107,25 @@ is missing, blank or repeated, an advertised continuation request fails, or any 
 Malformed connections or missing identity fields also truncate the whole tick. A truncated
 view is also treated as incomplete — see below.
 
-An empty view (Railway returned no services for the watched environments, though those
-environments are listed) is likewise treated as incomplete: the watchdog cannot tell
-whether the services have been removed or whether the read simply came back empty.
+Empty views, missing watched environments, and truncated views share one consecutive
+incomplete-inventory streak (`state.incomplete_views`). Each unpaused tick increments it
+once. The third queues one inventory alert; later incomplete views do not alert again,
+even when the kind of missing evidence changes. An inventory-only incident has an inventory
+title, not a confirmed-outage title. Paused ticks preserve these counters.
 
-On an incomplete tick the watchdog:
-- Returns **zero recovery actions** without spending any retry attempts or modifying health streaks.
-- Leaves any open incident open (it cannot confirm recovery without seeing everything).
-- Increments an internal counter (`state.incomplete_views`). After **three consecutive** incomplete views
-  it queues one alert, then stops re-alerting until a complete view is seen and resets the counter.
+An empty or truncated view runs no health checks, billing reads or recovery actions and
+preserves attempts, health streaks, restore state, billing-failure counters and any open
+incident. Only a nontruncated successful read resets the read-failure streak, including
+an empty view or one with a missing watched environment; truncated evidence preserves it.
 
-A complete view (all pages fetched, no nested truncation, at least one service returned
-for each watched environment that Railway lists) resets the counter and re-enables recovery.
+A watched environment that Railway does not list is **missing**, not necessarily truncated.
+A nontruncated, nonempty view with missing environments keeps incidents open, but still
+allows the usual billing-gated, database-first recovery in fully listed environments.
 
-A watched environment that Railway simply does not list in an otherwise complete inventory
-(for example, a deleted environment id) is **missing**, not truncated — the watchdog keeps incidents open and blocks recovery in that environment, but lets database-first
-recovery continue in other, fully visible environments.
+Only a nonempty, nontruncated view with no missing watched environments resets
+`incomplete_views`, `truncation_noted` and the compatibility `truncated_streak` counter.
+This resets the inventory alert gate even if a service is unhealthy; an incident closes
+only when the normal healthy-service criteria also pass.
 
 ## When Railway cannot be read
 
@@ -131,7 +134,7 @@ or `WATCH` is invalid, that minute does nothing on Railway: no restarts, no depl
 incident is never closed (an unreadable Railway proves nothing about recovery). The saved tries
 and health counters are kept. The worker counts one failure per tick in `state.read_fail_streak`.
 The fifth consecutive failure queues one alert on the open incident, or opens an incident if
-needed. Further failures in that streak queue no additional alert. The first successful inventory
+needed. Further failures in that streak queue no additional alert. The first nontruncated successful inventory
 read resets the streak before normal recovery evaluation. Without `RAILWAY_TOKEN`, the watchdog
 stays unarmed and skips configuration validation, preserving the saved streak and continuing to
 deliver queued alerts.
@@ -157,15 +160,12 @@ that tick:
   request failure retains the read-failure-only path. Paused incomplete reads preserve all counters
   and cannot close incidents.
 
-After **three consecutive truncated ticks**, one alert is queued on the open incident (or a new
-incident is opened) saying the inventory could not be fully read. Further truncated ticks queue no
-additional alert. The first tick with a complete view resets the streak and runs normal recovery.
+Truncated ticks use the shared incomplete-inventory alert gate described above, not a
+separate alert streak. `truncated_streak` remains persisted for compatibility and counts
+truncated ticks until a complete view resets it; it does not independently trigger alerts.
 
-A watched environment that is **absent** from a complete response is a different case: it is
-reported as missing, and the other environments are evaluated normally.
-
-Database-first ordering is decided by each service's image flag, not its position in the list, and
-applies only once the view is complete. The smoke test checks this with `app3` listed before `pg3`.
+Database-first ordering is decided by each service's image flag, not its position in the list,
+and applies in fully listed environments. The smoke test checks this with `app3` listed before `pg3`.
 
 ## State and tick lease
 
