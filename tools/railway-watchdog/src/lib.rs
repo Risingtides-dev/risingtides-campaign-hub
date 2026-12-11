@@ -278,6 +278,7 @@ mod worker_glue {
                 services: &services,
                 health: &health,
                 billing,
+                truncated,
             },
             &limits,
             st,
