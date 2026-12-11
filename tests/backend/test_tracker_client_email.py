@@ -457,3 +457,85 @@ def test_braces_and_specials_in_campaign_text_render_literally():
     assert body.count('href="https://t.example/{{LABEL}}?q=&quot;a&quot;&amp;b"') == 2
     assert msg["text"].startswith('Your campaign is live: {{URL}} {x} & "<i>" by {0}\n')
     assert msg["subject"] == 'Your live tracker for {{URL}} {x} & "<i>" by {0}'
+
+
+_CONTACT = "jake@risingtidesent.com"
+_LINK = f'<a href="mailto:{_CONTACT}" style="color:#909098;text-decoration:underline;">{_CONTACT}</a>'
+
+
+def test_contact_with_name_replaces_reply_line():
+    for reply_to in ("", "team@example.test"):
+        msg = _build(_cfg(reply_to=reply_to, contact_email=_CONTACT, contact_name="Jake"))
+        assert (
+            "Rising Tides &middot; This inbox isn't monitored. Questions? Email Jake at "
+            f"{_LINK}</td>" in msg["html"]
+        )
+        assert msg["text"].endswith(
+            "Rising Tides\n\nThis inbox isn't monitored. Questions? Email Jake at "
+            f"{_CONTACT}\n"
+        )
+        assert "Just reply to this email" not in msg["html"]
+        assert "Just reply to this email" not in msg["text"]
+        assert ("reply_to" in msg) == bool(reply_to)
+
+
+def test_contact_without_name_omits_name_cleanly():
+    msg = _build(_cfg(contact_email=_CONTACT))
+    assert f"Questions? Email {_LINK}</td>" in msg["html"]
+    assert msg["text"].endswith(f"Questions? Email {_CONTACT}\n")
+    assert " at " not in msg["text"].split("Rising Tides")[-1]
+
+
+def test_no_contact_output_unchanged():
+    assert _build(_cfg(contact_name="Jake")) == _build()
+    with_reply = _build(_cfg(reply_to="team@example.test"))
+    assert "Rising Tides &middot; Questions? Just reply to this email.</td>" in with_reply["html"]
+    assert with_reply["text"].endswith("Rising Tides\n\nQuestions? Just reply to this email.\n")
+    assert "monitored" not in with_reply["html"] + with_reply["text"]
+
+
+def test_contact_name_and_address_are_escaped():
+    msg = _build(_cfg(contact_email='a"b&c@example.test', contact_name="<Ja&ke> {x}"))
+    assert "Email &lt;Ja&amp;ke&gt; {x} at " in msg["html"]
+    assert 'href="mailto:a&quot;b&amp;c@example.test"' in msg["html"]
+    assert "<Ja&ke>" not in msg["html"]
+    assert "{{" not in msg["html"]
+    assert "Email <Ja&ke> {x} at a\"b&c@example.test\n" in msg["text"]
+
+
+def _env(monkeypatch):
+    monkeypatch.setenv("TRACKER_EMAIL_SINCE", "2026-11-25T00:00:00")
+    monkeypatch.setenv("TRACKER_EMAIL_FROM", "campaigns@example.test")
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct")
+    monkeypatch.setenv("CLOUDFLARE_EMAIL_API_TOKEN", "tok")
+    monkeypatch.delenv("TRACKER_EMAIL_CONTACT_EMAIL", raising=False)
+    monkeypatch.delenv("TRACKER_EMAIL_CONTACT_NAME", raising=False)
+
+
+def test_load_config_reads_contact(monkeypatch):
+    _env(monkeypatch)
+    cfg = tce.load_config()
+    assert cfg.contact_email == "" and cfg.contact_name == ""
+    monkeypatch.setenv("TRACKER_EMAIL_CONTACT_EMAIL", f" {_CONTACT} ")
+    monkeypatch.setenv("TRACKER_EMAIL_CONTACT_NAME", " Jake ")
+    cfg = tce.load_config()
+    assert cfg.contact_email == _CONTACT and cfg.contact_name == "Jake"
+
+
+def test_invalid_contact_email_is_ignored_with_one_warning(monkeypatch, caplog):
+    _env(monkeypatch)
+    monkeypatch.setenv("TRACKER_EMAIL_CONTACT_EMAIL", "not an address")
+    monkeypatch.setenv("TRACKER_EMAIL_CONTACT_NAME", "Jake")
+    with caplog.at_level("WARNING", logger=tce.log.name):
+        cfg = tce.load_config()
+    assert cfg is not None and cfg.contact_email == ""
+    assert sum("TRACKER_EMAIL_CONTACT_EMAIL" in r.getMessage() for r in caplog.records) == 1
+    assert _build(cfg) == _build()
+
+
+def test_invalid_contact_email_does_not_stop_sending(db, monkeypatch):
+    _env(monkeypatch)
+    monkeypatch.setenv("TRACKER_EMAIL_CONTACT_EMAIL", "bad@")
+    _add(db)
+    send = Recorder()
+    assert tce.run_tracker_email_pass(cfg=tce.load_config(), send=send)["sent"] == 1
