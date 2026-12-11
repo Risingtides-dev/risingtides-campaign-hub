@@ -58,17 +58,52 @@ def test_anonymous_session_has_no_token_key(anon_client):
 
 
 def test_logout_clears_token(anon_client):
-    _login(anon_client)
-    out = anon_client.post("/api/sound-assignments/logout", headers={"Origin": ORIGIN})
+    token = _login(anon_client).json["csrf_token"]
+    out = anon_client.post("/api/sound-assignments/logout",
+                           headers={"Origin": ORIGIN, "X-CSRF-Token": token})
     assert out.status_code == 200 and out.headers["Cache-Control"] == "no-store"
     assert anon_client.get("/api/sound-assignments/session").json == {"authenticated": False}
     assert anon_client.get("/api/sound-assignments/status").status_code == 401
 
 
 def test_logout_requires_same_origin(anon_client):
-    _login(anon_client)
-    assert anon_client.post("/api/sound-assignments/logout", headers={"Origin": "https://evil.test"}).status_code == 403
+    token = _login(anon_client).json["csrf_token"]
+    assert anon_client.post("/api/sound-assignments/logout", headers={
+        "Origin": "https://evil.test", "X-CSRF-Token": token,
+    }).status_code == 403
     assert anon_client.get("/api/sound-assignments/session").json["authenticated"] is True
+
+
+@pytest.mark.parametrize("token", [None, "wrong", "non-ascii-\u00e9"])
+def test_logout_requires_csrf_and_preserves_session_on_refusal(anon_client, lab, token):
+    session_token = _login(anon_client).json["csrf_token"]
+    headers = {"Origin": ORIGIN}
+    if token is not None:
+        headers["X-CSRF-Token"] = token
+    response = anon_client.post("/api/sound-assignments/logout", headers=headers)
+    assert response.status_code == 403
+    assert response.headers["Cache-Control"] == "no-store"
+    assert anon_client.get("/api/sound-assignments/session").json == {
+        "authenticated": True, "csrf_token": session_token,
+    }
+    assert lab == []
+
+
+def test_service_key_cannot_bypass_logout_csrf(client, lab):
+    token = _login(client).json["csrf_token"]
+    response = client.post("/api/sound-assignments/logout", headers={"Origin": ORIGIN})
+    assert response.status_code == 403
+    assert client.get("/api/sound-assignments/session").json["csrf_token"] == token
+    assert lab == []
+
+
+def test_logout_requires_live_session(anon_client, lab):
+    response = anon_client.post("/api/sound-assignments/logout", headers={
+        "Origin": ORIGIN, "X-CSRF-Token": "forged",
+    })
+    assert response.status_code == 403
+    assert anon_client.get("/api/sound-assignments/session").json == {"authenticated": False}
+    assert lab == []
 
 
 @pytest.mark.parametrize("origin", [None, "https://evil.test"])
