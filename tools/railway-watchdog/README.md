@@ -135,6 +135,29 @@ read resets the streak before normal recovery evaluation. Without `RAILWAY_TOKEN
 stays unarmed and skips configuration validation, preserving the saved streak and continuing to
 deliver queued alerts.
 
+## Truncated inventory guard
+
+Railway's GraphQL API paginates the projects, environments, and serviceInstances connections, and
+the inventory query asks for `pageInfo { hasNextPage }` on all three. The view counts as complete
+only when each connection (projects, every project's environments, every watched environment's
+service instances) reports `hasNextPage: false`. `hasNextPage: true`, or an absent `pageInfo`, makes
+the whole view truncated, and the watchdog takes **zero actions** that tick:
+
+- No redeployments, fresh builds, restarts, health checks or billing reads.
+- No incident is closed (an incomplete inventory cannot prove recovery).
+- Try counts, health streaks, billing-failure counters and the read-failure streak are left exactly
+  as they were. An open incident stays open.
+
+After **three consecutive truncated ticks**, one alert is queued on the open incident (or a new
+incident is opened) saying the inventory could not be fully read. Further truncated ticks queue no
+additional alert. The first tick with a complete view resets the streak and runs normal recovery.
+
+A watched environment that is **absent** from a complete response is a different case: it is
+reported as missing, and the other environments are evaluated normally.
+
+Database-first ordering is decided by each service's image flag, not its position in the list, and
+applies only once the view is complete. The smoke test checks this with `app3` listed before `pg3`.
+
 ## State and tick lease
 
 The single `WatchdogBrain` Durable Object (`BRAIN`) owns attempts, health and read counters,

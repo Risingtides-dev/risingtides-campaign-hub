@@ -13,10 +13,12 @@ const world = {
   health: {},
   failRailway: false, // true: the Railway inventory (projects) query returns HTTP 503
   inventoryDelayMs: 0,
+  truncatedEnvs: [], // env ids whose serviceInstances connection reports hasNextPage: true
   // env id -> project/env names and services
   envs: {
     e1: { project: "campaign-hub", name: "production" },
     e2: { project: "content-lab", name: "production" },
+    e3: { project: "extra-project", name: "production" },
   },
   // deployments: [id, status, createdAt] triples, served oldest-first to exercise timestamp-based
   // selection (the watchdog must sort by createdAt rather than trust Railway's response order).
@@ -32,6 +34,9 @@ const world = {
     wk: { env: "e2", name: "wk", image: false, cron: false, latest: "SUCCESS", active: [["wk-live", "SUCCESS"]], deployments: [["wk-old", "REMOVED", "2026-10-06T12:00:00Z"]] },
     race: { env: "e2", name: "race", image: false, cron: false, latest: "SUCCESS", active: [["race-live", "SUCCESS"]], deployments: [["race-old", "REMOVED", "2026-10-06T12:00:00Z"]] },
     lab: { env: "e2", name: "lab", image: false, cron: false, latest: "SUCCESS", active: [["lab-live", "SUCCESS"]], deployments: [["lab-old", "REMOVED", "2026-10-06T12:00:00Z"]] },
+    // app3 listed before pg3 to exercise database-first ordering (the watchdog must use image flag, not list order)
+    app3: { env: "e3", name: "app3", image: false, cron: false, latest: "SUCCESS", active: [["app3-live", "SUCCESS"]], deployments: [["app3-old", "REMOVED", "2026-10-06T12:00:00Z"]] },
+    pg3: { env: "e3", name: "Postgres3", image: true, cron: false, latest: "SUCCESS", active: [["pg3-live", "SUCCESS"]], deployments: [["pg3-old", "REMOVED", "2026-10-06T12:00:00Z"]] },
   },
 };
 const log = { calls: [], issues: [], comments: [], authFails: 0, inventoryReads: 0 };
@@ -51,7 +56,7 @@ const send = (res, code, obj) => {
 function projects() {
   const byProject = {};
   for (const [envId, e] of Object.entries(world.envs)) {
-    const sis = Object.entries(world.services)
+    const allSis = Object.entries(world.services)
       .filter(([, s]) => s.env === envId)
       .map(([id, s]) => ({
         node: {
@@ -63,12 +68,22 @@ function projects() {
           activeDeployments: s.active.map(([id, status]) => ({ id, status })),
         },
       }));
-    (byProject[e.project] ||= []).push({ node: { id: envId, name: e.name, serviceInstances: { edges: sis, pageInfo: { hasNextPage: false } } } });
+    const truncated = world.truncatedEnvs.includes(envId);
+    const siEdges = truncated ? allSis.slice(0, 1) : allSis;
+    (byProject[e.project] ||= []).push({
+      node: {
+        id: envId,
+        name: e.name,
+        serviceInstances: { pageInfo: { hasNextPage: truncated }, edges: siEdges },
+      },
+    });
   }
   return {
     projects: {
       pageInfo: { hasNextPage: false, endCursor: null },
-      edges: Object.entries(byProject).map(([name, envs]) => ({ node: { name, environments: { edges: envs, pageInfo: { hasNextPage: false } } } })),
+      edges: Object.entries(byProject).map(([name, envs]) => ({
+        node: { name, environments: { pageInfo: { hasNextPage: false }, edges: envs } },
+      })),
     },
   };
 }

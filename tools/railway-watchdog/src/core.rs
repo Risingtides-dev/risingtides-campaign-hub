@@ -24,6 +24,8 @@ pub const MAX_OUTBOX: usize = 20;
 /// Page a person once Railway (or the watch configuration) has been unreadable this many
 /// ticks in a row.
 pub const READ_FAILURE_ALERT_AT: u32 = 5;
+/// Consecutive truncated inventory views before one alert is queued.
+pub const TRUNCATED_ALERT_AT: u32 = 3;
 /// Alert once after this many recovery ticks with unknown billing.
 const BILLING_FAILURE_ALERT_AT: u32 = 3;
 /// Alert once after this many consecutive empty or truncated views.
@@ -155,13 +157,14 @@ fn edges<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a Value> {
         .filter_map(|e| e.get("node"))
 }
 
-/// `<list_key>.pageInfo.hasNextPage` of a connection; absent means no further page.
-pub fn has_next_page(node: &Value, list_key: &str) -> bool {
+/// Did Railway say a connection is complete? True only for an explicit
+/// `<list_key>.pageInfo.hasNextPage: false`; `true` or an absent field means the list may be cut short.
+pub fn page_complete(node: &Value, list_key: &str) -> bool {
     node.get(list_key)
         .and_then(|x| x.get("pageInfo"))
         .and_then(|x| x.get("hasNextPage"))
         .and_then(Value::as_bool)
-        .unwrap_or(false)
+        == Some(false)
 }
 
 /// What one read of the Railway inventory shows.
@@ -171,8 +174,8 @@ pub struct View {
     pub services: Vec<Svc>,
     /// Watched environment ids Railway did not list (a typo or a deleted environment).
     pub missing: Vec<String>,
-    /// A nested page was cut short (a project's environments, or a watched environment's
-    /// service instances), so `services` and `missing` may be incomplete.
+    /// A page was cut short or not reported (the projects, a project's environments, or a watched
+    /// environment's service instances), so `services` and `missing` may be incomplete.
     pub truncated: bool,
 }
 
@@ -181,11 +184,11 @@ pub struct View {
 /// whether a nested page was truncated.
 pub fn collect(data: &Value, watch: &[WatchEnv]) -> View {
     let mut found = BTreeSet::new();
-    let mut truncated = false;
+    let mut truncated = !page_complete(data, "projects");
     let mut by_env: BTreeMap<String, Vec<Svc>> = BTreeMap::new();
     for p in edges(data, "projects") {
         let project = s(p, "name").unwrap_or_default();
-        if has_next_page(p, "environments") {
+        if !page_complete(p, "environments") {
             truncated = true;
         }
         for e in edges(p, "environments") {
@@ -194,7 +197,7 @@ pub fn collect(data: &Value, watch: &[WatchEnv]) -> View {
                 continue;
             };
             found.insert(env_id.clone());
-            if has_next_page(e, "serviceInstances") {
+            if !page_complete(e, "serviceInstances") {
                 truncated = true;
             }
             let place = format!("{project} / {}", s(e, "name").unwrap_or_default());
@@ -435,6 +438,9 @@ pub struct State {
     /// True after we alerted about consecutive incomplete views, so we don't repeat.
     #[serde(default)]
     pub truncation_noted: bool,
+    /// Ticks in a row that Railway's inventory was only partly read (a page was cut short).
+    #[serde(default)]
+    pub truncated_streak: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -538,6 +544,19 @@ pub fn record_read_failure(now: i64, mut st: State) -> State {
     st
 }
 
+/// Railway's inventory was only partly read this tick (a page was cut short or not reported),
+/// so a service missing from it proves nothing and neither does a service that looks up. Take no
+/// action and leave tries, health counters, billing counters, the read-failure streak and any
+/// open incident exactly as they were. Page once when the streak reaches `TRUNCATED_ALERT_AT`;
+/// the next `decide` (a complete view) resets it.
+pub fn truncated_tick(now: i64, mut st: State) -> State {
+    st.truncated_streak = st.truncated_streak.saturating_add(1);
+    if st.truncated_streak == TRUNCATED_ALERT_AT {
+        st.report(now, truncated_text(st.truncated_streak));
+    }
+    st
+}
+
 // ---------- the decision ----------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -609,6 +628,7 @@ pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>)
     // Complete, non-empty view: reset the incomplete counter.
     st.incomplete_views = 0;
     st.truncation_noted = false;
+    st.truncated_streak = 0;
 
     let now = inp.now;
     for v in st.tries.values_mut() {
@@ -862,6 +882,15 @@ fn read_failure_text(n: u32) -> String {
          cannot tell whether anything is down and is **not** restarting anything. Check the \
          Railway token and API status, then the Worker log (`wrangler tail railway-watchdog`). \
          Checks resume on their own once Railway can be read."
+    )
+}
+
+fn truncated_text(n: u32) -> String {
+    format!(
+        "Railway's inventory was only partly readable {n} times in a row (a page of projects, \
+         environments or services was cut short), so the watchdog cannot tell whether anything is \
+         down and is **not** restarting anything. Check the Worker log (`wrangler tail \
+         railway-watchdog`). Checks resume on their own once the full inventory can be read."
     )
 }
 
@@ -1519,15 +1548,15 @@ mod tests {
 
     #[test]
     fn collect_reads_railway_and_keeps_watch_order() {
-        let data = json!({"projects": {"edges": [
-            {"node": {"name": "content-lab", "environments": {"edges": [
-                {"node": {"id": "e2", "name": "production", "serviceInstances": {"edges": [
+        let data = json!({"projects": {"pageInfo": {"hasNextPage": false}, "edges": [
+            {"node": {"name": "content-lab", "environments": {"pageInfo": {"hasNextPage": false}, "edges": [
+                {"node": {"id": "e2", "name": "production", "serviceInstances": {"pageInfo": {"hasNextPage": false}, "edges": [
                     {"node": {"serviceId": "s3", "serviceName": "lab", "cronSchedule": null, "source": {"image": null},
                               "latestDeployment": {"status": "SUCCESS"}, "activeDeployments": [{"id": "d3", "status": "SUCCESS"}]}}
                 ]}}}
             ]}}},
-            {"node": {"name": "campaign-hub", "environments": {"edges": [
-                {"node": {"id": "e1", "name": "production", "serviceInstances": {"edges": [
+            {"node": {"name": "campaign-hub", "environments": {"pageInfo": {"hasNextPage": false}, "edges": [
+                {"node": {"id": "e1", "name": "production", "serviceInstances": {"pageInfo": {"hasNextPage": false}, "edges": [
                     {"node": {"serviceId": "s1", "serviceName": "Postgres", "cronSchedule": null,
                               "source": {"image": "ghcr.io/railwayapp-templates/postgres-ssl:17"},
                               "latestDeployment": null, "activeDeployments": []}},
@@ -1536,7 +1565,7 @@ mod tests {
                     {"node": {"serviceId": "s9", "serviceName": "scratch", "cronSchedule": null, "source": {"image": null},
                               "latestDeployment": null, "activeDeployments": []}}
                 ]}}},
-                {"node": {"id": "e9", "name": "testing", "serviceInstances": {"edges": []}}}
+                {"node": {"id": "e9", "name": "testing", "serviceInstances": {"pageInfo": {"hasNextPage": false}, "edges": []}}}
             ]}}}
         ]}});
         let watch = parse_watch(
@@ -1672,7 +1701,7 @@ mod tests {
     }
 
     fn one_service_env(env_page_info: Value, si_page_info: Value) -> Value {
-        json!({"projects": {"edges": [
+        json!({"projects": {"pageInfo": {"hasNextPage": false}, "edges": [
             {"node": {"name": "campaign-hub", "environments": {"pageInfo": env_page_info, "edges": [
                 {"node": {"id": "e1", "name": "production", "serviceInstances": {"pageInfo": si_page_info, "edges": [
                     {"node": {"serviceId": "s1", "serviceName": "web", "cronSchedule": null, "source": {"image": null},
@@ -1702,6 +1731,75 @@ mod tests {
         assert!(view.truncated);
         assert_eq!(view.services.len(), 1);
         assert_eq!(view.missing, ["e2"]);
+    }
+
+    #[test]
+    fn collect_treats_absent_or_next_projects_page_as_truncated() {
+        let watch = parse_watch(r#"[{"env":"e1"}]"#).unwrap();
+        let mut data =
+            one_service_env(json!({"hasNextPage": false}), json!({"hasNextPage": false}));
+        assert!(!collect(&data, &watch).truncated);
+        data["projects"]["pageInfo"] = json!({"hasNextPage": true});
+        assert!(collect(&data, &watch).truncated);
+        data["projects"].as_object_mut().unwrap().remove("pageInfo");
+        assert!(collect(&data, &watch).truncated);
+        // Absent pageInfo on the other levels fails closed too.
+        let mut data =
+            one_service_env(json!({"hasNextPage": false}), json!({"hasNextPage": false}));
+        data["projects"]["edges"][0]["node"]["environments"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pageInfo");
+        assert!(collect(&data, &watch).truncated);
+        let mut data =
+            one_service_env(json!({"hasNextPage": false}), json!({"hasNextPage": false}));
+        data["projects"]["edges"][0]["node"]["environments"]["edges"][0]["node"]
+            ["serviceInstances"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pageInfo");
+        assert!(collect(&data, &watch).truncated);
+    }
+
+    #[test]
+    fn truncated_ticks_alert_once_at_three_and_keep_state() {
+        let svcs = [up("db", true), down("app", false)];
+        let (mut st, _) = run(T0, &svcs, &[], CLEAR_BILLING, State::default());
+        st.health_fails.insert("env1/db".into(), 2);
+        st.billing_failures = 2;
+        st.read_fail_streak = 1;
+        let mut expected = st.clone();
+        for i in 1..=2 {
+            st = truncated_tick(T0 + i, st);
+            expected.truncated_streak = i as u32;
+            assert_eq!(st, expected);
+        }
+        st = truncated_tick(T0 + 3, st);
+        let alert = st.outbox.last().unwrap();
+        assert_eq!(alert.kind, MsgKind::Comment);
+        assert!(alert.text.contains("only partly readable"));
+        expected.outbox.push(alert.clone());
+        expected.truncated_streak = 3;
+        assert_eq!(st, expected);
+        for i in 4..=6 {
+            st = truncated_tick(T0 + i, st);
+            expected.truncated_streak = i as u32;
+            assert_eq!(st, expected);
+        }
+        // A complete view resets the streak and resumes normal decisions.
+        let (st, _) = run(T0 + 100, &svcs, &[], CLEAR_BILLING, st);
+        assert_eq!(st.truncated_streak, 0);
+    }
+
+    #[test]
+    fn truncated_streak_opens_an_incident_when_none_is_open() {
+        let mut st = State::default();
+        for i in 0..3 {
+            st = truncated_tick(T0 + i, st);
+        }
+        assert_eq!(st.outbox[0].kind, MsgKind::Open);
+        assert!(st.incident.is_some());
+        assert!(st.tries.is_empty());
     }
 
     fn deployment_history(rows: &[(&str, &str, &str)]) -> Value {

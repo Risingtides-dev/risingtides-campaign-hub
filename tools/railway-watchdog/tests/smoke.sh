@@ -12,7 +12,7 @@ cat > "$TMP/secrets.env" <<S
 RAILWAY_TOKEN=fake-railway-token
 GITHUB_TOKEN=fake-github-token
 S
-WATCH="[{\"env\":\"e1\"},{\"env\":\"e2\",\"health\":{\"lab\":\"$M/health/lab\"}}]"
+WATCH="[{\"env\":\"e1\"},{\"env\":\"e2\",\"health\":{\"lab\":\"$M/health/lab\"}},{\"env\":\"e3\"}]"
 fails=0
 ok()   { echo "PASS $1"; }
 bad()  { echo "FAIL $1"; fails=$((fails+1)); }
@@ -234,6 +234,25 @@ expect "resumed on a healthy world: no actions"   "$(calls_since "$n")" '[]'
 
 echo "== secrets never logged"
 grep -q -e fake-railway-token -e fake-github-token "$TMP/dev.log" && bad "a token appeared in the Worker log" || ok "no token in the Worker log"
+
+echo "== truncated inventory: guard blocks recovery until view is complete"
+set_ '{"services":{"pg3":{"latest":null,"active":[]},"app3":{"latest":null,"active":[]}}}'
+n=$(ncalls); issues=$(L | jq '.issues|length'); tick
+expect "database restored first, alone (e3)"  "$(calls_since "$n")" '[["redeploy","pg3-old"]]'
+expect "incident opens"                        "$(L | jq '.issues|length')" "$((issues + 1))"
+set_ '{"truncatedEnvs":["e3"]}'
+n=$(ncalls); tick
+expect "truncated view: no calls"             "$(calls_since "$n")" '[]'
+expect "last issue still open"                "$(L | jq -r '.issues[-1].state')" open
+expect "truncated tick counted"               "$(kv_state | jq '.truncated_streak')" 1
+set_ '{"truncatedEnvs":[]}'
+set_ '{"services":{"pg3":{"latest":"SUCCESS","active":[["pg3-new","SUCCESS"]]}}}'
+n=$(ncalls); tick
+expect "full view: app3 restored"             "$(calls_since "$n")" '[["redeploy","app3-old"]]'
+set_ '{"services":{"app3":{"latest":"SUCCESS","active":[["app3-new","SUCCESS"]]}}}'
+tick
+expect "last issue closed"                    "$(L | jq -r '.issues[-1].state')" closed
+expect "full view reset the truncated streak" "$(kv_state | jq '.truncated_streak')" 0
 
 echo "== missing Railway token takes precedence over either configuration failure"
 set_ '{"failRailway":true}'
