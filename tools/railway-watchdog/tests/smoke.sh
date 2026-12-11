@@ -1,12 +1,13 @@
 #!/bin/bash
 # Local end-to-end test: `wrangler dev` (local KV and Durable Object) + tests/mock.mjs standing in for
 # Railway, a health URL and GitHub. FAKE secrets only; no real network call leaves this machine.
-# Replays the 2026-10-06 outage and the guard rails. ~2.5 min. Usage: bash tests/smoke.sh
+# Replays the 2026-10-06 outage and the guard rails. ~4 min. Usage: bash tests/smoke.sh
 set -u
 cd "$(dirname "$0")/.." || exit 1
 MOCK_PORT=${MOCK_PORT:-18797}; DEV_PORT=${DEV_PORT:-18798}
 W="http://127.0.0.1:$DEV_PORT"; M="http://127.0.0.1:$MOCK_PORT"
-TMP=$(mktemp -d); DEV_PID=; MOCK_PID=
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/railway-watchdog-smoke.XXXXXX") || exit 1
+DEV_PID=; MOCK_PID=
 trap 'kill $MOCK_PID $DEV_PID 2>/dev/null; wait 2>/dev/null; rm -rf "$TMP"' EXIT
 cat > "$TMP/secrets.env" <<S
 RAILWAY_TOKEN=fake-railway-token
@@ -75,15 +76,25 @@ expect "newest app image restored from reversed history, cron falls back" "$(cal
   '[["redeploy","app-old"],["redeploy","bk-old"],["deploy","bk"]]'
 expect "update posted on the same issue"    "$(L | jq '[.comments[]|select(.issue==1)]|length')" 1
 
-echo "== all running again: issue closes"
-set_ '{"services":{"app":{"latest":"SUCCESS","active":[["a2","SUCCESS"]]},"bk":{"latest":"SUCCESS"}}}'
+echo "== all running again: the issue stays open until both project pages are read"
+set_ '{"paged":true,"failPage":true,"services":{"app":{"latest":"SUCCESS","active":[["a2","SUCCESS"]]},"bk":{"latest":"SUCCESS"}}}'
+n=$(ncalls); tick
+expect "no actions on an incomplete inventory" "$(calls_since "$n")" '[]'
+expect "issue still open"                   "$(L | jq -r '.issues[0].state')" open
+saved=$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null)
+expect "failed continuation counts in both streaks" "$(jq -c '[.read_fail_streak,.incomplete_views]' <<< "$saved")" '[1,1]'
+set_ '{"failPage":false}'
 n=$(ncalls); tick
 expect "no more actions"                    "$(calls_since "$n")" '[]'
 expect "issue closed"                       "$(L | jq -r '.issues[0].state')" closed
+saved=$(wrangler kv key get state --binding WATCHDOG --local --persist-to "$TMP/state" 2>/dev/null)
+expect "complete read resets both streaks"  "$(jq -c '[.read_fail_streak,.incomplete_views]' <<< "$saved")" '[0,0]'
 L | jq -r '.comments[-1].body' | grep -q '^Everything is running again' && ok "resolved text" || bad "resolved text"
 n=$(ncalls); tick
 expect "quiet afterwards"                   "$(calls_since "$n")" '[]'
 expect "no extra comments"                  "$(L | jq '.comments|length')" 2
+
+set_ '{"paged":false}'
 
 echo "== a running service fails its health check 3 times: restart"
 set_ '{"health":{"lab":500}}'

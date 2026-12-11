@@ -12,10 +12,12 @@ anything inside Railway is stopped along with everything else.
 
 ## What it does, every minute
 
-1. Asks Railway for the state of every service in the watched environments. The project
-   listing is paginated: the watchdog fetches up to **8 pages of 25 projects** per tick.
-   If the 8-page budget is exhausted while Railway reports more pages remain, or if a
-   continuation cursor is missing, the view is **truncated** — see below.
+1. Reads up to eight Railway project pages of 25. More pages in a project's environments
+   or a watched environment's service instances make the inventory truncated, as does an
+   advertised project page the watchdog cannot finish reading. Truncation pauses all
+   recovery for the tick and preserves recovery attempts and health streaks.
+   When pagination finishes but a watched environment is absent, recovery can continue in
+   the visible environments with the same database-first ordering.
 2. Checks the health URLs it was given (Campaign Hub: `/health`).
 3. If something is down:
    - **Spending cap first.** Recovery requires Railway to explicitly report no cap or a cap
@@ -41,12 +43,14 @@ anything inside Railway is stopped along with everything else.
    a minute and 40 an hour across everything.
 5. If it cannot read Railway's inventory (bad `WORKSPACE_ID`, invalid `WATCH`, or a failed
    API call) for **5 ticks in a row**, it opens an alert saying so. The streak resets on the
-   next successful read; no duplicate alert is sent on ticks 6, 7, etc. A missing
+   next nontruncated read; no duplicate alert is sent on ticks 6, 7, etc. A missing
    `RAILWAY_TOKEN` (unarmed Worker) is treated as a configuration choice, not a failure —
    the streak is preserved unchanged until the token is set.
 6. Alerts: one GitHub issue per incident in `ecfromthedc/fleet-alerts` (the repo Instinct
-   watches to text Eric), updated as it works, then closed with "Everything is running again"
-   and how long it took. Without `GITHUB_TOKEN`, alerts are only written to the Worker log.
+   watches to text Eric). Three consecutive empty, missing-environment or truncated views
+   trigger one inventory alert per streak. An incident closes with "Everything is running again"
+   and how long it took only after a complete, nonempty inventory shows healthy services.
+   Without `GITHUB_TOKEN`, alerts are only written to the Worker log.
 
 It never deletes, scales, or changes settings. The only Railway calls that change anything
 are: redeploy a past deployment, deploy a service, restart a deployment.
@@ -102,26 +106,27 @@ Or add the service to `skip` in `WATCH` for good.
 
 A view is truncated when the watchdog cannot see the full service inventory: either the
 8-page project-listing budget was exhausted (more pages remain), a continuation cursor
-returned by Railway is missing, or any nested `environments` or `serviceInstances` list
-signals a next page. A truncated view is also treated as incomplete — see below.
+returned by Railway is missing, blank or repeated, an advertised continuation fails, or any
+nested `environments` or `serviceInstances` list signals a next page. A truncated view is also treated as incomplete — see below.
 
 An empty view (Railway returned no services for the watched environments, though those
 environments are listed) is likewise treated as incomplete: the watchdog cannot tell
 whether the services have been removed or whether the read simply came back empty.
 
-On an incomplete tick the watchdog:
+On a truncated or empty tick the watchdog:
+
 - Returns **zero recovery actions** without spending any retry attempts or modifying health streaks.
 - Leaves any open incident open (it cannot confirm recovery without seeing everything).
 - Increments an internal counter (`state.incomplete_views`). After **three consecutive** incomplete views
   it queues one alert, then stops re-alerting until a complete view is seen and resets the counter.
 
-A complete view (all pages fetched, no nested truncation, at least one service returned
-for each watched environment that Railway lists) resets the counter and re-enables recovery.
+A complete view (all pages fetched, no nested truncation, no watched environments missing,
+and at least one service returned) resets the counter and re-enables recovery.
 
-A watched environment that Railway simply does not list (a deleted environment id, or one
-in a project that falls past the 8-page budget) is **missing**, not truncated — the
-watchdog keeps incidents open and blocks recovery in that environment, but lets database-first
-recovery continue in other, fully visible environments.
+A watched environment absent after project pagination finishes is **missing**: the watchdog
+keeps incidents open and counts the view toward the same incomplete-inventory alert, but lets
+database-first recovery continue in other, fully visible environments. Exhausting the 8-page
+budget with more projects remaining makes the entire view truncated and blocks all recovery.
 
 ## When Railway cannot be read
 
@@ -131,7 +136,9 @@ incident is never closed (an unreadable Railway proves nothing about recovery). 
 and health counters are kept. The worker counts one failure per tick in `state.read_fail_streak`.
 The fifth consecutive failure queues one alert on the open incident, or opens an incident if
 needed. Further failures in that streak queue no additional alert. The first successful inventory
-read resets the streak before normal recovery evaluation. Without `RAILWAY_TOKEN`, the watchdog
+read with no truncation resets the streak before normal recovery evaluation. A failed project
+continuation counts toward both the read-failure and incomplete-inventory streaks. Other truncated
+views preserve the read-failure streak. Without `RAILWAY_TOKEN`, the watchdog
 stays unarmed and skips configuration validation, preserving the saved streak and continuing to
 deliver queued alerts.
 
@@ -139,18 +146,20 @@ deliver queued alerts.
 
 Railway's GraphQL API paginates the projects, environments, and serviceInstances connections, and
 the inventory query asks for `pageInfo { hasNextPage }` on all three. The view counts as complete
-only when each connection (projects, every project's environments, every watched environment's
-service instances) reports `hasNextPage: false`. `hasNextPage: true`, or an absent `pageInfo`, makes
-the whole view truncated, and the watchdog takes **zero actions** that tick:
+only when the final project page, every project's environments and every watched environment's
+service instances report `hasNextPage: false` and contain valid edge lists. A remaining next
+page or missing pagination metadata makes the whole view truncated, and the watchdog takes
+**zero actions** that tick:
 
 - No redeployments, fresh builds, restarts, health checks or billing reads.
 - No incident is closed (an incomplete inventory cannot prove recovery).
 - Try counts, health streaks, billing-failure counters and the read-failure streak are left exactly
-  as they were. An open incident stays open.
+  as they were, except a failed project continuation also increments the read-failure streak.
+  An open incident stays open.
 
-After **three consecutive truncated ticks**, one alert is queued on the open incident (or a new
-incident is opened) saying the inventory could not be fully read. Further truncated ticks queue no
-additional alert. The first tick with a complete view resets the streak and runs normal recovery.
+Truncated ticks also increment `state.truncated_streak`, reset by a nontruncated read. They
+share the three-view incomplete-inventory alert above, so a mixed streak does not duplicate alerts.
+Paused ticks preserve both counters.
 
 A watched environment that is **absent** from a complete response is a different case: it is
 reported as missing, and the other environments are evaluated normally.
@@ -184,9 +193,11 @@ wrangler kv key get state --binding WATCHDOG --remote         # tries, incident,
 - `cargo test`: unit tests, including a replay of the 2026-10-06 outage.
 - `bash tests/smoke.sh`: end-to-end against `wrangler dev` and `tests/mock.mjs` (a fake Railway,
   health URL and GitHub). Fake secrets only. Needs wrangler, node, jq, worker-build. ~4 min.
-  Covers pause, blank pause value and resume (a stopped service with an unused attempt budget), closing an incident while paused, and a streak of
-  failed Railway inventory or billing reads. Two overlapping ticks against a delayed Railway
+  Covers a failed project continuation and recovery, pause, blank pause value and resume
+  (a stopped service with an unused attempt budget), closing an incident while paused, and
+  a streak of failed Railway inventory or billing reads. Two overlapping ticks against a delayed Railway
   inventory check share one attempt. Invalid watch configuration leaves an unarmed worker's
   saved state intact and sends no new alerts.
 - Run `SNAPSHOT=file.json WATCH="..." cargo test dry_run -- --ignored --nocapture` to replay a
-  saved Railway inventory snapshot. The replay uses a clear billing fixture and makes no API calls.
+  saved Railway inventory snapshot with page metadata. The replay uses a clear billing fixture
+  and makes no API calls. A snapshot advertising more pages proposes zero actions.

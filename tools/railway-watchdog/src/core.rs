@@ -25,10 +25,10 @@ pub const MAX_OUTBOX: usize = 20;
 /// ticks in a row.
 pub const READ_FAILURE_ALERT_AT: u32 = 5;
 /// Consecutive truncated inventory views before one alert is queued.
-pub const TRUNCATED_ALERT_AT: u32 = 3;
+pub const TRUNCATED_ALERT_AT: u32 = TRUNCATION_ALERT_THRESHOLD;
 /// Alert once after this many recovery ticks with unknown billing.
 const BILLING_FAILURE_ALERT_AT: u32 = 3;
-/// Alert once after this many consecutive empty or truncated views.
+/// Alert once after this many consecutive empty, missing-environment or truncated views.
 pub const TRUNCATION_ALERT_THRESHOLD: u32 = 3;
 /// Every alert issue carries this exact line, so later updates find the same issue.
 pub const ISSUE_KEY_LINE: &str = "key: RAILWAY-WATCHDOG";
@@ -157,53 +157,49 @@ fn edges<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a Value> {
         .filter_map(|e| e.get("node"))
 }
 
-/// Did Railway say a connection is complete? True only for an explicit
-/// `<list_key>.pageInfo.hasNextPage: false`; `true` or an absent field means the list may be cut short.
-pub fn page_complete(node: &Value, list_key: &str) -> bool {
-    node.get(list_key)
-        .and_then(|x| x.get("pageInfo"))
-        .and_then(|x| x.get("hasNextPage"))
-        .and_then(Value::as_bool)
-        == Some(false)
+/// Read pagination metadata only from a connection with a valid list of object nodes.
+pub fn has_next_page(connection: &Value) -> Option<bool> {
+    let edges = connection["edges"].as_array()?;
+    if edges.iter().any(|edge| !edge["node"].is_object()) {
+        return None;
+    }
+    connection["pageInfo"]["hasNextPage"].as_bool()
 }
 
-/// What one read of the Railway inventory shows.
-#[derive(Debug, Clone, PartialEq)]
+/// What one read of Railway's inventory shows.
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct View {
-    /// The watched services, in WATCH order.
+    /// Watched services, in WATCH order.
     pub services: Vec<Svc>,
-    /// Watched environment ids Railway did not list (a typo or a deleted environment).
+    /// Watched environment ids Railway did not list.
     pub missing: Vec<String>,
-    /// A page was cut short or not reported (the projects, a project's environments, or a watched
-    /// environment's service instances), so `services` and `missing` may be incomplete.
+    /// A project or nested connection could not be fully read.
     pub truncated: bool,
 }
 
-/// Turn the `projects(workspaceId)` answer into the watched services. Also returns the
-/// watched environment ids Railway did not list (a typo or a deleted environment) and
-/// whether a nested page was truncated.
-pub fn collect(data: &Value, watch: &[WatchEnv]) -> View {
+/// Read the fetched project pages in order. The final page must confirm there are no more.
+pub fn collect(pages: &[Value], watch: &[WatchEnv]) -> View {
+    let mut truncated = pages.last().and_then(|d| has_next_page(&d["projects"])) != Some(false);
     let mut found = BTreeSet::new();
-    let mut truncated = !page_complete(data, "projects");
     let mut by_env: BTreeMap<String, Vec<Svc>> = BTreeMap::new();
-    for p in edges(data, "projects") {
+    for p in pages.iter().flat_map(|data| edges(data, "projects")) {
+        truncated |= has_next_page(&p["environments"]) != Some(false);
         let project = s(p, "name").unwrap_or_default();
-        if !page_complete(p, "environments") {
-            truncated = true;
-        }
         for e in edges(p, "environments") {
-            let Some(env_id) = s(e, "id") else { continue };
+            let Some(env_id) = s(e, "id") else {
+                truncated = true;
+                continue;
+            };
             let Some(w) = watch.iter().find(|w| w.env == env_id) else {
                 continue;
             };
             found.insert(env_id.clone());
-            if !page_complete(e, "serviceInstances") {
-                truncated = true;
-            }
+            truncated |= has_next_page(&e["serviceInstances"]) != Some(false);
             let place = format!("{project} / {}", s(e, "name").unwrap_or_default());
             for si in edges(e, "serviceInstances") {
                 let (Some(service_id), Some(name)) = (s(si, "serviceId"), s(si, "serviceName"))
                 else {
+                    truncated = true;
                     continue;
                 };
                 if w.skip.iter().any(|n| n == &name) {
@@ -432,7 +428,7 @@ pub struct State {
     /// Recovery ticks in a row on which Railway's spending cap could not be read.
     #[serde(default, alias = "billing_unknown_streak")]
     pub billing_failures: u32,
-    /// Consecutive ticks where the view was empty or truncated (pagination cut off).
+    /// Consecutive ticks where the view was empty, missing an environment or truncated.
     #[serde(default)]
     pub incomplete_views: u32,
     /// True after we alerted about consecutive incomplete views, so we don't repeat.
@@ -490,12 +486,16 @@ impl State {
 
     /// Open the incident if needed (queuing an Open), else queue a Comment.
     fn report(&mut self, now: i64, text: String) {
+        self.report_with_title(now, text, || open_title(now));
+    }
+
+    fn report_with_title(&mut self, now: i64, text: String, title: impl FnOnce() -> String) {
         if self.incident.is_none() {
             self.incident = Some(Incident {
                 opened_at: now,
                 ..Default::default()
             });
-            self.push(MsgKind::Open, open_title(now), text);
+            self.push(MsgKind::Open, title(), text);
         } else {
             self.push(MsgKind::Comment, String::new(), text);
         }
@@ -547,12 +547,32 @@ pub fn record_read_failure(now: i64, mut st: State) -> State {
 /// Railway's inventory was only partly read this tick (a page was cut short or not reported),
 /// so a service missing from it proves nothing and neither does a service that looks up. Take no
 /// action and leave tries, health counters, billing counters, the read-failure streak and any
-/// open incident exactly as they were. Page once when the streak reaches `TRUNCATED_ALERT_AT`;
-/// the next `decide` (a complete view) resets it.
+/// open incident exactly as they were. Count toward the shared incomplete-inventory alert,
+/// without duplicating alerts for a mixed streak. A nontruncated `decide` resets the truncation
+/// streak; a complete, nonempty view also resets the incomplete-inventory streak.
 pub fn truncated_tick(now: i64, mut st: State) -> State {
     st.truncated_streak = st.truncated_streak.saturating_add(1);
-    if st.truncated_streak == TRUNCATED_ALERT_AT {
-        st.report(now, truncated_text(st.truncated_streak));
+    incomplete_tick(now, "truncated", st)
+}
+
+fn incomplete_tick(now: i64, reason: &str, mut st: State) -> State {
+    st.incomplete_views = st.incomplete_views.saturating_add(1);
+    if st.incomplete_views >= TRUNCATED_ALERT_AT && !st.truncation_noted {
+        let detail = if reason == "truncated" {
+            truncated_text(st.truncated_streak)
+        } else {
+            "An incomplete inventory cannot confirm recovery.".into()
+        };
+        st.report_with_title(
+            now,
+            format!(
+                "The watchdog has seen {} consecutive empty or incomplete service inventories from Railway \
+                 (latest: {reason}). {detail}",
+                st.incomplete_views
+            ),
+            || format!("Railway watchdog inventory incomplete ({})", fmt_et(now)),
+        );
+        st.truncation_noted = true;
     }
     st
 }
@@ -580,15 +600,12 @@ pub enum Action {
 
 pub struct Inputs<'a> {
     pub now: i64,
-    pub services: &'a [Svc],
+    pub view: &'a View,
     /// Service key -> did its health URL answer 2xx this tick. Only services that are up
     /// and have a URL are checked.
     pub health: &'a BTreeMap<String, bool>,
     /// Skipped for a healthy tick; unknown if the spending cap cannot be verified.
     pub billing: BillingRead,
-    /// True when the view is known to be incomplete (pagination cut off, or no services found).
-    /// decide returns zero actions and leaves all recovery state untouched.
-    pub truncated: bool,
 }
 
 /// Is anything wrong enough that the glue should spend an API call on the spending cap?
@@ -603,34 +620,34 @@ enum Why {
 }
 
 pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>) {
-    // A truncated view (pagination cut off) or an empty one (no services returned for
-    // watched environments that are present in Railway) means we cannot see the whole
-    // picture.  Don't take any action, don't close open incidents, and alert once after
-    // three consecutive bad views.
-    // Railway's inventory was read this tick, even if it is incomplete.
+    let now = inp.now;
+    let view = inp.view;
+    let services = &view.services;
+    if view.truncated {
+        return (truncated_tick(now, st), vec![]);
+    }
+    // A fully fetched inventory resets read failures even when an environment is absent.
     st.read_fail_streak = 0;
-    let view_problematic = inp.truncated || inp.services.is_empty();
-    if view_problematic {
-        st.incomplete_views = st.incomplete_views.saturating_add(1);
-        if st.incomplete_views >= TRUNCATION_ALERT_THRESHOLD && !st.truncation_noted {
-            let reason = if inp.truncated { "truncated" } else { "empty" };
-            let text = format!(
-                "The watchdog has seen {} consecutive {} service inventories from Railway. \
-                 It is not taking any recovery action until it can see the full picture. \
-                 Check whether Railway's project listing is paginating correctly.",
-                st.incomplete_views, reason
-            );
-            st.report(inp.now, text);
-            st.truncation_noted = true;
-        }
+    st.truncated_streak = 0;
+    let complete = !services.is_empty() && view.missing.is_empty();
+    if complete {
+        st.incomplete_views = 0;
+        st.truncation_noted = false;
+    } else {
+        st = incomplete_tick(
+            now,
+            if services.is_empty() {
+                "empty"
+            } else {
+                "missing-environment"
+            },
+            st,
+        );
+    }
+    if services.is_empty() {
         return (st, vec![]);
     }
-    // Complete, non-empty view: reset the incomplete counter.
-    st.incomplete_views = 0;
-    st.truncation_noted = false;
-    st.truncated_streak = 0;
 
-    let now = inp.now;
     for v in st.tries.values_mut() {
         v.retain(|t| now - *t < lim.window_s);
     }
@@ -638,12 +655,11 @@ pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>)
     let tried = st.tries.clone();
     st.restored.retain(|k| tried.contains_key(k));
 
-    let phases: BTreeMap<&str, Phase> = inp
-        .services
+    let phases: BTreeMap<&str, Phase> = services
         .iter()
         .map(|s| (s.key.as_str(), phase(s)))
         .collect();
-    for s in inp.services {
+    for s in services {
         if phases[s.key.as_str()] != Phase::Up {
             st.health_fails.remove(&s.key);
             continue;
@@ -657,14 +673,13 @@ pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>)
         }
     }
     st.health_fails
-        .retain(|k, _| inp.services.iter().any(|s| &s.key == k));
+        .retain(|k, _| services.iter().any(|s| &s.key == k));
     let fails = |st: &State, k: &str| st.health_fails.get(k).copied().unwrap_or(0);
 
-    let all_ok = inp
-        .services
+    let all_ok = services
         .iter()
         .all(|s| phases[s.key.as_str()] == Phase::Up && fails(&st, &s.key) == 0);
-    if all_ok {
+    if complete && all_ok {
         st.billing_failures = 0;
         if let Some(inc) = st.incident.take() {
             st.push(
@@ -676,8 +691,7 @@ pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>)
         return (st, vec![]);
     }
 
-    let sick: Vec<(&Svc, Why)> = inp
-        .services
+    let sick: Vec<(&Svc, Why)> = services
         .iter()
         .filter_map(|s| match phases[s.key.as_str()] {
             Phase::Down => Some((s, Why::Down)),
@@ -743,7 +757,7 @@ pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>)
     for (s, why) in sick {
         // Code services come back only after the databases in their environment are up
         // (unless a database has been given up on, so one broken image cannot block the rest).
-        let db_pending = inp.services.iter().any(|d| {
+        let db_pending = services.iter().any(|d| {
             d.image
                 && d.env_id == s.env_id
                 && d.key != s.key
@@ -1034,6 +1048,25 @@ mod tests {
         truncated: bool,
         st: State,
     ) -> (State, Vec<Action>) {
+        run_view(
+            now,
+            &View {
+                services: svcs.to_vec(),
+                truncated,
+                ..View::default()
+            },
+            health,
+            billing,
+            st,
+        )
+    }
+    fn run_view(
+        now: i64,
+        view: &View,
+        health: &[(&str, bool)],
+        billing: BillingRead,
+        st: State,
+    ) -> (State, Vec<Action>) {
         let h: BTreeMap<String, bool> = health
             .iter()
             .map(|(k, v)| (format!("env1/{k}"), *v))
@@ -1041,10 +1074,9 @@ mod tests {
         decide(
             &Inputs {
                 now,
-                services: svcs,
+                view,
                 health: &h,
                 billing,
-                truncated,
             },
             &Limits::default(),
             st,
@@ -1493,15 +1525,17 @@ mod tests {
             max_actions_per_hour: 2,
             ..Limits::default()
         };
-        let s = [down("a", true), down("b", true), down("c", true)];
+        let view = View {
+            services: vec![down("a", true), down("b", true), down("c", true)],
+            ..View::default()
+        };
         let h = BTreeMap::new();
         let (st, a) = decide(
             &Inputs {
                 now: T0,
-                services: &s,
+                view: &view,
                 health: &h,
                 billing: CLEAR_BILLING,
-                truncated: false,
             },
             &lim,
             State::default(),
@@ -1515,10 +1549,9 @@ mod tests {
         let (st, a) = decide(
             &Inputs {
                 now: T0 + 60,
-                services: &s,
+                view: &view,
                 health: &h,
                 billing: CLEAR_BILLING,
-                truncated: false,
             },
             &lim,
             st,
@@ -1544,6 +1577,60 @@ mod tests {
         }
         assert_eq!(st.outbox.len(), MAX_OUTBOX);
         assert_eq!(st.outbox[0].text, "m5");
+    }
+
+    fn connection(nodes: Vec<Value>, has_next: bool) -> Value {
+        let edges: Vec<Value> = nodes
+            .into_iter()
+            .map(|node| json!({"node": node}))
+            .collect();
+        json!({"edges": edges, "pageInfo": {"hasNextPage": has_next}})
+    }
+
+    fn project(name: &str, envs: Vec<Value>) -> Value {
+        json!({"name": name, "environments": connection(envs, false)})
+    }
+
+    fn env(id: &str, services: Vec<Value>, has_next: bool) -> Value {
+        json!({"id": id, "name": "production", "serviceInstances": connection(services, has_next)})
+    }
+
+    fn instance(id: &str, name: &str, image: Option<&str>, status: Option<&str>) -> Value {
+        json!({"serviceId": id, "serviceName": name, "source": {"image": image},
+               "latestDeployment": status.map(|status| json!({"status": status}))})
+    }
+
+    #[test]
+    fn collect_finishes_project_pages_and_rejects_malformed_connections() {
+        let watch = parse_watch(r#"[{"env":"e1"},{"env":"e2"}]"#).unwrap();
+        let mut pages = [
+            json!({"projects": connection(vec![project("hub", vec![env("e1", vec![instance("a", "app", None, None)], false)])], true)}),
+            json!({"projects": connection(vec![project("lab", vec![env("e2", vec![instance("d", "Postgres", Some("postgres:17"), None)], false)])], false)}),
+        ];
+        assert!(collect(&pages[..1], &watch).truncated);
+        let view = collect(&pages, &watch);
+        assert!(!view.truncated);
+        assert!(view.missing.is_empty());
+        assert_eq!(view.services.len(), 2);
+        // A claimed final page with malformed edges is not proof of completeness.
+        pages[1]["projects"]["edges"] = json!([{"node": null}]);
+        assert!(collect(&pages, &watch).truncated);
+        pages[1]["projects"]["edges"] = Value::Null;
+        assert!(collect(&pages, &watch).truncated);
+    }
+
+    #[test]
+    fn paused_truncated_inventory_preserves_all_streaks_and_incident() {
+        let mut saved = State {
+            read_fail_streak: 4,
+            billing_failures: 2,
+            incomplete_views: 2,
+            truncated_streak: 2,
+            ..State::default()
+        };
+        saved.report(T0, "inventory incomplete".into());
+        let next = paused_tick(T0 + 60, &[up("app", false)], true, saved.clone());
+        assert_eq!(next, saved);
     }
 
     #[test]
@@ -1572,7 +1659,7 @@ mod tests {
             r#"[{"env":"e1","health":{"Postgres":"https://x/health"},"skip":["scratch"]},{"env":"e2"},{"env":"e404"}]"#,
         )
         .unwrap();
-        let view = collect(&data, &watch);
+        let view = collect(std::slice::from_ref(&data), &watch);
         assert!(!view.truncated);
         let got: Vec<(&str, bool, bool, Phase)> = view
             .services
@@ -1594,7 +1681,7 @@ mod tests {
             Some("https://x/health")
         );
         assert_eq!(view.missing, ["e404"]);
-        assert!(!view.truncated, "no pageInfo in fixture → not truncated");
+        assert!(!view.truncated, "all page metadata confirms completion");
     }
 
     #[test]
@@ -1664,7 +1751,10 @@ mod tests {
         st = n;
         assert!(a.is_empty());
         assert_eq!(st.outbox.len(), 1);
-        assert!(st.outbox[0].text.contains("3 consecutive truncated"));
+        assert!(st.outbox[0]
+            .text
+            .contains("3 consecutive empty or incomplete"));
+        assert!(st.outbox[0].text.contains("latest: truncated"));
         assert!(st.truncation_noted);
         // Fourth: no second alert.
         let n_outbox = st.outbox.len();
@@ -1715,19 +1805,19 @@ mod tests {
     fn collect_detects_serviceinstances_next_page() {
         let watch = parse_watch(r#"[{"env":"e1"}]"#).unwrap();
         let data = one_service_env(json!({"hasNextPage": false}), json!({"hasNextPage": true}));
-        let view = collect(&data, &watch);
+        let view = collect(std::slice::from_ref(&data), &watch);
         assert!(view.truncated);
         assert_eq!(view.services.len(), 1);
         assert!(view.missing.is_empty());
         let clean = one_service_env(json!({"hasNextPage": false}), json!({"hasNextPage": false}));
-        assert!(!collect(&clean, &watch).truncated);
+        assert!(!collect(&[clean], &watch).truncated);
     }
 
     #[test]
     fn collect_detects_environments_next_page() {
         let watch = parse_watch(r#"[{"env":"e1"},{"env":"e2"}]"#).unwrap();
         let data = one_service_env(json!({"hasNextPage": true}), json!({"hasNextPage": false}));
-        let view = collect(&data, &watch);
+        let view = collect(std::slice::from_ref(&data), &watch);
         assert!(view.truncated);
         assert_eq!(view.services.len(), 1);
         assert_eq!(view.missing, ["e2"]);
@@ -1738,11 +1828,11 @@ mod tests {
         let watch = parse_watch(r#"[{"env":"e1"}]"#).unwrap();
         let mut data =
             one_service_env(json!({"hasNextPage": false}), json!({"hasNextPage": false}));
-        assert!(!collect(&data, &watch).truncated);
+        assert!(!collect(std::slice::from_ref(&data), &watch).truncated);
         data["projects"]["pageInfo"] = json!({"hasNextPage": true});
-        assert!(collect(&data, &watch).truncated);
+        assert!(collect(std::slice::from_ref(&data), &watch).truncated);
         data["projects"].as_object_mut().unwrap().remove("pageInfo");
-        assert!(collect(&data, &watch).truncated);
+        assert!(collect(std::slice::from_ref(&data), &watch).truncated);
         // Absent pageInfo on the other levels fails closed too.
         let mut data =
             one_service_env(json!({"hasNextPage": false}), json!({"hasNextPage": false}));
@@ -1750,7 +1840,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("pageInfo");
-        assert!(collect(&data, &watch).truncated);
+        assert!(collect(std::slice::from_ref(&data), &watch).truncated);
         let mut data =
             one_service_env(json!({"hasNextPage": false}), json!({"hasNextPage": false}));
         data["projects"]["edges"][0]["node"]["environments"]["edges"][0]["node"]
@@ -1758,7 +1848,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("pageInfo");
-        assert!(collect(&data, &watch).truncated);
+        assert!(collect(std::slice::from_ref(&data), &watch).truncated);
     }
 
     #[test]
@@ -1772,6 +1862,7 @@ mod tests {
         for i in 1..=2 {
             st = truncated_tick(T0 + i, st);
             expected.truncated_streak = i as u32;
+            expected.incomplete_views = i as u32;
             assert_eq!(st, expected);
         }
         st = truncated_tick(T0 + 3, st);
@@ -1780,10 +1871,13 @@ mod tests {
         assert!(alert.text.contains("only partly readable"));
         expected.outbox.push(alert.clone());
         expected.truncated_streak = 3;
+        expected.incomplete_views = 3;
+        expected.truncation_noted = true;
         assert_eq!(st, expected);
         for i in 4..=6 {
             st = truncated_tick(T0 + i, st);
             expected.truncated_streak = i as u32;
+            expected.incomplete_views = i as u32;
             assert_eq!(st, expected);
         }
         // A complete view resets the streak and resumes normal decisions.
@@ -1800,6 +1894,100 @@ mod tests {
         assert_eq!(st.outbox[0].kind, MsgKind::Open);
         assert!(st.incident.is_some());
         assert!(st.tries.is_empty());
+    }
+
+    #[test]
+    fn truncated_inventory_preserves_attempts_and_health_then_restores_database_first() {
+        let app = instance("a1", "app", None, None);
+        let page = |services, more_services, more_envs, more_projects| {
+            let mut p = project("hub", vec![env("e1", services, more_services)]);
+            p["environments"]["pageInfo"]["hasNextPage"] = json!(more_envs);
+            json!({"projects": connection(vec![p], more_projects)})
+        };
+        let watch = parse_watch(r#"[{"env":"e1"}]"#).unwrap();
+        let initial = State {
+            tries: BTreeMap::from([("e1/old".into(), vec![0])]),
+            restored: BTreeSet::from(["e1/old".into()]),
+            health_fails: BTreeMap::from([("e1/a1".into(), 2)]),
+            read_fail_streak: 2,
+            ..State::default()
+        };
+        let expected = State {
+            incomplete_views: 1,
+            truncated_streak: 1,
+            ..initial.clone()
+        };
+        for (services, envs, projects) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let view = collect(&[page(vec![app.clone()], services, envs, projects)], &watch);
+            assert!(view.truncated);
+            assert!(view.missing.is_empty());
+            assert_eq!(view.services.len(), 1);
+            let (st, actions) = run_view(T0, &view, &[], CLEAR_BILLING, initial.clone());
+            assert!(actions.is_empty());
+            assert_eq!(st, expected);
+        }
+        let db = instance("d1", "Postgres", Some("postgres:17"), None);
+        let full = page(vec![app, db], false, false, false);
+        let mut view = collect(&[full], &watch);
+        assert!(!view.truncated);
+        for missing in [vec![], vec!["e2".into()]] {
+            view.missing = missing;
+            let (st, actions) = run_view(T0, &view, &[], CLEAR_BILLING, initial.clone());
+            assert_eq!(st.read_fail_streak, 0);
+            assert_eq!(names(&actions), ["revive:Postgres:restore"]);
+        }
+    }
+
+    #[test]
+    fn incomplete_views_alert_once_and_keep_incidents_open_until_healthy() {
+        let empty = View::default();
+        let missing = View {
+            services: vec![up("app", false)],
+            missing: vec!["e2".into()],
+            ..View::default()
+        };
+        let truncated = View {
+            truncated: true,
+            ..View::default()
+        };
+        let mut st = State::default();
+        for (i, view) in [&empty, &missing, &truncated, &empty, &missing]
+            .into_iter()
+            .enumerate()
+        {
+            let (next, actions) = run_view(T0 + i as i64 * 60, view, &[], CLEAR_BILLING, st);
+            assert!(actions.is_empty());
+            assert_eq!(next.outbox.len(), usize::from(i >= 2));
+            st = next;
+        }
+        assert!(st.incident.is_some());
+        assert_eq!(st.outbox[0].kind, MsgKind::Open);
+        assert!(st.outbox[0]
+            .text
+            .contains("3 consecutive empty or incomplete"));
+        assert!(st.outbox[0].text.contains("latest: truncated"));
+        let (st, _) = run(
+            T0 + 300,
+            &[up("app", false)],
+            &[("app", false)],
+            BillingRead::Skipped,
+            st,
+        );
+        assert!(st.incident.is_some(), "complete but unhealthy");
+        assert_eq!(st.incomplete_views, 0);
+        let (st, _) = run(
+            T0 + 360,
+            &[up("app", false)],
+            &[("app", true)],
+            BillingRead::Skipped,
+            st,
+        );
+        assert!(st.incident.is_none());
+        assert_eq!(st.outbox[1].kind, MsgKind::Close);
     }
 
     fn deployment_history(rows: &[(&str, &str, &str)]) -> Value {
@@ -2272,7 +2460,7 @@ mod dry_run {
         .unwrap();
         let data = snap.get("data").unwrap_or(&snap);
         let watch = parse_watch(&std::env::var("WATCH").unwrap()).unwrap();
-        let view = collect(data, &watch);
+        let view = collect(std::slice::from_ref(data), &watch);
         for s in &view.services {
             println!(
                 "{:?}\t{}\t{}{}",
@@ -2288,10 +2476,9 @@ mod dry_run {
         let (_, actions) = decide(
             &Inputs {
                 now: 0,
-                services: &view.services,
+                view: &view,
                 health: &h,
                 billing: CLEAR_BILLING,
-                truncated: view.truncated,
             },
             &Limits::default(),
             State::default(),

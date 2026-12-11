@@ -17,7 +17,7 @@ mod worker_glue {
     use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
     use std::cell::Cell;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::time::Duration;
     use worker::*;
 
@@ -200,7 +200,7 @@ mod worker_glue {
     async fn check(
         env: &Env,
         rw: Option<&Railway>,
-        st: State,
+        mut st: State,
         paused: bool,
     ) -> (State, Vec<Action>) {
         let unread = |st: State| {
@@ -225,79 +225,77 @@ mod worker_glue {
                 return (unread(st), vec![]);
             }
         };
-        // Paginate the project listing.  Collect all project edges then hand the merged
-        // document to `collect`, which also checks nested pageInfo for further truncation.
-        let mut all_edges: Vec<Value> = Vec::new();
-        let mut page_truncated = false;
-        let mut cursor: Option<String> = None;
-        for page in 0..MAX_PROJECT_PAGES {
-            let q = services_query(&ws, cursor.as_deref());
-            let data = match rw.query(&q).await {
+        let mut pages = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut after = None;
+        for _ in 0..MAX_PROJECT_PAGES {
+            let data = match rw.query(&services_query(&ws, after.as_deref())).await {
                 Ok(d) => d,
                 Err(e) => {
-                    console_warn!("watchdog: could not read Railway (page {page}): {e}");
-                    return (unread(st), vec![]);
+                    console_warn!("watchdog: could not read Railway: {e}");
+                    st = unread(st);
+                    if pages.is_empty() {
+                        return (st, vec![]);
+                    }
+                    break;
                 }
             };
-            if let Some(edges) = data["projects"]["edges"].as_array() {
-                all_edges.extend(edges.clone());
-            }
-            // An absent `hasNextPage` means the list may be cut short.
-            let Some(has_next) = data["projects"]["pageInfo"]["hasNextPage"].as_bool() else {
-                page_truncated = true;
-                break;
-            };
-            if !has_next {
-                break;
-            }
-            cursor = data["projects"]["pageInfo"]["endCursor"]
+            let projects = &data["projects"];
+            let has_next = core::has_next_page(projects);
+            let cursor = projects["pageInfo"]["endCursor"]
                 .as_str()
-                .map(str::to_string);
-            if cursor.is_none() {
-                page_truncated = true;
+                .filter(|c| !c.trim().is_empty());
+            if after.is_some()
+                && (projects["edges"].as_array().is_some_and(Vec::is_empty)
+                    || cursor.is_some_and(|c| seen.contains(c)))
+            {
                 break;
             }
-            if page + 1 == MAX_PROJECT_PAGES {
-                // Budget exhausted with more pages remaining.
-                page_truncated = true;
+            after = cursor.map(str::to_owned);
+            pages.push(data);
+            if has_next != Some(true) || !after.as_ref().is_some_and(|c| seen.insert(c.clone())) {
+                break;
             }
         }
-
-        // The paging loop above owns project-level truncation; nested pages are checked by `collect`.
-        let merged = json!({
-            "projects": { "pageInfo": { "hasNextPage": page_truncated }, "edges": all_edges }
-        });
-        let core::View {
-            services,
-            missing,
-            truncated: nested_truncated,
-        } = core::collect(&merged, &watch);
-        let truncated = page_truncated || nested_truncated;
-
-        if !missing.is_empty() {
-            console_error!("watchdog: Railway does not list watched environment(s) {missing:?}");
+        let view = core::collect(&pages, &watch);
+        if view.truncated || !view.missing.is_empty() {
+            console_error!(
+                "watchdog: inventory incomplete (truncated: {}, missing environments: {:?})",
+                view.truncated,
+                view.missing
+            );
         }
-        if truncated {
-            console_warn!("watchdog: Railway inventory has more pages than were read (page_truncated={page_truncated} nested={nested_truncated}); deferring all actions");
-        }
-
         if paused {
             return (
-                core::paused_tick(now_s(), &services, !missing.is_empty() || truncated, st),
+                core::paused_tick(
+                    now_s(),
+                    &view.services,
+                    !view.missing.is_empty() || view.truncated,
+                    st,
+                ),
                 vec![],
             );
         }
 
-        if truncated {
-            // A partial inventory cannot show what is down or that anything recovered: no health
-            // checks, billing reads or actions; the incident stays as it is.
-            return (core::truncated_tick(now_s(), st), vec![]);
+        if view.truncated || view.services.is_empty() {
+            // Incomplete evidence cannot justify health checks, billing reads or recovery.
+            return core::decide(
+                &Inputs {
+                    now: now_s(),
+                    view: &view,
+                    health: &BTreeMap::new(),
+                    billing: BillingRead::Skipped,
+                },
+                &core::parse_limits(|k| var(env, k)),
+                st,
+            );
         }
 
         let mut health = BTreeMap::new();
-        for s in services
+        for s in view
+            .services
             .iter()
-            .filter(|s| core::phase(s) == core::Phase::Up)
+            .filter(|s| !view.truncated && core::phase(s) == core::Phase::Up)
         {
             if let Some(url) = &s.health_url {
                 let ok = matches!(
@@ -311,7 +309,7 @@ mod worker_glue {
             }
         }
 
-        let billing = if core::needs_attention(&services, &health) {
+        let billing = if !view.truncated && core::needs_attention(&view.services, &health) {
             rw.billing(&ws).await
         } else {
             BillingRead::Skipped
@@ -320,10 +318,9 @@ mod worker_glue {
         core::decide(
             &Inputs {
                 now: now_s(),
-                services: &services,
+                view: &view,
                 health: &health,
                 billing,
-                truncated,
             },
             &limits,
             st,
@@ -380,18 +377,12 @@ mod worker_glue {
     }
 
     fn services_query(ws: &str, after: Option<&str>) -> String {
-        let after_arg = after
-            .map(|c| format!(r#", after: "{c}""#))
-            .unwrap_or_default();
+        let after = after.map_or_else(String::new, |cursor| format!(", after: {}", json!(cursor)));
         format!(
-            r#"{{ projects(workspaceId: "{ws}", first: 25{after_arg}) {{
-                pageInfo {{ endCursor hasNextPage }}
-                edges {{ node {{ name
-                environments {{ pageInfo {{ hasNextPage }} edges {{ node {{ id name
-                serviceInstances {{ pageInfo {{ hasNextPage }} edges {{ node {{
-                    serviceId serviceName cronSchedule source {{ image }}
-                    latestDeployment {{ status }} activeDeployments {{ id status }}
-                }} }} }} }} }} }} }} }} }} }}"#
+            r#"{{ projects(workspaceId: "{ws}", first: 25{after}) {{ pageInfo {{ hasNextPage endCursor }}
+            edges {{ node {{ name environments {{ pageInfo {{ hasNextPage }} edges {{ node {{ id name
+            serviceInstances {{ pageInfo {{ hasNextPage }} edges {{ node {{ serviceId serviceName cronSchedule source {{ image }}
+            latestDeployment {{ status }} activeDeployments {{ id status }} }} }} }} }} }} }} }} }} }} }}"#
         )
     }
 
