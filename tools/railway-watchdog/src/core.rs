@@ -28,6 +28,8 @@ pub const READ_FAILURE_ALERT_AT: u32 = 5;
 const BILLING_FAILURE_ALERT_AT: u32 = 3;
 /// Every alert issue carries this exact line, so later updates find the same issue.
 pub const ISSUE_KEY_LINE: &str = "key: RAILWAY-WATCHDOG";
+/// Alert once after this many consecutive empty or truncated views.
+pub const TRUNCATION_ALERT_THRESHOLD: u32 = 3;
 
 // ---------- config ----------
 
@@ -231,9 +233,9 @@ pub fn collect(data: &Value, watch: &[WatchEnv]) -> View {
         }
     }
     // Keep the WATCH order, so messages read in the order the operator listed things.
-    let mut out = Vec::new();
+    let mut services = Vec::new();
     for w in watch {
-        out.extend(by_env.remove(&w.env).unwrap_or_default());
+        services.extend(by_env.remove(&w.env).unwrap_or_default());
     }
     let missing = watch
         .iter()
@@ -241,7 +243,7 @@ pub fn collect(data: &Value, watch: &[WatchEnv]) -> View {
         .filter(|e| !found.contains(e))
         .collect();
     View {
-        services: out,
+        services,
         missing,
         truncated,
     }
@@ -427,6 +429,12 @@ pub struct State {
     /// Recovery ticks in a row on which Railway's spending cap could not be read.
     #[serde(default, alias = "billing_unknown_streak")]
     pub billing_failures: u32,
+    /// Consecutive ticks where the view was empty or truncated (pagination cut off).
+    #[serde(default)]
+    pub incomplete_views: u32,
+    /// True after we alerted about consecutive incomplete views, so we don't repeat.
+    #[serde(default)]
+    pub truncation_noted: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -559,6 +567,9 @@ pub struct Inputs<'a> {
     pub health: &'a BTreeMap<String, bool>,
     /// Skipped for a healthy tick; unknown if the spending cap cannot be verified.
     pub billing: BillingRead,
+    /// True when the view is known to be incomplete (pagination cut off, or no services found).
+    /// decide returns zero actions and leaves all recovery state untouched.
+    pub truncated: bool,
 }
 
 /// Is anything wrong enough that the glue should spend an API call on the spending cap?
@@ -574,8 +585,32 @@ enum Why {
 
 pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>) {
     let now = inp.now;
-    // Reaching `decide` means Railway's inventory was read this tick.
+    // Railway's inventory was read this tick, even if it is incomplete.
     st.read_fail_streak = 0;
+    // A truncated view (pagination cut off) or an empty one (no services returned for
+    // watched environments that are present in Railway) means we cannot see the whole
+    // picture. Don't take any action, don't close open incidents, and alert once after
+    // three consecutive bad views.
+    let view_problematic = inp.truncated || inp.services.is_empty();
+    if view_problematic {
+        st.incomplete_views = st.incomplete_views.saturating_add(1);
+        if st.incomplete_views >= TRUNCATION_ALERT_THRESHOLD && !st.truncation_noted {
+            let reason = if inp.truncated { "truncated" } else { "empty" };
+            let text = format!(
+                "The watchdog has seen {} consecutive {} service inventories from Railway. \
+                 It is not taking any recovery action until it can see the full picture. \
+                 Check whether Railway's project listing is paginating correctly.",
+                st.incomplete_views, reason
+            );
+            st.report(now, text);
+            st.truncation_noted = true;
+        }
+        return (st, vec![]);
+    }
+    // Complete, non-empty view: reset the incomplete counter.
+    st.incomplete_views = 0;
+    st.truncation_noted = false;
+
     for v in st.tries.values_mut() {
         v.retain(|t| now - *t < lim.window_s);
     }
@@ -962,11 +997,12 @@ mod tests {
     fn down(name: &str, image: bool) -> Svc {
         svc(name, image, None, &[])
     }
-    fn run(
+    fn run_t(
         now: i64,
         svcs: &[Svc],
         health: &[(&str, bool)],
         billing: BillingRead,
+        truncated: bool,
         st: State,
     ) -> (State, Vec<Action>) {
         let h: BTreeMap<String, bool> = health
@@ -979,10 +1015,20 @@ mod tests {
                 services: svcs,
                 health: &h,
                 billing,
+                truncated,
             },
             &Limits::default(),
             st,
         )
+    }
+    fn run(
+        now: i64,
+        svcs: &[Svc],
+        health: &[(&str, bool)],
+        billing: BillingRead,
+        st: State,
+    ) -> (State, Vec<Action>) {
+        run_t(now, svcs, health, billing, false, st)
     }
     fn names(a: &[Action]) -> Vec<String> {
         a.iter()
@@ -1426,6 +1472,7 @@ mod tests {
                 services: &s,
                 health: &h,
                 billing: CLEAR_BILLING,
+                truncated: false,
             },
             &lim,
             State::default(),
@@ -1442,6 +1489,7 @@ mod tests {
                 services: &s,
                 health: &h,
                 billing: CLEAR_BILLING,
+                truncated: false,
             },
             &lim,
             st,
@@ -1496,9 +1544,8 @@ mod tests {
         )
         .unwrap();
         let view = collect(&data, &watch);
-        assert!(!view.truncated);
-        let (svcs, missing) = (view.services, view.missing);
-        let got: Vec<(&str, bool, bool, Phase)> = svcs
+        let got: Vec<(&str, bool, bool, Phase)> = view
+            .services
             .iter()
             .map(|s| (s.name.as_str(), s.image, s.cron, phase(s)))
             .collect();
@@ -1510,10 +1557,117 @@ mod tests {
                 ("lab", false, false, Phase::Up)
             ]
         );
-        assert_eq!(svcs[0].key, "e1/s1");
-        assert_eq!(svcs[0].place, "campaign-hub / production");
-        assert_eq!(svcs[0].health_url.as_deref(), Some("https://x/health"));
-        assert_eq!(missing, ["e404"]);
+        assert_eq!(view.services[0].key, "e1/s1");
+        assert_eq!(view.services[0].place, "campaign-hub / production");
+        assert_eq!(
+            view.services[0].health_url.as_deref(),
+            Some("https://x/health")
+        );
+        assert_eq!(view.missing, ["e404"]);
+        assert!(!view.truncated, "no pageInfo in fixture → not truncated");
+    }
+
+    #[test]
+    fn truncated_view_takes_no_action_and_leaves_tries_empty() {
+        // A truncated view with a visible down app (database omitted):
+        // no actions, tries and health_fails stay empty.
+        let svcs = [down("app", false)];
+        let (st, a) = run_t(T0, &svcs, &[], CLEAR_BILLING, true, State::default());
+        assert!(a.is_empty());
+        assert!(st.tries.is_empty());
+        assert!(st.health_fails.is_empty());
+        assert_eq!(st.incomplete_views, 1);
+    }
+
+    #[test]
+    fn truncated_and_empty_views_leave_open_incident_open() {
+        // Open an incident first via a normal run.
+        let (open_st, _) = run(
+            T0,
+            &[down("app", false)],
+            &[],
+            CLEAR_BILLING,
+            State::default(),
+        );
+        assert!(open_st.incident.is_some());
+        let incident_outbox_len = open_st.outbox.len();
+
+        // A truncated view must not close the incident.
+        let (after_trunc, a) = run_t(
+            T0 + 60,
+            &[down("app", false)],
+            &[],
+            CLEAR_BILLING,
+            true,
+            open_st.clone(),
+        );
+        assert!(a.is_empty());
+        assert!(
+            after_trunc.incident.is_some(),
+            "truncated view must not close incident"
+        );
+        assert_eq!(after_trunc.outbox.len(), incident_outbox_len);
+
+        // An empty view must not close the incident either.
+        let (after_empty, a) = run_t(T0 + 60, &[], &[], CLEAR_BILLING, false, open_st.clone());
+        assert!(a.is_empty());
+        assert!(
+            after_empty.incident.is_some(),
+            "empty view must not close incident"
+        );
+        assert_eq!(after_empty.outbox.len(), incident_outbox_len);
+    }
+
+    #[test]
+    fn three_incomplete_views_post_one_alert_fourth_posts_none() {
+        let svcs = [down("app", false)];
+        let mut st = State::default();
+        // First two: no alert yet.
+        for tick in 1..=2_i64 {
+            let (n, a) = run_t(T0 + tick, &svcs, &[], CLEAR_BILLING, true, st);
+            st = n;
+            assert!(a.is_empty());
+            assert!(st.outbox.is_empty(), "no alert before threshold");
+        }
+        // Third: alert fires.
+        let (n, a) = run_t(T0 + 3, &svcs, &[], CLEAR_BILLING, true, st);
+        st = n;
+        assert!(a.is_empty());
+        assert_eq!(st.outbox.len(), 1);
+        assert!(st.outbox[0].text.contains("3 consecutive truncated"));
+        assert!(st.truncation_noted);
+        // Fourth: no second alert.
+        let n_outbox = st.outbox.len();
+        let (n, a) = run_t(T0 + 4, &svcs, &[], CLEAR_BILLING, true, st);
+        st = n;
+        assert!(a.is_empty());
+        assert_eq!(
+            st.outbox.len(),
+            n_outbox,
+            "fourth view posts no second alert"
+        );
+    }
+
+    #[test]
+    fn complete_view_resets_incomplete_counter_and_flag() {
+        let svcs = [down("app", false)];
+        let mut st = State::default();
+        for tick in 1..=3_i64 {
+            st = run_t(T0 + tick, &svcs, &[], CLEAR_BILLING, true, st).0;
+        }
+        assert_eq!(st.incomplete_views, 3);
+        assert!(st.truncation_noted);
+        // A complete non-empty view resets both.
+        let (st, _) = run_t(T0 + 4, &svcs, &[], CLEAR_BILLING, false, st);
+        assert_eq!(st.incomplete_views, 0);
+        assert!(!st.truncation_noted);
+    }
+
+    #[test]
+    fn complete_view_restores_database_first() {
+        let s = [down("Postgres", true), down("app", false)];
+        let (_, a) = run_t(T0, &s, &[], CLEAR_BILLING, false, State::default());
+        assert_eq!(names(&a), ["revive:Postgres:restore"]);
     }
 
     fn one_service_env(env_page_info: Value, si_page_info: Value) -> Value {
@@ -1944,12 +2098,8 @@ mod dry_run {
         .unwrap();
         let data = snap.get("data").unwrap_or(&snap);
         let watch = parse_watch(&std::env::var("WATCH").unwrap()).unwrap();
-        let View {
-            services: svcs,
-            missing,
-            truncated,
-        } = collect(data, &watch);
-        for s in &svcs {
+        let view = collect(data, &watch);
+        for s in &view.services {
             println!(
                 "{:?}\t{}\t{}{}",
                 phase(s),
@@ -1958,15 +2108,16 @@ mod dry_run {
                 if s.image { " (database)" } else { "" }
             );
         }
-        println!("missing environments: {missing:?}");
-        println!("truncated: {truncated}");
+        println!("missing environments: {:?}", view.missing);
+        println!("truncated: {}", view.truncated);
         let h = BTreeMap::new();
         let (_, actions) = decide(
             &Inputs {
                 now: 0,
-                services: &svcs,
+                services: &view.services,
                 health: &h,
                 billing: CLEAR_BILLING,
+                truncated: view.truncated,
             },
             &Limits::default(),
             State::default(),
