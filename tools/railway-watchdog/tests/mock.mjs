@@ -63,11 +63,12 @@ function projects() {
           activeDeployments: s.active.map(([id, status]) => ({ id, status })),
         },
       }));
-    (byProject[e.project] ||= []).push({ node: { id: envId, name: e.name, serviceInstances: { edges: sis } } });
+    (byProject[e.project] ||= []).push({ node: { id: envId, name: e.name, serviceInstances: { edges: sis, pageInfo: { hasNextPage: false } } } });
   }
   return {
     projects: {
-      edges: Object.entries(byProject).map(([name, envs]) => ({ node: { name, environments: { edges: envs } } })),
+      pageInfo: { hasNextPage: false, endCursor: null },
+      edges: Object.entries(byProject).map(([name, envs]) => ({ node: { name, environments: { edges: envs, pageInfo: { hasNextPage: false } } } })),
     },
   };
 }
