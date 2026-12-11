@@ -7,8 +7,13 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
     proxy: {
-      // Forward the browser Host and Origin together for Flask's origin check.
-      '^/api/sound-assignments(?:/|\\?|$)': 'http://127.0.0.1:5055',
+      // Keep changeOrigin off. Vite's string shorthand turns it on and rewrites
+      // Host to 127.0.0.1:5055, so Flask's Origin == http(s)://Host check fails.
+      // Origin is forwarded as the browser sent it.
+      '^/api/sound-assignments(?:/|\\?|$)': {
+        target: 'http://127.0.0.1:5055',
+        changeOrigin: false,
+      },
     },
   },
   resolve: {
