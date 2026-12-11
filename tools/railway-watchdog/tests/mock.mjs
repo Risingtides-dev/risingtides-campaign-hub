@@ -13,6 +13,8 @@ const world = {
   health: {},
   failRailway: false, // true: the Railway inventory (projects) query returns HTTP 503
   inventoryDelayMs: 0,
+  paginate: false,
+  failContinuation: false,
   truncatedEnvs: [], // env ids whose serviceInstances connection reports hasNextPage: true
   // env id -> project/env names and services
   envs: {
@@ -39,7 +41,7 @@ const world = {
     pg3: { env: "e3", name: "Postgres3", image: true, cron: false, latest: "SUCCESS", active: [["pg3-live", "SUCCESS"]], deployments: [["pg3-old", "REMOVED", "2026-10-06T12:00:00Z"]] },
   },
 };
-const log = { calls: [], issues: [], comments: [], authFails: 0, inventoryReads: 0 };
+const log = { calls: [], issues: [], comments: [], authFails: 0, inventoryReads: 0, healthReads: 0, historyReads: 0, cursors: [] };
 let nextIssue = 1;
 
 const body = (req) =>
@@ -105,6 +107,7 @@ function graphql(q) {
     return { data: { deploymentRestart: true } };
   }
   if (q.includes("deployments(")) {
+    log.historyReads++;
     const s = world.services[arg("serviceId")];
     const edges = (s?.deployments || []).slice().reverse().map(([id, status, createdAt]) => ({
       node: { id, status, ...(q.includes("createdAt") ? { createdAt } : {}) },
@@ -117,7 +120,24 @@ function graphql(q) {
     const b = world.billing;
     return { data: { workspace: { customer: { currentUsage: b.usage, usageLimit: { softLimit: b.hard, hardLimit: b.hard, isOverLimit: b.over } } } } };
   }
-  if (q.includes("projects(")) return { data: projects() };
+  if (q.includes("projects(")) {
+    const data = projects();
+    const match = q.match(/after: ("(?:[^"\\]|\\.)*")/);
+    const cursor = match ? JSON.parse(match[1]) : null;
+    log.cursors.push(cursor);
+    if (world.paginate) {
+      const next = 'page "two"\\cursor\n☃';
+      if (cursor !== null) {
+        if (cursor !== next) return { errors: [{ message: "mock: cursor mismatch" }] };
+        if (world.failContinuation) return { errors: [{ message: "mock: continuation unavailable" }] };
+        data.projects.edges = data.projects.edges.slice(2);
+      } else {
+        data.projects.edges = data.projects.edges.slice(0, 2);
+        data.projects.pageInfo = { hasNextPage: true, endCursor: next };
+      }
+    }
+    return { data };
+  }
   return { errors: [{ message: "mock: unknown query" }] };
 }
 
@@ -137,6 +157,7 @@ http
     }
     if (p === "/__log") return send(res, 200, log);
     if (p.startsWith("/health/")) {
+      log.healthReads++;
       const code = world.health[p.slice(8)] ?? 200;
       return send(res, code, { ok: code === 200 });
     }

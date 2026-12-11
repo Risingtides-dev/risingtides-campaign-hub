@@ -15,7 +15,7 @@ anything inside Railway is stopped along with everything else.
 1. Asks Railway for the state of every service in the watched environments. The project
    listing is paginated: the watchdog fetches up to **8 pages of 25 projects** per tick.
    If the 8-page budget is exhausted while Railway reports more pages remain, or if a
-   continuation cursor is missing, the view is **truncated** — see below.
+   continuation cursor is missing, blank or repeated, the view is **truncated** — see below.
 2. Checks the health URLs it was given (Campaign Hub: `/health`).
 3. If something is down:
    - **Spending cap first.** Recovery requires Railway to explicitly report no cap or a cap
@@ -102,8 +102,10 @@ Or add the service to `skip` in `WATCH` for good.
 
 A view is truncated when the watchdog cannot see the full service inventory: either the
 8-page project-listing budget was exhausted (more pages remain), a continuation cursor
-returned by Railway is missing, or any nested `environments` or `serviceInstances` list
-signals a next page. A truncated view is also treated as incomplete — see below.
+is missing, blank or repeated, an advertised continuation request fails, or any project's
+`environments` or watched environment's `serviceInstances` list signals a next page.
+Malformed connections or missing identity fields also truncate the whole tick. A truncated
+view is also treated as incomplete — see below.
 
 An empty view (Railway returned no services for the watched environments, though those
 environments are listed) is likewise treated as incomplete: the watchdog cannot tell
@@ -118,9 +120,8 @@ On an incomplete tick the watchdog:
 A complete view (all pages fetched, no nested truncation, at least one service returned
 for each watched environment that Railway lists) resets the counter and re-enables recovery.
 
-A watched environment that Railway simply does not list (a deleted environment id, or one
-in a project that falls past the 8-page budget) is **missing**, not truncated — the
-watchdog keeps incidents open and blocks recovery in that environment, but lets database-first
+A watched environment that Railway simply does not list in an otherwise complete inventory
+(for example, a deleted environment id) is **missing**, not truncated — the watchdog keeps incidents open and blocks recovery in that environment, but lets database-first
 recovery continue in other, fully visible environments.
 
 ## When Railway cannot be read
@@ -138,15 +139,23 @@ deliver queued alerts.
 ## Truncated inventory guard
 
 Railway's GraphQL API paginates the projects, environments, and serviceInstances connections, and
-the inventory query asks for `pageInfo { hasNextPage }` on all three. The view counts as complete
-only when each connection (projects, every project's environments, every watched environment's
-service instances) reports `hasNextPage: false`. `hasNextPage: true`, or an absent `pageInfo`, makes
-the whole view truncated, and the watchdog takes **zero actions** that tick:
+the inventory query asks for `pageInfo { hasNextPage }` on all three plus the project's
+`endCursor`. Projects are fetched up to eight pages of 25, with cursors encoded as JSON string
+literals. Each fetched connection is validated before its edges are merged. Every connection
+must have an edge array of object nodes and boolean `hasNextPage`; project/environment names,
+environment IDs and watched service IDs/names must be nonblank strings. Every project's
+environments and every watched environment's service instances must report `hasNextPage: false`.
+Malformed or unreadable connections, nested next pages, missing/blank/repeated continuation
+cursors or an exhausted page budget truncate the whole view. The watchdog takes **zero actions**
+that tick:
 
 - No redeployments, fresh builds, restarts, health checks or billing reads.
 - No incident is closed (an incomplete inventory cannot prove recovery).
 - Try counts, health streaks, billing-failure counters and the read-failure streak are left exactly
-  as they were. An open incident stays open.
+  as they were. An open incident stays open. A failed advertised continuation additionally counts
+  exactly one read failure, preserving partial inventory only as truncated evidence. An initial
+  request failure retains the read-failure-only path. Paused incomplete reads preserve all counters
+  and cannot close incidents.
 
 After **three consecutive truncated ticks**, one alert is queued on the open incident (or a new
 incident is opened) saying the inventory could not be fully read. Further truncated ticks queue no

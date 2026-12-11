@@ -157,14 +157,23 @@ fn edges<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a Value> {
         .filter_map(|e| e.get("node"))
 }
 
-/// Did Railway say a connection is complete? True only for an explicit
-/// `<list_key>.pageInfo.hasNextPage: false`; `true` or an absent field means the list may be cut short.
+/// A connection must contain an edge array of object nodes and readable pagination metadata.
+pub fn connection_valid(node: &Value, list_key: &str) -> bool {
+    let c = &node[list_key];
+    c["pageInfo"]["hasNextPage"].is_boolean()
+        && c["edges"]
+            .as_array()
+            .is_some_and(|edges| edges.iter().all(|edge| edge["node"].is_object()))
+}
+
+/// Complete only when a structurally valid connection explicitly reports no next page.
 pub fn page_complete(node: &Value, list_key: &str) -> bool {
-    node.get(list_key)
-        .and_then(|x| x.get("pageInfo"))
-        .and_then(|x| x.get("hasNextPage"))
-        .and_then(Value::as_bool)
-        == Some(false)
+    connection_valid(node, list_key)
+        && node[list_key]["pageInfo"]["hasNextPage"].as_bool() == Some(false)
+}
+
+fn identity(v: &Value, key: &str) -> Option<String> {
+    s(v, key).filter(|s| !s.trim().is_empty())
 }
 
 /// What one read of the Railway inventory shows.
@@ -187,12 +196,18 @@ pub fn collect(data: &Value, watch: &[WatchEnv]) -> View {
     let mut truncated = !page_complete(data, "projects");
     let mut by_env: BTreeMap<String, Vec<Svc>> = BTreeMap::new();
     for p in edges(data, "projects") {
-        let project = s(p, "name").unwrap_or_default();
+        let project = identity(p, "name").unwrap_or_else(|| {
+            truncated = true;
+            String::new()
+        });
         if !page_complete(p, "environments") {
             truncated = true;
         }
         for e in edges(p, "environments") {
-            let Some(env_id) = s(e, "id") else { continue };
+            let (Some(env_id), Some(env_name)) = (identity(e, "id"), identity(e, "name")) else {
+                truncated = true;
+                continue;
+            };
             let Some(w) = watch.iter().find(|w| w.env == env_id) else {
                 continue;
             };
@@ -200,10 +215,12 @@ pub fn collect(data: &Value, watch: &[WatchEnv]) -> View {
             if !page_complete(e, "serviceInstances") {
                 truncated = true;
             }
-            let place = format!("{project} / {}", s(e, "name").unwrap_or_default());
+            let place = format!("{project} / {env_name}");
             for si in edges(e, "serviceInstances") {
-                let (Some(service_id), Some(name)) = (s(si, "serviceId"), s(si, "serviceName"))
+                let (Some(service_id), Some(name)) =
+                    (identity(si, "serviceId"), identity(si, "serviceName"))
                 else {
+                    truncated = true;
                     continue;
                 };
                 if w.skip.iter().any(|n| n == &name) {
