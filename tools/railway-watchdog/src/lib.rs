@@ -359,27 +359,30 @@ mod worker_glue {
         }
 
         let mut health = BTreeMap::new();
-        for s in services
-            .iter()
-            .filter(|s| core::phase(s) == core::Phase::Up)
-        {
-            if let Some(url) = &s.health_url {
-                let ok = matches!(
-                    http(Method::Get, url, &[("User-Agent", UA)], None).await,
-                    Some((200..=299, _))
-                );
-                if !ok {
-                    console_warn!("watchdog: health check failed for {} ({})", s.name, s.place);
+        if !truncated && !services.is_empty() {
+            for s in services
+                .iter()
+                .filter(|s| core::phase(s) == core::Phase::Up)
+            {
+                if let Some(url) = &s.health_url {
+                    let ok = matches!(
+                        http(Method::Get, url, &[("User-Agent", UA)], None).await,
+                        Some((200..=299, _))
+                    );
+                    if !ok {
+                        console_warn!("watchdog: health check failed for {} ({})", s.name, s.place);
+                    }
+                    health.insert(s.key.clone(), ok);
                 }
-                health.insert(s.key.clone(), ok);
             }
         }
 
-        let billing = if core::needs_attention(&services, &health) {
-            rw.billing(&ws).await
-        } else {
-            BillingRead::Skipped
-        };
+        let billing =
+            if !truncated && !services.is_empty() && core::needs_attention(&services, &health) {
+                rw.billing(&ws).await
+            } else {
+                BillingRead::Skipped
+            };
         let limits = core::parse_limits(|k| var(env, k));
         core::decide(
             &Inputs {
