@@ -98,9 +98,9 @@ go out. Checks resume on their own once the key reads as missing or blank.
 
 Or add the service to `skip` in `WATCH` for good.
 
-## Truncated views
+## Truncated views and incomplete inventories
 
-A view is truncated when the watchdog cannot see the full service inventory: either the
+A view is **truncated** when the watchdog cannot see the full service inventory: either the
 8-page project-listing budget was exhausted (more pages remain), a continuation cursor
 is missing, blank or repeated, an advertised continuation request fails, or any project's
 `environments` or watched environment's `serviceInstances` list signals a next page.

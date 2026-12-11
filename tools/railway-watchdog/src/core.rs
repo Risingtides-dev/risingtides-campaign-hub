@@ -2472,6 +2472,119 @@ mod tests {
         assert_eq!(st.incomplete_views, 0);
         assert!(!st.truncation_noted);
     }
+
+    fn run_me(
+        now: i64,
+        svcs: &[Svc],
+        health: &[(&str, bool)],
+        billing: BillingRead,
+        st: State,
+    ) -> (State, Vec<Action>) {
+        let h: BTreeMap<String, bool> = health
+            .iter()
+            .map(|(k, v)| (format!("env1/{k}"), *v))
+            .collect();
+        decide(
+            &Inputs {
+                now,
+                services: svcs,
+                health: &h,
+                billing,
+                truncated: false,
+                missing_env: true,
+            },
+            &Limits::default(),
+            st,
+        )
+    }
+
+    #[test]
+    fn mixed_incomplete_sequence_fires_one_alert() {
+        let svcs = [down("app", false)];
+        let mut st = State::default();
+        // empty view
+        (st, _) = run_t(T0, &[], &[], CLEAR_BILLING, false, st);
+        // truncated view
+        (st, _) = run_t(T0 + 60, &svcs, &[], CLEAR_BILLING, true, st);
+        assert_eq!(st.incomplete_views, 2, "both count toward the same streak");
+        assert!(st.outbox.is_empty(), "no alert before the threshold");
+        // missing-env view: third incomplete — alert fires
+        (st, _) = run_me(T0 + 120, &svcs, &[], CLEAR_BILLING, st);
+        assert_eq!(st.incomplete_views, 3);
+        assert!(st.truncation_noted);
+        assert!(
+            st.outbox.iter().any(|m| m
+                .text
+                .contains("3 consecutive incomplete service inventories")),
+            "alert describes the unified streak"
+        );
+        // Fourth incomplete: no second alert.
+        let n = st.outbox.len();
+        (st, _) = run_t(T0 + 180, &svcs, &[], CLEAR_BILLING, true, st);
+        assert_eq!(st.outbox.len(), n, "no second alert");
+    }
+
+    #[test]
+    fn missing_env_keeps_incident_open() {
+        let svcs = [up("app", false)];
+        // Open an incident via a down-service run, then flip to up with missing_env.
+        let (st, _) = run(
+            T0,
+            &[down("app", false)],
+            &[],
+            CLEAR_BILLING,
+            State::default(),
+        );
+        assert!(st.incident.is_some(), "incident opened");
+        let inc_outbox_len = st.outbox.len();
+        // Now all visible services are up but an environment is missing.
+        let (st, a) = run_me(T0 + 60, &svcs, &[], BillingRead::Skipped, st);
+        assert!(a.is_empty());
+        assert!(
+            st.incident.is_some(),
+            "incident must stay open when missing_env"
+        );
+        assert_eq!(st.outbox.len(), inc_outbox_len, "no new message");
+    }
+
+    #[test]
+    fn missing_env_allows_recovery_for_visible_services() {
+        let svcs = [down("app", false)];
+        let (_, a) = run_me(T0, &svcs, &[], CLEAR_BILLING, State::default());
+        assert_eq!(names(&a), ["revive:app:restore"], "recovery still fires");
+    }
+
+    #[test]
+    fn truncated_decide_does_not_reset_read_fail_streak() {
+        let st = State {
+            read_fail_streak: 4,
+            ..State::default()
+        };
+        let svcs = [up("app", false)];
+        let (st, _) = run_t(T0, &svcs, &[], CLEAR_BILLING, true, st);
+        assert_eq!(
+            st.read_fail_streak, 4,
+            "truncated view must not reset streak"
+        );
+    }
+
+    #[test]
+    fn missing_env_resets_read_fail_streak() {
+        let st = State {
+            read_fail_streak: 4,
+            ..State::default()
+        };
+        let svcs = [up("app", false)];
+        let (st, _) = run_me(T0, &svcs, &[], BillingRead::Skipped, st);
+        assert_eq!(st.read_fail_streak, 0, "non-truncated view resets streak");
+    }
+
+    #[test]
+    fn missing_env_database_first_ordering() {
+        let svcs = [down("Postgres", true), down("app", false)];
+        let (_, a) = run_me(T0, &svcs, &[], CLEAR_BILLING, State::default());
+        assert_eq!(names(&a), ["revive:Postgres:restore"], "db before app");
+    }
 }
 
 /// Dry run against a real Railway answer, read-only. Save the Worker's `projects` query result
