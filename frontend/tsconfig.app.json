@@ -33,6 +33,7 @@
   "include": ["src"],
   "exclude": [
     "src/pages/CampaignOutreach.tsx",
-    "src/pages/NetworkCreators.tsx"
+    "src/pages/NetworkCreators.tsx",
+    "src/lib/soundAssignmentsDevProxy.test.ts"
   ]
 }
