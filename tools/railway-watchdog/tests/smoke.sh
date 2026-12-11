@@ -6,7 +6,8 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 MOCK_PORT=${MOCK_PORT:-18797}; DEV_PORT=${DEV_PORT:-18798}
 W="http://127.0.0.1:$DEV_PORT"; M="http://127.0.0.1:$MOCK_PORT"
-TMP=$(mktemp -d); DEV_PID=; MOCK_PID=
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/railway-watchdog.XXXXXX") || exit 1
+DEV_PID=; MOCK_PID=
 trap 'kill $MOCK_PID $DEV_PID 2>/dev/null; wait 2>/dev/null; rm -rf "$TMP"' EXIT
 cat > "$TMP/secrets.env" <<S
 RAILWAY_TOKEN=fake-railway-token
@@ -160,10 +161,31 @@ expect "six failures counted"              "$(kv_state | jq '.read_fail_streak')
 expect "incident stays open on failure"    "$(L | jq -r '.issues[-1].state')" open
 expect "no Railway mutations on read failure" "$(calls_since "$n")" '[]'
 
+echo "== advertised continuation fails: partial evidence cannot authorize recovery or close"
+set_ '{"failRailway":false,"paginate":true,"failContinuation":true}'
+before=$(kv_state | jq -cS 'del(.read_fail_streak,.truncated_streak)')
+reads=$(L | jq -c '[.healthReads,.billingReads,.historyReads]')
+tick
+expect "continuation failure counted once" "$(kv_state | jq '.read_fail_streak')" 7
+expect "failed continuation is truncated" "$(kv_state | jq '.truncated_streak')" 1
+expect "saved recovery state preserved" "$(kv_state | jq -cS 'del(.read_fail_streak,.truncated_streak)')" "$before"
+expect "no health, billing or deployment-history reads" "$(L | jq -c '[.healthReads,.billingReads,.historyReads]')" "$reads"
+expect "no recovery on failed continuation" "$(calls_since "$n")" '[]'
+expect "failed continuation keeps incident open" "$(L | jq -r '.issues[-1].state')" open
+wrangler kv key put paused 1 --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
+saved=$(kv_state | jq -cS .); tick
+expect "paused failed continuation preserves all state" "$(kv_state | jq -cS .)" "$saved"
+expect "paused continuation skips all other reads" "$(L | jq -c '[.healthReads,.billingReads,.historyReads]')" "$reads"
+expect "paused continuation keeps incident open" "$(L | jq -r '.issues[-1].state')" open
+wrangler kv key delete paused --binding WATCHDOG --local --persist-to "$TMP/state" > /dev/null 2>&1
+set_ '{"failContinuation":false}'
 echo "== Railway readable again: normal evaluation resumes"
 set_ '{"failRailway":false}'
 tick
 expect "no actions on a healthy world"      "$(calls_since "$n")" '[]'
+expect "two pages fetched with encoded cursor" "$(L | jq -c '[.cursors[-2] == null, .cursors[-1] == "page \"two\"\\cursor\n☃"]')" '[true,true]'
+expect "complete continuation resets truncation" "$(kv_state | jq '.truncated_streak')" 0
+set_ '{"paginate":false}'
 expect "streak reset"                       "$(kv_state | jq '.read_fail_streak')" 0
 expect "incident closed after a good read"  "$(L | jq -r '.issues[-1].state')" closed
 L | jq -r '.comments[-1].body' | grep -q '^Everything is running again' && ok "resolved after a good read" || bad "resolved after a good read"

@@ -10,9 +10,97 @@
 
 pub mod core;
 
+// Shared by the Worker and host tests so pagination safety is tested without a runtime.
+#[cfg(any(target_arch = "wasm32", test))]
+mod inventory {
+    use crate::core::{self, WatchEnv};
+    use serde_json::{json, Value};
+    use std::collections::BTreeSet;
+
+    pub(super) const MAX_PROJECT_PAGES: usize = 8;
+
+    #[derive(Default)]
+    pub(super) struct Pages {
+        edges: Vec<Value>,
+        pub cursor: Option<String>,
+        seen: BTreeSet<String>,
+        count: usize,
+        pub truncated: bool,
+    }
+
+    impl Pages {
+        // Validate the fetched connection before merging: a synthetic final page must not
+        // hide malformed edges or metadata from an earlier response.
+        pub fn add(&mut self, data: Value, watch: &[WatchEnv]) -> bool {
+            self.count += 1;
+            let valid = core::connection_valid(&data, "projects");
+            let has_next = data["projects"]["pageInfo"]["hasNextPage"].as_bool();
+            let cursor = data["projects"]["pageInfo"]["endCursor"]
+                .as_str()
+                .map(str::to_owned);
+            let mut page = data;
+            if valid {
+                page["projects"]["pageInfo"]["hasNextPage"] = json!(false);
+            }
+            self.truncated |= !valid || core::collect(&page, watch).truncated;
+            if let Some(edges) = page["projects"]["edges"].as_array() {
+                self.edges.extend(edges.iter().cloned());
+            }
+            match has_next {
+                Some(false) => false,
+                Some(true) if !self.truncated && self.count < MAX_PROJECT_PAGES => {
+                    if let Some(c) = cursor.filter(|c| !c.trim().is_empty()) {
+                        if self.seen.insert(c.clone()) {
+                            self.cursor = Some(c);
+                            return true;
+                        }
+                    }
+                    self.truncated = true;
+                    false
+                }
+                _ => {
+                    self.truncated = true;
+                    false
+                }
+            }
+        }
+
+        pub fn view(&self, watch: &[WatchEnv]) -> core::View {
+            core::collect(
+                &json!({"projects": {
+                    "pageInfo": {"hasNextPage": self.truncated}, "edges": self.edges
+                }}),
+                watch,
+            )
+        }
+    }
+
+    pub(super) fn services_query(ws: &str, after: Option<&str>) -> String {
+        let after_arg = after
+            .map(|c| {
+                format!(
+                    ", after: {}",
+                    serde_json::to_string(c).expect("string encoding")
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            r#"{{ projects(workspaceId: "{ws}", first: 25{after_arg}) {{
+                pageInfo {{ endCursor hasNextPage }}
+                edges {{ node {{ name
+                environments {{ pageInfo {{ hasNextPage }} edges {{ node {{ id name
+                serviceInstances {{ pageInfo {{ hasNextPage }} edges {{ node {{
+                    serviceId serviceName cronSchedule source {{ image }}
+                    latestDeployment {{ status }} activeDeployments {{ id status }}
+                }} }} }} }} }} }} }} }} }} }}"#
+        )
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod worker_glue {
     use crate::core::{self, Action, BillingRead, Inputs, Lease, Msg, MsgKind, State};
+    use crate::inventory::{services_query, Pages, MAX_PROJECT_PAGES};
     use futures_util::future::{select, Either};
     use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
@@ -24,8 +112,6 @@ mod worker_glue {
     const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
     const WORK_CUTOFF_MS: u64 = 40_000;
     const UA: &str = "railway-watchdog/0.1";
-    /// Maximum project pages to fetch per tick (25 items each = up to 200 projects).
-    const MAX_PROJECT_PAGES: usize = 8;
 
     fn now_s() -> i64 {
         (Date::now().as_millis() / 1000) as i64
@@ -225,60 +311,37 @@ mod worker_glue {
                 return (unread(st), vec![]);
             }
         };
-        // Paginate the project listing.  Collect all project edges then hand the merged
-        // document to `collect`, which also checks nested pageInfo for further truncation.
-        let mut all_edges: Vec<Value> = Vec::new();
-        let mut page_truncated = false;
-        let mut cursor: Option<String> = None;
+        let mut pages = Pages::default();
+        let mut continuation_failed = false;
         for page in 0..MAX_PROJECT_PAGES {
-            let q = services_query(&ws, cursor.as_deref());
+            let q = services_query(&ws, pages.cursor.as_deref());
             let data = match rw.query(&q).await {
                 Ok(d) => d,
                 Err(e) => {
                     console_warn!("watchdog: could not read Railway (page {page}): {e}");
-                    return (unread(st), vec![]);
+                    if page == 0 {
+                        return (unread(st), vec![]);
+                    }
+                    pages.truncated = true;
+                    continuation_failed = true;
+                    break;
                 }
             };
-            if let Some(edges) = data["projects"]["edges"].as_array() {
-                all_edges.extend(edges.clone());
-            }
-            // An absent `hasNextPage` means the list may be cut short.
-            let Some(has_next) = data["projects"]["pageInfo"]["hasNextPage"].as_bool() else {
-                page_truncated = true;
+            if !pages.add(data, &watch) {
                 break;
-            };
-            if !has_next {
-                break;
-            }
-            cursor = data["projects"]["pageInfo"]["endCursor"]
-                .as_str()
-                .map(str::to_string);
-            if cursor.is_none() {
-                page_truncated = true;
-                break;
-            }
-            if page + 1 == MAX_PROJECT_PAGES {
-                // Budget exhausted with more pages remaining.
-                page_truncated = true;
             }
         }
-
-        // The paging loop above owns project-level truncation; nested pages are checked by `collect`.
-        let merged = json!({
-            "projects": { "pageInfo": { "hasNextPage": page_truncated }, "edges": all_edges }
-        });
         let core::View {
             services,
             missing,
-            truncated: nested_truncated,
-        } = core::collect(&merged, &watch);
-        let truncated = page_truncated || nested_truncated;
+            truncated,
+        } = pages.view(&watch);
 
         if !missing.is_empty() {
             console_error!("watchdog: Railway does not list watched environment(s) {missing:?}");
         }
         if truncated {
-            console_warn!("watchdog: Railway inventory has more pages than were read (page_truncated={page_truncated} nested={nested_truncated}); deferring all actions");
+            console_warn!("watchdog: Railway inventory is incomplete; deferring all actions");
         }
 
         if paused {
@@ -291,6 +354,7 @@ mod worker_glue {
         if truncated {
             // A partial inventory cannot show what is down or that anything recovered: no health
             // checks, billing reads or actions; the incident stays as it is.
+            let st = if continuation_failed { unread(st) } else { st };
             return (core::truncated_tick(now_s(), st), vec![]);
         }
 
@@ -377,22 +441,6 @@ mod worker_glue {
             Ok(v) => format!("ok {v}"),
             Err(e) => format!("FAILED {e}"),
         }
-    }
-
-    fn services_query(ws: &str, after: Option<&str>) -> String {
-        let after_arg = after
-            .map(|c| format!(r#", after: "{c}""#))
-            .unwrap_or_default();
-        format!(
-            r#"{{ projects(workspaceId: "{ws}", first: 25{after_arg}) {{
-                pageInfo {{ endCursor hasNextPage }}
-                edges {{ node {{ name
-                environments {{ pageInfo {{ hasNextPage }} edges {{ node {{ id name
-                serviceInstances {{ pageInfo {{ hasNextPage }} edges {{ node {{
-                    serviceId serviceName cronSchedule source {{ image }}
-                    latestDeployment {{ status }} activeDeployments {{ id status }}
-                }} }} }} }} }} }} }} }} }} }}"#
-        )
     }
 
     // ---------- Railway GraphQL ----------
@@ -674,5 +722,204 @@ mod worker_glue {
             break;
         }
         st
+    }
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::{core::*, inventory::*};
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+
+    fn page(more: bool, cursor: Value, env: &str, image: bool) -> Value {
+        json!({"projects": {"pageInfo": {"hasNextPage": more, "endCursor": cursor}, "edges": [
+            {"node": {"name": "project", "environments": {
+                "pageInfo": {"hasNextPage": false}, "edges": [
+                    {"node": {"id": env, "name": "production", "serviceInstances": {
+                        "pageInfo": {"hasNextPage": false}, "edges": [
+                            {"node": {"serviceId": if image {"pg"} else {"app"},
+                                "serviceName": if image {"Postgres"} else {"app"},
+                                "source": {"image": if image {json!("postgres")} else {Value::Null}},
+                                "activeDeployments": [], "latestDeployment": null}}
+                        ]}
+                    }}
+                ]}
+            }}
+        ]}})
+    }
+
+    fn watch() -> Vec<WatchEnv> {
+        parse_watch(r#"[{"env":"e1"}]"#).unwrap()
+    }
+
+    #[test]
+    fn multiple_project_pages_recover_database_first_after_app_only_cutoff() {
+        let watch = watch();
+        let mut pages = Pages::default();
+        assert!(pages.add(page(true, json!("next"), "e1", false), &watch));
+        // Simulate a failed continuation, as check does, with saved recovery evidence.
+        pages.truncated = true;
+        let mut saved = State {
+            read_fail_streak: 1,
+            billing_failures: 2,
+            ..State::default()
+        };
+        saved.tries.insert("e1/old".into(), vec![100]);
+        saved.restored.insert("e1/old".into());
+        saved.health_fails.insert("e1/app".into(), 2);
+        saved.incident = Some(Incident {
+            opened_at: 90,
+            ..Incident::default()
+        });
+        let partial = pages.view(&watch);
+        assert!(partial.truncated);
+        assert_eq!(partial.services.len(), 1);
+        assert_eq!(
+            paused_tick(101, &partial.services, partial.truncated, saved.clone()),
+            saved
+        );
+        let mut healthy_partial = partial.services.clone();
+        healthy_partial[0].latest = Some("SUCCESS".into());
+        healthy_partial[0].active = vec![("app-live".into(), "SUCCESS".into())];
+        assert_eq!(
+            paused_tick(101, &healthy_partial, true, saved.clone()),
+            saved
+        );
+        let after = truncated_tick(101, record_read_failure(101, saved.clone()));
+        let mut expected = saved.clone();
+        expected.read_fail_streak += 1;
+        expected.truncated_streak += 1;
+        assert_eq!(after, expected);
+        // A new tick fetches both pages; app is still listed first, but only Postgres revives.
+        let mut complete = Pages::default();
+        assert!(complete.add(page(true, json!("next"), "e2", false), &watch));
+        let mut full = page(false, Value::Null, "e1", false);
+        let db_page = page(false, Value::Null, "e1", true);
+        let instances = "/projects/edges/0/node/environments/edges/0/node/serviceInstances/edges";
+        full.pointer_mut(instances)
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(db_page.pointer(instances).unwrap()[0].clone());
+        assert!(!complete.add(full, &watch));
+        let view = complete.view(&watch);
+        assert!(!view.truncated);
+        assert_eq!(view.services[0].name, "app");
+        let (st, actions) = decide(
+            &Inputs {
+                now: 102,
+                services: &view.services,
+                health: &BTreeMap::new(),
+                billing: BillingRead::Known(Billing {
+                    over_limit: false,
+                    usage: Some(0.0),
+                    hard_limit: Some(100.0),
+                }),
+                truncated: false,
+            },
+            &Limits::default(),
+            after,
+        );
+        assert_eq!(st.read_fail_streak, 0);
+        assert_eq!(st.truncated_streak, 0);
+        assert!(matches!(&actions[..], [Action::Revive { name, .. }] if name == "Postgres"));
+    }
+
+    #[test]
+    fn every_connection_and_identity_is_validated_before_merging() {
+        let clean = page(false, Value::Null, "e1", false);
+        let project = "/projects/edges/0/node";
+        let envs = format!("{project}/environments");
+        let env = format!("{envs}/edges/0/node");
+        let services = format!("{env}/serviceInstances");
+        let mut cases = Vec::new();
+        for connection in ["/projects", &envs, &services] {
+            for bad in [Value::Null, json!({}), json!("bad")] {
+                cases.push((connection.to_string(), bad));
+            }
+            for bad in [
+                Value::Null,
+                json!({}),
+                json!([{}]),
+                json!([{"node": null}]),
+                json!([{"node": 1}]),
+            ] {
+                cases.push((format!("{connection}/edges"), bad));
+            }
+            for bad in [Value::Null, json!({}), json!({"hasNextPage": "false"})] {
+                cases.push((format!("{connection}/pageInfo"), bad));
+            }
+        }
+        for connection in [&envs, &services] {
+            cases.push((format!("{connection}/pageInfo/hasNextPage"), json!(true)));
+        }
+        for field in [
+            format!("{project}/name"),
+            format!("{env}/id"),
+            format!("{env}/name"),
+            format!("{services}/edges/0/node/serviceId"),
+            format!("{services}/edges/0/node/serviceName"),
+        ] {
+            for bad in [Value::Null, json!(1), json!(""), json!("  ")] {
+                cases.push((field.clone(), bad));
+            }
+        }
+        for (path, bad) in cases {
+            let mut data = clean.clone();
+            *data.pointer_mut(&path).unwrap() = bad;
+            assert!(collect(&data, &watch()).truncated, "collect: {path}");
+            let mut pages = Pages::default();
+            assert!(!pages.add(data, &watch()), "continued: {path}");
+            assert!(pages.view(&watch()).truncated, "merge hid: {path}");
+            let mut later = Pages::default();
+            assert!(later.add(page(true, json!("next"), "e1", false), &watch()));
+            let mut data = page(false, Value::Null, "e1", false);
+            *data.pointer_mut(&path).unwrap() = Value::Null;
+            assert!(!later.add(data, &watch()));
+            let view = later.view(&watch());
+            assert!(view.truncated, "later malformed page: {path}");
+            assert!(!view.services.is_empty(), "lost partial evidence: {path}");
+        }
+        // Missing arrays/identity fields (as well as explicit nulls) fail closed.
+        let mut data = clean;
+        data["projects"]["edges"][0]["node"]["environments"]["edges"][0]["node"]
+            .as_object_mut()
+            .unwrap()
+            .remove("id");
+        assert!(collect(&data, &watch()).truncated);
+    }
+
+    #[test]
+    fn cursor_refusal_budget_and_json_encoding() {
+        for cursor in [Value::Null, json!(""), json!("  "), json!(42)] {
+            let mut pages = Pages::default();
+            assert!(!pages.add(page(true, cursor, "e1", false), &watch()));
+            assert!(pages.view(&watch()).truncated);
+        }
+        let mut pages = Pages::default();
+        assert!(pages.add(page(true, json!("a"), "e1", false), &watch()));
+        assert!(pages.add(page(true, json!("b"), "e1", false), &watch()));
+        assert!(!pages.add(page(true, json!("a"), "e1", false), &watch()));
+        assert!(pages.view(&watch()).truncated);
+        for more in [true, false] {
+            let mut pages = Pages::default();
+            for n in 1..MAX_PROJECT_PAGES {
+                assert!(pages.add(page(true, json!(n.to_string()), "e1", false), &watch()));
+            }
+            assert!(!pages.add(page(more, json!("last"), "e1", true), &watch()));
+            assert_eq!(pages.view(&watch()).truncated, more);
+        }
+        let cursor = "quote\" slash\\ newline\n unicode ☃";
+        let q = services_query("abc-123", Some(cursor));
+        let literal = q
+            .split("after: ")
+            .nth(1)
+            .unwrap()
+            .split(") {")
+            .next()
+            .unwrap();
+        assert_eq!(serde_json::from_str::<String>(literal).unwrap(), cursor);
+        assert!(q.contains("first: 25"));
+        assert!(!services_query("abc-123", None).contains("after:"));
     }
 }
