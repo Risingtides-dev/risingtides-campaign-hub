@@ -494,6 +494,18 @@ def test_no_contact_output_unchanged():
     assert "monitored" not in with_reply["html"] + with_reply["text"]
 
 
+def test_contact_replaces_reply_line_never_both_and_keeps_reply_to_header(db):
+    _add(db)
+    send = Recorder()
+    cfg = _cfg(reply_to="team@example.test", contact_email=_CONTACT, contact_name="Jake")
+    tce.run_tracker_email_pass(cfg=cfg, send=send)
+    msg = send.calls[0]
+    assert "Just reply to this email" not in msg["html"]
+    assert "Just reply to this email" not in msg["text"]
+    assert _CONTACT in msg["html"]
+    assert msg["reply_to"] == "team@example.test"
+
+
 def test_contact_name_and_address_are_escaped():
     msg = _build(_cfg(contact_email='a"b&c@example.test', contact_name="<Ja&ke> {x}"))
     assert "Email &lt;Ja&amp;ke&gt; {x} at " in msg["html"]
