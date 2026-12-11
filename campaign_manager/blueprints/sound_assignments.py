@@ -278,8 +278,10 @@ def operator_session():
 
 @sound_assignments_bp.post("/logout")
 def operator_logout():
-    if not _same_origin():
-        return _operator_error("Same-origin request required.", 403)
+    supplied = request.headers.get("X-CSRF-Token", "")
+    if (not _live_session() or not _same_origin()
+            or not hmac.compare_digest(supplied.encode(), session[_CSRF_KEY].encode())):
+        return _operator_error("Same-origin request with a valid CSRF token is required.", 403)
     session.clear()
     return _no_store(jsonify(authenticated=False))
 

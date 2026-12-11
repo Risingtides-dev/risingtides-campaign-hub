@@ -83,7 +83,7 @@ WRITE_GATE_EXEMPT_ENDPOINTS = frozenset({
     "webhooks.notion_webhook",  # NOTION_WEBHOOK_SECRET
     "sound_assignments.operator_login",    # operator password and origin
     "sound_assignments.operator_session",  # signed operator session cookie
-    "sound_assignments.operator_logout",   # origin; only clears the caller's cookie
+    "sound_assignments.operator_logout",   # operator session, origin and CSRF
 })
 # Payout admin key and staff sign-in/sign-out.
 WRITE_GATE_EXEMPT_PREFIXES = ("payouts.admin_", "payout_batches.", "staff_auth.")
