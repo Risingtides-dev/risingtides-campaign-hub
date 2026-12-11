@@ -24,11 +24,11 @@ pub const MAX_OUTBOX: usize = 20;
 /// Page a person once Railway (or the watch configuration) has been unreadable this many
 /// ticks in a row.
 pub const READ_FAILURE_ALERT_AT: u32 = 5;
-/// Consecutive truncated inventory views before one alert is queued.
+/// Legacy threshold name; inventory alerts now share `TRUNCATION_ALERT_THRESHOLD`.
 pub const TRUNCATED_ALERT_AT: u32 = 3;
 /// Alert once after this many recovery ticks with unknown billing.
 const BILLING_FAILURE_ALERT_AT: u32 = 3;
-/// Alert once after this many consecutive empty or truncated views.
+/// Alert once after this many consecutive empty, missing-environment or truncated views.
 pub const TRUNCATION_ALERT_THRESHOLD: u32 = 3;
 /// Every alert issue carries this exact line, so later updates find the same issue.
 pub const ISSUE_KEY_LINE: &str = "key: RAILWAY-WATCHDOG";
@@ -449,7 +449,7 @@ pub struct State {
     /// Recovery ticks in a row on which Railway's spending cap could not be read.
     #[serde(default, alias = "billing_unknown_streak")]
     pub billing_failures: u32,
-    /// Consecutive ticks where the view was empty or truncated (pagination cut off).
+    /// Consecutive unpaused empty, missing-environment or truncated inventory ticks.
     #[serde(default)]
     pub incomplete_views: u32,
     /// True after we alerted about consecutive incomplete views, so we don't repeat.
@@ -507,12 +507,16 @@ impl State {
 
     /// Open the incident if needed (queuing an Open), else queue a Comment.
     fn report(&mut self, now: i64, text: String) {
+        self.report_with_title(now, open_title(now), text);
+    }
+
+    fn report_with_title(&mut self, now: i64, title: String, text: String) {
         if self.incident.is_none() {
             self.incident = Some(Incident {
                 opened_at: now,
                 ..Default::default()
             });
-            self.push(MsgKind::Open, open_title(now), text);
+            self.push(MsgKind::Open, title, text);
         } else {
             self.push(MsgKind::Comment, String::new(), text);
         }
@@ -561,16 +565,32 @@ pub fn record_read_failure(now: i64, mut st: State) -> State {
     st
 }
 
-/// Railway's inventory was only partly read this tick (a page was cut short or not reported),
-/// so a service missing from it proves nothing and neither does a service that looks up. Take no
-/// action and leave tries, health counters, billing counters, the read-failure streak and any
-/// open incident exactly as they were. Page once when the streak reaches `TRUNCATED_ALERT_AT`;
-/// the next `decide` (a complete view) resets it.
+/// Count one incomplete inventory tick through the shared alert gate. Missing environments
+/// still permit recovery in visible environments; empty/truncated views permit no recovery.
+fn incomplete_tick(now: i64, st: &mut State) {
+    st.incomplete_views = st.incomplete_views.saturating_add(1);
+    if st.incomplete_views >= TRUNCATION_ALERT_THRESHOLD && !st.truncation_noted {
+        st.report_with_title(
+            now,
+            "Railway watchdog: incomplete service inventory".into(),
+            format!(
+                "The watchdog has seen {} consecutive incomplete service inventories from Railway \
+                 (empty, missing watched environments, or truncated). Fleet recovery cannot be \
+                 confirmed. Empty or truncated views permit no recovery actions; fully listed \
+                 environments can still recover when others are missing. Check the watched \
+                 environment IDs and Railway's inventory listing.",
+                st.incomplete_views
+            ),
+        );
+        st.truncation_noted = true;
+    }
+}
+
+/// A partial inventory proves neither an outage nor recovery. Preserve recovery state and
+/// read failures, and count this tick in the shared incomplete-inventory alert streak.
 pub fn truncated_tick(now: i64, mut st: State) -> State {
     st.truncated_streak = st.truncated_streak.saturating_add(1);
-    if st.truncated_streak == TRUNCATED_ALERT_AT {
-        st.report(now, truncated_text(st.truncated_streak));
-    }
+    incomplete_tick(now, &mut st);
     st
 }
 
@@ -603,8 +623,9 @@ pub struct Inputs<'a> {
     pub health: &'a BTreeMap<String, bool>,
     /// Skipped for a healthy tick; unknown if the spending cap cannot be verified.
     pub billing: BillingRead,
-    /// True when the view is known to be incomplete (pagination cut off, or no services found).
-    /// decide returns zero actions and leaves all recovery state untouched.
+    /// A watched environment is absent. Prevents closure, not visible-service recovery.
+    pub missing_env: bool,
+    /// Pagination cut off: return zero actions and preserve all recovery state.
     pub truncated: bool,
 }
 
@@ -620,32 +641,21 @@ enum Why {
 }
 
 pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>) {
-    // A truncated view (pagination cut off) or an empty one (no services returned for
-    // watched environments that are present in Railway) means we cannot see the whole
-    // picture.  Don't take any action, don't close open incidents, and alert once after
-    // three consecutive bad views.
-    // Railway's inventory was read this tick, even if it is incomplete.
+    if inp.truncated {
+        return (truncated_tick(inp.now, st), vec![]);
+    }
+    // Only a nontruncated successful read resets the read-failure streak.
     st.read_fail_streak = 0;
-    let view_problematic = inp.truncated || inp.services.is_empty();
-    if view_problematic {
-        st.incomplete_views = st.incomplete_views.saturating_add(1);
-        if st.incomplete_views >= TRUNCATION_ALERT_THRESHOLD && !st.truncation_noted {
-            let reason = if inp.truncated { "truncated" } else { "empty" };
-            let text = format!(
-                "The watchdog has seen {} consecutive {} service inventories from Railway. \
-                 It is not taking any recovery action until it can see the full picture. \
-                 Check whether Railway's project listing is paginating correctly.",
-                st.incomplete_views, reason
-            );
-            st.report(inp.now, text);
-            st.truncation_noted = true;
-        }
+    if inp.services.is_empty() || inp.missing_env {
+        incomplete_tick(inp.now, &mut st);
+    } else {
+        st.incomplete_views = 0;
+        st.truncation_noted = false;
+        st.truncated_streak = 0;
+    }
+    if inp.services.is_empty() {
         return (st, vec![]);
     }
-    // Complete, non-empty view: reset the incomplete counter.
-    st.incomplete_views = 0;
-    st.truncation_noted = false;
-    st.truncated_streak = 0;
 
     let now = inp.now;
     for v in st.tries.values_mut() {
@@ -681,7 +691,7 @@ pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>)
         .services
         .iter()
         .all(|s| phases[s.key.as_str()] == Phase::Up && fails(&st, &s.key) == 0);
-    if all_ok {
+    if all_ok && !inp.missing_env {
         st.billing_failures = 0;
         if let Some(inc) = st.incident.take() {
             st.push(
@@ -902,15 +912,6 @@ fn read_failure_text(n: u32) -> String {
     )
 }
 
-fn truncated_text(n: u32) -> String {
-    format!(
-        "Railway's inventory was only partly readable {n} times in a row (a page of projects, \
-         environments or services was cut short), so the watchdog cannot tell whether anything is \
-         down and is **not** restarting anything. Check the Worker log (`wrangler tail \
-         railway-watchdog`). Checks resume on their own once the full inventory can be read."
-    )
-}
-
 fn money(v: Option<f64>) -> String {
     v.map(|x| format!("${x:.2}"))
         .unwrap_or_else(|| "unknown".into())
@@ -1062,6 +1063,7 @@ mod tests {
                 health: &h,
                 billing,
                 truncated,
+                missing_env: false,
             },
             &Limits::default(),
             st,
@@ -1519,6 +1521,7 @@ mod tests {
                 health: &h,
                 billing: CLEAR_BILLING,
                 truncated: false,
+                missing_env: false,
             },
             &lim,
             State::default(),
@@ -1536,6 +1539,7 @@ mod tests {
                 health: &h,
                 billing: CLEAR_BILLING,
                 truncated: false,
+                missing_env: false,
             },
             &lim,
             st,
@@ -1614,6 +1618,198 @@ mod tests {
         assert!(!view.truncated, "no pageInfo in fixture → not truncated");
     }
 
+    fn inventory_decision(now: i64, services: &[Svc], missing: bool, st: State) -> State {
+        decide(
+            &Inputs {
+                now,
+                services,
+                health: &BTreeMap::new(),
+                billing: CLEAR_BILLING,
+                truncated: false,
+                missing_env: missing,
+            },
+            &Limits::default(),
+            st,
+        )
+        .0
+    }
+
+    #[test]
+    fn mixed_inventory_streak_alerts_once_and_retains_incident_identity() {
+        // Rotate every incomplete kind through the threshold, with and without an incident.
+        for rotation in 0..3 {
+            for already_open in [false, true] {
+                let mut st = State::default();
+                if already_open {
+                    st.report(T0 - 60, "existing outage".into());
+                    st.outbox.clear();
+                }
+                let original = st.incident.clone();
+                for tick in 0..9 {
+                    st = match (tick + rotation) % 3 {
+                        0 => inventory_decision(T0 + tick, &[], false, st),
+                        1 => inventory_decision(T0 + tick, &[up("app", false)], true, st),
+                        _ => truncated_tick(T0 + tick, st),
+                    };
+                    assert_eq!(st.incomplete_views, (tick + 1) as u32);
+                    assert_eq!(st.outbox.len(), usize::from(tick >= 2));
+                    if let Some(ref original) = original {
+                        assert_eq!(st.incident.as_ref(), Some(original));
+                    }
+                    // The gate and counters survive each saved-state boundary.
+                    st = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+                }
+                let alert = &st.outbox[0];
+                assert_eq!(
+                    alert.kind,
+                    if already_open {
+                        MsgKind::Comment
+                    } else {
+                        MsgKind::Open
+                    }
+                );
+                if !already_open {
+                    assert!(alert.title.contains("inventory"));
+                    assert!(!alert.title.contains("down"));
+                }
+                let incident = st.incident.clone();
+                // A complete but down view resets the inventory gate, not the incident.
+                st = inventory_decision(T0 + 10, &[down("app", false)], false, st);
+                assert_eq!(st.incomplete_views, 0);
+                assert_eq!(st.truncated_streak, 0);
+                assert!(!st.truncation_noted);
+                assert_eq!(st.incident, incident);
+                st = inventory_decision(T0 + 11, &[up("app", false)], false, st);
+                assert!(st.incident.is_none());
+                assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Close);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_environment_allows_billing_gated_database_first_recovery() {
+        let services = [down("app", false), down("Postgres", true)];
+        let input = Inputs {
+            now: T0,
+            services: &services,
+            health: &BTreeMap::new(),
+            billing: BillingRead::Unknown,
+            truncated: false,
+            missing_env: true,
+        };
+        let (st, actions) = decide(&input, &Limits::default(), State::default());
+        assert!(actions.is_empty());
+        assert!(st.tries.is_empty());
+        let (st, actions) = decide(
+            &Inputs {
+                billing: CLEAR_BILLING,
+                ..input
+            },
+            &Limits::default(),
+            st,
+        );
+        assert_eq!(names(&actions), ["revive:Postgres:restore"]);
+        assert_eq!(st.incomplete_views, 2);
+        let incident = st.incident.clone();
+        let mut st = st;
+        st.read_fail_streak = 4;
+        let st = inventory_decision(T0 + 60, &[up("app", false)], true, st);
+        assert_eq!(st.read_fail_streak, 0);
+        assert_eq!(st.incident, incident);
+        assert_eq!(st.outbox.last().unwrap().kind, MsgKind::Comment);
+    }
+
+    #[test]
+    fn empty_and_direct_truncated_decisions_preserve_recovery_state() {
+        let mut saved = State {
+            read_fail_streak: 4,
+            billing_failures: 2,
+            ..State::default()
+        };
+        saved.report(T0 - 60, "existing outage".into());
+        saved.tries.insert("env1/app".into(), vec![T0 - 99999]);
+        saved.restored.insert("env1/app".into());
+        saved.health_fails.insert("env1/app".into(), 2);
+        for truncated in [false, true] {
+            let services = if truncated {
+                vec![up("app", false)]
+            } else {
+                vec![]
+            };
+            let (after, actions) = run_t(
+                T0,
+                &services,
+                &[("app", true)],
+                CLEAR_BILLING,
+                truncated,
+                saved.clone(),
+            );
+            let mut expected = saved.clone();
+            expected.incomplete_views = 1;
+            if truncated {
+                expected.truncated_streak = 1;
+            } else {
+                expected.read_fail_streak = 0;
+            }
+            assert!(actions.is_empty());
+            assert_eq!(after, expected);
+        }
+        // Paused incomplete views preserve every counter, including an already-alerted streak.
+        saved.incomplete_views = 7;
+        saved.truncated_streak = 3;
+        saved.truncation_noted = true;
+        assert_eq!(paused_tick(T0, &[], false, saved.clone()), saved);
+        assert_eq!(
+            paused_tick(T0, &[up("app", false)], true, saved.clone()),
+            saved
+        );
+    }
+
+    #[test]
+    fn complete_unhealthy_view_resets_inventory_gate_without_closing() {
+        let mut st = truncated_tick(T0, State::default());
+        st = truncated_tick(T0 + 1, st);
+        st = truncated_tick(T0 + 2, st);
+        let incident = st.incident.clone();
+        let (st, actions) = run(
+            T0 + 3,
+            &[up("app", false)],
+            &[("app", false)],
+            BillingRead::Skipped,
+            st,
+        );
+        assert!(actions.is_empty());
+        assert_eq!(st.incomplete_views, 0);
+        assert_eq!(st.truncated_streak, 0);
+        assert!(!st.truncation_noted);
+        assert_eq!(st.incident, incident);
+        assert_eq!(st.outbox.len(), 1);
+    }
+
+    #[test]
+    fn inventory_saved_state_defaults_and_compatibility() {
+        let legacy: State = serde_json::from_value(json!({
+            "read_failures": 4, "billing_unknown_streak": 2, "truncated_streak": 2
+        }))
+        .unwrap();
+        assert_eq!(legacy.read_fail_streak, 4);
+        assert_eq!(legacy.billing_failures, 2);
+        assert_eq!(legacy.truncated_streak, 2);
+        assert_eq!(legacy.incomplete_views, 0);
+        assert!(!legacy.truncation_noted);
+        let st = truncated_tick(T0, legacy);
+        assert_eq!(st.truncated_streak, 3);
+        assert_eq!(st.incomplete_views, 1);
+        assert!(
+            st.outbox.is_empty(),
+            "legacy counter cannot bypass the shared gate"
+        );
+        assert_eq!(
+            serde_json::from_value::<State>(serde_json::to_value(&st).unwrap()).unwrap(),
+            st
+        );
+    }
+
     #[test]
     fn truncated_view_takes_no_action_and_leaves_tries_empty() {
         // A truncated view with a visible down app (database omitted):
@@ -1681,7 +1877,7 @@ mod tests {
         st = n;
         assert!(a.is_empty());
         assert_eq!(st.outbox.len(), 1);
-        assert!(st.outbox[0].text.contains("3 consecutive truncated"));
+        assert!(st.outbox[0].text.contains("3 consecutive incomplete"));
         assert!(st.truncation_noted);
         // Fourth: no second alert.
         let n_outbox = st.outbox.len();
@@ -1789,18 +1985,22 @@ mod tests {
         for i in 1..=2 {
             st = truncated_tick(T0 + i, st);
             expected.truncated_streak = i as u32;
+            expected.incomplete_views = i as u32;
             assert_eq!(st, expected);
         }
         st = truncated_tick(T0 + 3, st);
         let alert = st.outbox.last().unwrap();
         assert_eq!(alert.kind, MsgKind::Comment);
-        assert!(alert.text.contains("only partly readable"));
+        assert!(alert.text.contains("incomplete service inventories"));
         expected.outbox.push(alert.clone());
         expected.truncated_streak = 3;
+        expected.incomplete_views = 3;
+        expected.truncation_noted = true;
         assert_eq!(st, expected);
         for i in 4..=6 {
             st = truncated_tick(T0 + i, st);
             expected.truncated_streak = i as u32;
+            expected.incomplete_views = i as u32;
             assert_eq!(st, expected);
         }
         // A complete view resets the streak and resumes normal decisions.
@@ -2262,7 +2462,7 @@ mod tests {
         assert_eq!(st.incomplete_views, 3);
         assert!(st.truncation_noted);
         let alert = st.outbox.last().unwrap();
-        assert!(alert.text.contains("3 consecutive empty"));
+        assert!(alert.text.contains("3 consecutive incomplete"));
         // Subsequent incomplete views: no additional alert.
         let n = st.outbox.len();
         (st, _) = run_t(T0 + 180, &[], &[], CLEAR_BILLING, true, st);
@@ -2309,6 +2509,7 @@ mod dry_run {
                 health: &h,
                 billing: CLEAR_BILLING,
                 truncated: view.truncated,
+                missing_env: !view.missing.is_empty(),
             },
             &Limits::default(),
             State::default(),
