@@ -534,7 +534,7 @@ def init_scheduler(
         raise
     log.info(
         "Scheduler started: campaign_refresh enabled=%s at %02d:%02d, internal_scrape at "
-        "%02d:%02d EST, notion_sync every %d minutes, "
+        "%02d:%02d EST, notion_sync every %d minutes, notion_crm_sync every minute, "
         "tides_tracker_pull every %d minutes, "
         "cron_log_janitor every 5 minutes (threshold=%d min)",
         campaign_refresh_enabled, hour, minute, internal_hour, internal_minute, notion_interval,
@@ -548,7 +548,7 @@ def run_notion_crm_sync() -> None:
     Skips without Notion credentials or active database storage. Never raises,
     and logs counts only (no credentials, captions or page content).
     """
-    if not os.environ.get("NOTION_API_KEY") or not _db.is_active():
+    if not os.environ.get("NOTION_API_KEY", "").strip() or not _db.is_active():
         log.info("CRON: notion_crm_sync skipped (no Notion credentials or database)")
         return
     try:

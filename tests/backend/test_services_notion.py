@@ -181,10 +181,58 @@ class TestQueryNewClients:
         with patch("campaign_manager.services.notion.requests.post", side_effect=[first, resp, resp]):
             assert query_new_clients(set()) == []
 
+    def test_queries_all_client_pages(self, monkeypatch):
+        monkeypatch.setenv("NOTION_API_KEY", "test-key")
+        first = MagicMock(status_code=200)
+        first.json.return_value = {
+            "results": [{"id": "page-1", "properties": {}}],
+            "has_more": True, "next_cursor": "next",
+        }
+        second = MagicMock(status_code=200)
+        second.json.return_value = {
+            "results": [{"id": "page-2", "properties": {}}],
+            "has_more": False,
+        }
+        with patch.object(notion_module.requests, "post", side_effect=[first, second]) as post:
+            assert [row["notion_page_id"] for row in query_new_clients(set())] == [
+                "page-1", "page-2",
+            ]
+        assert "start_cursor" not in post.call_args_list[0].kwargs["json"]
+        assert post.call_args_list[1].kwargs["json"]["start_cursor"] == "next"
+        assert post.call_args_list[1].kwargs["json"]["filter"] == {
+            "property": "Pipeline Status", "status": {"equals": "Client"},
+        }
+
+    @pytest.mark.parametrize("properties, expected", [
+        ({}, None),
+        ({"Content Niche Targets": {"multi_select": []},
+          "Types of Content Creators": {"multi_select": [{"name": "Legacy"}]}}, []),
+        ({"Content Niche Targets": {"rich_text": []}}, None),
+        ({"Types of Content Creators": {"multi_select": [{"name": "Legacy"}]}}, ["Legacy"]),
+    ])
+    def test_preserves_missing_vs_explicitly_empty_categories(self, monkeypatch, properties, expected):
+        monkeypatch.setenv("NOTION_API_KEY", "test-key")
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"results": [{"id": "page-1", "properties": properties}]}
+        with patch.object(notion_module.requests, "post", return_value=resp):
+            assert query_new_clients(set())[0]["content_types"] == expected
+
     def test_returns_empty_on_non_200(self, monkeypatch):
         monkeypatch.setenv("NOTION_API_KEY", "test-key")
         resp = MagicMock(status_code=500)
         with patch("campaign_manager.services.notion.requests.post", return_value=resp):
+            assert query_new_clients(set()) == []
+
+    def test_later_page_failure_discards_earlier_entries(self, monkeypatch):
+        monkeypatch.setenv("NOTION_API_KEY", "test-key")
+        first = MagicMock(status_code=200)
+        first.json.return_value = {
+            "results": [{"id": "page-1", "properties": {}}],
+            "has_more": True, "next_cursor": "next",
+        }
+        with patch.object(notion_module.requests, "post", side_effect=[
+            first, MagicMock(status_code=503),
+        ]):
             assert query_new_clients(set()) == []
 
     def test_skips_already_synced_pages(self, monkeypatch):
