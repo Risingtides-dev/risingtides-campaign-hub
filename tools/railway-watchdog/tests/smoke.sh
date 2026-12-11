@@ -263,10 +263,19 @@ n=$(ncalls); issues=$(L | jq '.issues|length'); tick
 expect "database restored first, alone (e3)"  "$(calls_since "$n")" '[["redeploy","pg3-old"]]'
 expect "incident opens"                        "$(L | jq '.issues|length')" "$((issues + 1))"
 set_ '{"truncatedEnvs":["e3"]}'
-n=$(ncalls); tick
+n=$(ncalls)
+before=$(kv_state | jq -cS 'del(.read_fail_streak,.truncated_streak,.incomplete_views)')
+reads=$(L | jq -c '[.healthReads,.billingReads,.historyReads]')
+rf=$(kv_state | jq '.read_fail_streak')
+iv=$(kv_state | jq '.incomplete_views')
+tick
 expect "truncated view: no calls"             "$(calls_since "$n")" '[]'
 expect "last issue still open"                "$(L | jq -r '.issues[-1].state')" open
 expect "truncated tick counted"               "$(kv_state | jq '.truncated_streak')" 1
+expect "no health, billing or deployment-history reads" "$(L | jq -c '[.healthReads,.billingReads,.historyReads]')" "$reads"
+expect "saved recovery state preserved" "$(kv_state | jq -cS 'del(.read_fail_streak,.truncated_streak,.incomplete_views)')" "$before"
+expect "incomplete view counted alongside truncated streak" "$(kv_state | jq '.incomplete_views')" "$((iv + 1))"
+expect "nested truncation leaves read_fail_streak unchanged" "$(kv_state | jq '.read_fail_streak')" "$rf"
 set_ '{"truncatedEnvs":[]}'
 set_ '{"services":{"pg3":{"latest":"SUCCESS","active":[["pg3-new","SUCCESS"]]}}}'
 n=$(ncalls); tick
