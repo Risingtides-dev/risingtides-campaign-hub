@@ -39,6 +39,10 @@ Config (all env):
   TRACKER_EMAIL_FROM          sender address, e.g. campaigns@<onboarded domain>
   TRACKER_EMAIL_FROM_NAME     display name (default "Rising Tides")
   TRACKER_EMAIL_REPLY_TO      optional reply-to address
+  TRACKER_EMAIL_CONTACT_EMAIL optional address clients should write to with
+                              questions (ignored, with a warning, if invalid);
+                              replaces the "just reply" footer line
+  TRACKER_EMAIL_CONTACT_NAME  optional first name shown before that address
   TRACKER_EMAIL_INTERVAL_MINUTES  default 10
   TRACKER_EMAIL_MAX_ATTEMPTS  default 5
   CLOUDFLARE_ACCOUNT_ID       account that owns the sending domain
@@ -82,6 +86,8 @@ class EmailConfig:
     account_id: str
     api_token: str
     max_attempts: int
+    contact_email: str = ""
+    contact_name: str = ""
 
 
 def is_enabled() -> bool:
@@ -120,6 +126,10 @@ def load_config() -> Optional[EmailConfig]:
         max_attempts = max(1, int(os.environ.get("TRACKER_EMAIL_MAX_ATTEMPTS", "5")))
     except ValueError:
         max_attempts = 5
+    contact_email = os.environ.get("TRACKER_EMAIL_CONTACT_EMAIL", "").strip()
+    if contact_email and not _EMAIL_RE.match(contact_email):
+        log.warning("tracker email: ignoring TRACKER_EMAIL_CONTACT_EMAIL, not a valid address")
+        contact_email = ""
     return EmailConfig(
         since=since,
         from_address=from_address,
@@ -128,6 +138,8 @@ def load_config() -> Optional[EmailConfig]:
         account_id=account_id,
         api_token=api_token,
         max_attempts=max_attempts,
+        contact_email=contact_email,
+        contact_name=os.environ.get("TRACKER_EMAIL_CONTACT_NAME", "").strip(),
     )
 
 
@@ -202,6 +214,22 @@ TRACKER_EMAIL_HTML_TEMPLATE = """<!doctype html>
 
 _PLACEHOLDER_RE = re.compile(r"\{\{(LABEL|URL|FROM_NAME|REPLY_LINE)\}\}")
 _REPLY_TEXT = "Questions? Just reply to this email."
+_CONTACT_LINK_STYLE = "color:#909098;text-decoration:underline;"
+
+
+def _contact_text(cfg: EmailConfig) -> str:
+    who = f"{cfg.contact_name} at " if cfg.contact_name else ""
+    return f"This inbox isn't monitored. Questions? Email {who}{cfg.contact_email}"
+
+
+def _contact_html(cfg: EmailConfig) -> str:
+    who = f"{html.escape(cfg.contact_name)} at " if cfg.contact_name else ""
+    shown = html.escape(cfg.contact_email)
+    href = html.escape(cfg.contact_email, quote=True)
+    return (
+        f" &middot; This inbox isn't monitored. Questions? Email {who}"
+        f'<a href="mailto:{href}" style="{_CONTACT_LINK_STYLE}">{shown}</a>'
+    )
 
 
 def _fill_template(template: str, values: dict) -> str:
@@ -220,13 +248,19 @@ def build_message(campaign: Campaign, url: str, cfg: EmailConfig) -> dict:
         f"{url}\n\n"
         f"{cfg.from_name}\n"
     )
-    if cfg.reply_to:
+    if cfg.contact_email:
+        text += f"\n{_contact_text(cfg)}\n"
+        reply_line = _contact_html(cfg)
+    elif cfg.reply_to:
         text += f"\n{_REPLY_TEXT}\n"
+        reply_line = f" &middot; {_REPLY_TEXT}"
+    else:
+        reply_line = ""
     body_html = _fill_template(TRACKER_EMAIL_HTML_TEMPLATE, {
         "LABEL": html.escape(label),
         "URL": html.escape(url, quote=True),
         "FROM_NAME": html.escape(cfg.from_name),
-        "REPLY_LINE": f" &middot; {_REPLY_TEXT}" if cfg.reply_to else "",
+        "REPLY_LINE": reply_line,
     })
     msg = {
         "to": campaign.client_email.strip(),
