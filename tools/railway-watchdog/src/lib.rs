@@ -242,9 +242,11 @@ mod worker_glue {
             if let Some(edges) = data["projects"]["edges"].as_array() {
                 all_edges.extend(edges.clone());
             }
-            let has_next = data["projects"]["pageInfo"]["hasNextPage"]
-                .as_bool()
-                .unwrap_or(false);
+            // An absent `hasNextPage` means the list may be cut short.
+            let Some(has_next) = data["projects"]["pageInfo"]["hasNextPage"].as_bool() else {
+                page_truncated = true;
+                break;
+            };
             if !has_next {
                 break;
             }
@@ -261,7 +263,10 @@ mod worker_glue {
             }
         }
 
-        let merged = json!({ "projects": { "edges": all_edges } });
+        // The paging loop above owns project-level truncation; nested pages are checked by `collect`.
+        let merged = json!({
+            "projects": { "pageInfo": { "hasNextPage": page_truncated }, "edges": all_edges }
+        });
         let core::View {
             services,
             missing,
@@ -281,6 +286,12 @@ mod worker_glue {
                 core::paused_tick(now_s(), &services, !missing.is_empty() || truncated, st),
                 vec![],
             );
+        }
+
+        if truncated {
+            // A partial inventory cannot show what is down or that anything recovered: no health
+            // checks, billing reads or actions; the incident stays as it is.
+            return (core::truncated_tick(now_s(), st), vec![]);
         }
 
         let mut health = BTreeMap::new();
