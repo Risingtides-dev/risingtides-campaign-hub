@@ -24,6 +24,8 @@ mod worker_glue {
     const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
     const WORK_CUTOFF_MS: u64 = 40_000;
     const UA: &str = "railway-watchdog/0.1";
+    /// Maximum project pages to fetch per tick (25 items each = up to 200 projects).
+    const MAX_PROJECT_PAGES: usize = 8;
 
     fn now_s() -> i64 {
         (Date::now().as_millis() / 1000) as i64
@@ -223,23 +225,55 @@ mod worker_glue {
                 return (unread(st), vec![]);
             }
         };
-        let data = match rw.query(&services_query(&ws)).await {
-            Ok(d) => d,
-            Err(e) => {
-                console_warn!("watchdog: could not read Railway: {e}");
-                return (unread(st), vec![]);
+        // Paginate the project listing.  Collect all project edges then hand the merged
+        // document to `collect`, which also checks nested pageInfo for further truncation.
+        let mut all_edges: Vec<Value> = Vec::new();
+        let mut page_truncated = false;
+        let mut cursor: Option<String> = None;
+        for page in 0..MAX_PROJECT_PAGES {
+            let q = services_query(&ws, cursor.as_deref());
+            let data = match rw.query(&q).await {
+                Ok(d) => d,
+                Err(e) => {
+                    console_warn!("watchdog: could not read Railway (page {page}): {e}");
+                    return (unread(st), vec![]);
+                }
+            };
+            if let Some(edges) = data["projects"]["edges"].as_array() {
+                all_edges.extend(edges.clone());
             }
-        };
+            let has_next = data["projects"]["pageInfo"]["hasNextPage"]
+                .as_bool()
+                .unwrap_or(false);
+            if !has_next {
+                break;
+            }
+            cursor = data["projects"]["pageInfo"]["endCursor"]
+                .as_str()
+                .map(str::to_string);
+            if cursor.is_none() {
+                page_truncated = true;
+                break;
+            }
+            if page + 1 == MAX_PROJECT_PAGES {
+                // Budget exhausted with more pages remaining.
+                page_truncated = true;
+            }
+        }
+
+        let merged = json!({ "projects": { "edges": all_edges } });
         let core::View {
             services,
             missing,
-            truncated,
-        } = core::collect(&data, &watch);
+            truncated: nested_truncated,
+        } = core::collect(&merged, &watch);
+        let truncated = page_truncated || nested_truncated;
+
         if !missing.is_empty() {
             console_error!("watchdog: Railway does not list watched environment(s) {missing:?}");
         }
         if truncated {
-            console_warn!("watchdog: Railway inventory has more pages than were read");
+            console_warn!("watchdog: Railway inventory has more pages than were read (page_truncated={page_truncated} nested={nested_truncated}); deferring all actions");
         }
 
         if paused {
@@ -334,11 +368,19 @@ mod worker_glue {
         }
     }
 
-    fn services_query(ws: &str) -> String {
+    fn services_query(ws: &str, after: Option<&str>) -> String {
+        let after_arg = after
+            .map(|c| format!(r#", after: "{c}""#))
+            .unwrap_or_default();
         format!(
-            r#"{{ projects(workspaceId: "{ws}") {{ edges {{ node {{ name environments {{ edges {{ node {{ id name
-            serviceInstances {{ edges {{ node {{ serviceId serviceName cronSchedule source {{ image }}
-            latestDeployment {{ status }} activeDeployments {{ id status }} }} }} }} }} }} }} }} }} }} }}"#
+            r#"{{ projects(workspaceId: "{ws}", first: 25{after_arg}) {{
+                pageInfo {{ endCursor hasNextPage }}
+                edges {{ node {{ name
+                environments {{ pageInfo {{ hasNextPage }} edges {{ node {{ id name
+                serviceInstances {{ pageInfo {{ hasNextPage }} edges {{ node {{
+                    serviceId serviceName cronSchedule source {{ image }}
+                    latestDeployment {{ status }} activeDeployments {{ id status }}
+                }} }} }} }} }} }} }} }} }} }}"#
         )
     }
 

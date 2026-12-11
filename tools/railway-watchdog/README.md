@@ -12,7 +12,10 @@ anything inside Railway is stopped along with everything else.
 
 ## What it does, every minute
 
-1. Asks Railway (one API call) for the state of every service in the watched environments.
+1. Asks Railway for the state of every service in the watched environments. The project
+   listing is paginated: the watchdog fetches up to **8 pages of 25 projects** per tick.
+   If the 8-page budget is exhausted while Railway reports more pages remain, or if a
+   continuation cursor is missing, the view is **truncated** — see below.
 2. Checks the health URLs it was given (Campaign Hub: `/health`).
 3. If something is down:
    - **Spending cap first.** Recovery requires Railway to explicitly report no cap or a cap
@@ -94,6 +97,31 @@ service up; a missing watched environment is not enough evidence. Alerts already
 go out. Checks resume on their own once the key reads as missing or blank.
 
 Or add the service to `skip` in `WATCH` for good.
+
+## Truncated views
+
+A view is truncated when the watchdog cannot see the full service inventory: either the
+8-page project-listing budget was exhausted (more pages remain), a continuation cursor
+returned by Railway is missing, or any nested `environments` or `serviceInstances` list
+signals a next page. A truncated view is also treated as incomplete — see below.
+
+An empty view (Railway returned no services for the watched environments, though those
+environments are listed) is likewise treated as incomplete: the watchdog cannot tell
+whether the services have been removed or whether the read simply came back empty.
+
+On an incomplete tick the watchdog:
+- Returns **zero recovery actions** without spending any retry attempts or modifying health streaks.
+- Leaves any open incident open (it cannot confirm recovery without seeing everything).
+- Increments an internal counter (`state.incomplete_views`). After **three consecutive** incomplete views
+  it queues one alert, then stops re-alerting until a complete view is seen and resets the counter.
+
+A complete view (all pages fetched, no nested truncation, at least one service returned
+for each watched environment that Railway lists) resets the counter and re-enables recovery.
+
+A watched environment that Railway simply does not list (a deleted environment id, or one
+in a project that falls past the 8-page budget) is **missing**, not truncated — the
+watchdog keeps incidents open and blocks recovery in that environment, but lets database-first
+recovery continue in other, fully visible environments.
 
 ## When Railway cannot be read
 

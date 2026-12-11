@@ -26,10 +26,10 @@ pub const MAX_OUTBOX: usize = 20;
 pub const READ_FAILURE_ALERT_AT: u32 = 5;
 /// Alert once after this many recovery ticks with unknown billing.
 const BILLING_FAILURE_ALERT_AT: u32 = 3;
-/// Every alert issue carries this exact line, so later updates find the same issue.
-pub const ISSUE_KEY_LINE: &str = "key: RAILWAY-WATCHDOG";
 /// Alert once after this many consecutive empty or truncated views.
 pub const TRUNCATION_ALERT_THRESHOLD: u32 = 3;
+/// Every alert issue carries this exact line, so later updates find the same issue.
+pub const ISSUE_KEY_LINE: &str = "key: RAILWAY-WATCHDOG";
 
 // ---------- config ----------
 
@@ -584,13 +584,12 @@ enum Why {
 }
 
 pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>) {
-    let now = inp.now;
-    // Railway's inventory was read this tick, even if it is incomplete.
-    st.read_fail_streak = 0;
     // A truncated view (pagination cut off) or an empty one (no services returned for
     // watched environments that are present in Railway) means we cannot see the whole
-    // picture. Don't take any action, don't close open incidents, and alert once after
+    // picture.  Don't take any action, don't close open incidents, and alert once after
     // three consecutive bad views.
+    // Railway's inventory was read this tick, even if it is incomplete.
+    st.read_fail_streak = 0;
     let view_problematic = inp.truncated || inp.services.is_empty();
     if view_problematic {
         st.incomplete_views = st.incomplete_views.saturating_add(1);
@@ -602,7 +601,7 @@ pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>)
                  Check whether Railway's project listing is paginating correctly.",
                 st.incomplete_views, reason
             );
-            st.report(now, text);
+            st.report(inp.now, text);
             st.truncation_noted = true;
         }
         return (st, vec![]);
@@ -611,6 +610,7 @@ pub fn decide(inp: &Inputs, lim: &Limits, mut st: State) -> (State, Vec<Action>)
     st.incomplete_views = 0;
     st.truncation_noted = false;
 
+    let now = inp.now;
     for v in st.tries.values_mut() {
         v.retain(|t| now - *t < lim.window_s);
     }
@@ -1544,6 +1544,7 @@ mod tests {
         )
         .unwrap();
         let view = collect(&data, &watch);
+        assert!(!view.truncated);
         let got: Vec<(&str, bool, bool, Phase)> = view
             .services
             .iter()
@@ -2080,6 +2081,81 @@ mod tests {
         let saved = serde_json::to_value(&st).unwrap();
         assert_eq!(saved["read_fail_streak"], 5);
         assert_eq!(serde_json::from_value::<State>(saved).unwrap(), st);
+    }
+
+    #[test]
+    fn truncated_view_takes_no_action_and_preserves_state() {
+        // cut-off page: app is visible and down, database is on a page we never fetched.
+        let s = [down("app", false)];
+        let (st, a) = run_t(T0, &s, &[], CLEAR_BILLING, true, State::default());
+        assert!(a.is_empty(), "no actions on a truncated view");
+        assert!(st.tries.is_empty(), "tries must not be incremented");
+        assert!(st.health_fails.is_empty());
+        assert_eq!(st.incomplete_views, 1);
+    }
+
+    #[test]
+    fn truncated_view_keeps_incident_open() {
+        // Open an incident with a full view, then verify a truncated view does not close it.
+        let (st, _) = run(
+            T0,
+            &[down("app", false)],
+            &[],
+            CLEAR_BILLING,
+            State::default(),
+        );
+        assert!(st.incident.is_some(), "incident opened on full view");
+        // Truncated view: app appears healthy, but we can't trust the picture.
+        let (st, a) = run_t(T0 + 120, &[up("app", false)], &[], CLEAR_BILLING, true, st);
+        assert!(a.is_empty());
+        assert!(
+            st.incident.is_some(),
+            "incident must stay open on truncated view"
+        );
+    }
+
+    #[test]
+    fn empty_view_keeps_incident_open() {
+        let (st, _) = run(
+            T0,
+            &[down("app", false)],
+            &[],
+            CLEAR_BILLING,
+            State::default(),
+        );
+        assert!(st.incident.is_some());
+        // Empty view (no services): must not declare everything healthy.
+        let (st, a) = run_t(T0 + 120, &[], &[], CLEAR_BILLING, false, st);
+        assert!(a.is_empty());
+        assert!(
+            st.incident.is_some(),
+            "incident must stay open on empty view"
+        );
+        assert_eq!(st.incomplete_views, 1);
+    }
+
+    #[test]
+    fn three_incomplete_views_alert_once() {
+        let mut st = State::default();
+        // First two: no alert yet.
+        for i in 0..2_i64 {
+            (st, _) = run_t(T0 + 60 * i, &[], &[], CLEAR_BILLING, false, st);
+        }
+        assert!(st.outbox.is_empty(), "no alert before the threshold");
+        // Third: alert fires.
+        (st, _) = run_t(T0 + 120, &[], &[], CLEAR_BILLING, false, st);
+        assert_eq!(st.incomplete_views, 3);
+        assert!(st.truncation_noted);
+        let alert = st.outbox.last().unwrap();
+        assert!(alert.text.contains("3 consecutive empty"));
+        // Subsequent incomplete views: no additional alert.
+        let n = st.outbox.len();
+        (st, _) = run_t(T0 + 180, &[], &[], CLEAR_BILLING, true, st);
+        assert_eq!(st.outbox.len(), n, "alert fires only once per streak");
+        // A good view resets the counter.
+        (st, _) = run(T0 + 240, &[up("app", false)], &[], BillingRead::Skipped, st);
+        assert_eq!(st.incomplete_views, 0);
+        assert!(!st.truncation_noted);
     }
 }
 
