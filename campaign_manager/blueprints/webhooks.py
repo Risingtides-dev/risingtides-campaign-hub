@@ -1,6 +1,7 @@
 """Webhook endpoints for external integrations."""
 import hmac
 import os
+import re
 import time
 from datetime import datetime
 
@@ -57,6 +58,164 @@ def slack_active_sounds():
     return jsonify(result)
 
 
+# ── Shared campaign intake ─────────────────────────────────────────────
+#
+# Both the webhook (/notion) and the sync (/notion/sync) endpoints funnel
+# through the one function below so repeat bookings behave identically on
+# every path. A repeat booking is keyed by notion_page_id, not by the title
+# slug: a second CRM page whose title slugs to an existing campaign becomes a
+# new round-suffixed campaign instead of being skipped or 409'd.
+
+def _round_number(round_value) -> int | None:
+    """Round N from a CRM round value like 'Round 2' (None when unset)."""
+    match = re.search(r"\d+", str(round_value or ""))
+    return int(match.group()) if match else None
+
+
+def _is_round_of(slug: str, base_slug: str) -> bool:
+    """True when ``slug`` is ``base_slug`` itself or one of its round siblings."""
+    return _db.is_round_of(slug, base_slug)
+
+
+def _existing_round_siblings(base_slug: str) -> int:
+    """Campaigns that are this title's rounds: base or its round slugs."""
+    return sum(1 for slug in _db.get_campaign_slugs() if _is_round_of(slug, base_slug))
+
+
+def _resolve_round_slug(base_slug: str, round_value) -> str:
+    """Round-suffixed slug for a repeat booking, never colliding.
+
+    An explicit CRM round ('Round 2') picks its number; otherwise the next
+    free number after the existing rounds (existing count + 1). If that
+    suffix is already taken, keep incrementing so intake never 409s. The
+    base is trimmed so the slug fits the 255-character column.
+    """
+    number = _round_number(round_value)
+    if not number or number < 2:
+        number = _existing_round_siblings(base_slug) + 1
+    while _db.campaign_exists(_db.round_slug(base_slug, number)):
+        number += 1
+    return _db.round_slug(base_slug, number)
+
+
+# A competing booking can claim the chosen slug between allocation and the
+# locked insert; retry allocation a bounded number of times.
+_SLUG_ALLOCATION_ATTEMPTS = 5
+
+
+def _build_campaign_meta(slug: str, entry: dict) -> dict:
+    """Campaign meta dict for save_campaign, from a normalized intake entry."""
+    return {
+        "title": entry["title"],
+        "name": entry["title"],
+        "slug": slug,
+        "artist": entry.get("artist", ""),
+        "song": entry.get("song", ""),
+        "official_sound": entry.get("official_sound", ""),
+        "sound_id": entry.get("sound_id", ""),
+        "start_date": entry.get("start_date", ""),
+        "budget": float(entry.get("budget", 0) or 0),
+        "status": "queued",
+        "platform": "tiktok",
+        "created_at": datetime.now().isoformat(),
+        "stats": {"total_views": 0, "total_likes": 0},
+        "source": "notion",
+        "notion_page_id": entry.get("notion_page_id", ""),
+        "insta_sound": entry.get("insta_sound", ""),
+        "cobrand_share_url": entry.get("cobrand_share_url", ""),
+        "campaign_stage": entry.get("campaign_stage", ""),
+        "round": entry.get("round", ""),
+        "label": entry.get("label", ""),
+        "project_lead": entry.get("project_lead", []),
+        "client_email": entry.get("client_email", ""),
+        "content_types": entry.get("content_types", []),
+        "internal_captions": entry.get("internal_captions"),
+        "platform_split": entry.get("platform_split", {}),
+    }
+
+
+def _intake_campaign(entry: dict) -> dict:
+    """Create (or idempotently skip) one campaign from a normalized entry.
+
+    Returns a result dict with ``status`` in:
+      created | existing | conflict | skipped | error
+
+    ``entry`` uses the same keys as ``services.notion.query_new_clients``
+    rows: notion_page_id, title, slug, artist, song, official_sound,
+    sound_id, start_date, budget, round, and the extended CRM fields.
+    """
+    page_id = _db.normalize_notion_page_id(entry.get("notion_page_id"))
+    base_slug = (entry.get("slug") or "").strip() or slugify(entry.get("title") or "")
+
+    slug = base_slug
+    for _attempt in range(_SLUG_ALLOCATION_ATTEMPTS):
+        # Idempotency: the same CRM page is one campaign no matter how often
+        # it arrives (re-sync, or a webhook racing the sync). Never overwrite
+        # the existing row — operator-edited Hub fields stay untouched.
+        if page_id:
+            existing = _db.get_campaign_by_notion_page_id(page_id)
+            if existing:
+                if _is_round_of(existing["slug"], base_slug):
+                    return {"status": "existing", "slug": existing["slug"]}
+                # The page belongs to a campaign under another title: never
+                # create a second campaign for it.
+                return {"status": "skipped", "slug": base_slug, "reason": "CRM row already linked"}
+
+        slug = base_slug
+        took_round_path = False
+        if _db.campaign_exists(slug):
+            # Without a CRM page id we cannot tell a repeat booking from a
+            # plain duplicate, so keep the old slug-uniqueness refusal.
+            if not page_id:
+                return {"status": "conflict", "slug": slug}
+            # A legacy row with no recorded page id may be this very CRM page,
+            # so it only gets a sibling when the entry names a strictly later
+            # round than the legacy row's own. Otherwise keep the refusal.
+            legacy = _db.get_campaign(slug) or {}
+            if not _db._notion_page_id_key(legacy.get("notion_page_id")):
+                number = _round_number(entry.get("round"))
+                if not number or number < 2 or number <= (_round_number(legacy.get("round")) or 1):
+                    return {"status": "conflict", "slug": slug}
+            # A different CRM page with the same title is a repeat booking.
+            slug = _resolve_round_slug(slug, entry.get("round"))
+            took_round_path = True
+
+        meta = _build_campaign_meta(slug, entry)
+        # Store the same normalized CRM page id the lookup used.
+        meta["notion_page_id"] = page_id
+        sound_url = _db._canonical_sound_url(meta["official_sound"])
+        result = _db.save_campaign(
+            slug, meta,
+            expected_official_sound="" if sound_url is not None else None,
+            create_only=True,
+            # A reused sound is allowed ONLY on the round-suffixed path, and
+            # only from a campaign in this title's round family with the same
+            # artist+song. Any other reuse is refused as 'duplicate sound URL'.
+            round_family=base_slug if took_round_path else None,
+        )
+        if result == "exists":
+            # A competing insert claimed this slug first: recheck page
+            # ownership and allocate again.
+            continue
+        if result not in (None, "updated"):
+            if result == "linked":
+                # A competing intake linked this page after our lookup: if
+                # it is this title's round, the booking already exists.
+                owner = _db.get_campaign_by_notion_page_id(page_id)
+                if owner and _is_round_of(owner["slug"], base_slug):
+                    return {"status": "existing", "slug": owner["slug"]}
+                return {"status": "skipped", "slug": slug, "reason": "CRM row already linked"}
+            if result == "duplicate":
+                return {"status": "skipped", "slug": slug, "reason": "duplicate sound URL"}
+            if result in ("conflict", "missing_revision"):
+                return {"status": "skipped", "slug": slug, "reason": "campaign changed during creation"}
+            return {"status": "error", "slug": slug, "reason": "campaign save failed"}
+        # A new campaign already has an empty roster; never replace it here,
+        # since a booking added after the insert committed would be deleted.
+        return {"status": "created", "slug": slug}
+    return {"status": "conflict", "slug": slug}
+
+
 @webhooks_bp.post("/notion")
 def notion_webhook():
     """Accept a campaign payload from Notion (via n8n, Make.com, or manual trigger).
@@ -75,7 +234,7 @@ def notion_webhook():
     artist = (data.get("artist") or "").strip()
     song = (data.get("song") or "").strip()
 
-    # Build title and slug
+    # Build title
     title = data.get("title", "")
     if not title:
         if artist and song:
@@ -87,8 +246,6 @@ def notion_webhook():
         else:
             return jsonify({"error": "At least artist or song is required"}), 400
 
-    slug = data.get("slug") or slugify(title)
-
     if not _db.is_active():
         return jsonify({"error": "Database not configured"}), 500
 
@@ -98,23 +255,16 @@ def notion_webhook():
     if tiktok_sound and not sound_id:
         sound_id = extract_sound_id(tiktok_sound)
 
-    meta = {
+    entry = {
+        "notion_page_id": data.get("notion_page_id", ""),
         "title": title,
-        "name": title,
-        "slug": slug,
+        "slug": data.get("slug") or slugify(title),
         "artist": artist,
         "song": song,
         "official_sound": tiktok_sound,
         "sound_id": sound_id,
         "start_date": data.get("start_date", ""),
         "budget": float(data.get("budget", 0) or 0),
-        "status": "queued",
-        "platform": "tiktok",
-        "created_at": datetime.now().isoformat(),
-        "stats": {"total_views": 0, "total_likes": 0},
-        # Extended fields from Notion CRM
-        "source": "notion",
-        "notion_page_id": data.get("notion_page_id", ""),
         "insta_sound": (data.get("insta_sound_link") or "").strip(),
         "cobrand_share_url": (data.get("cobrand_link") or "").strip(),
         "campaign_stage": data.get("campaign_stage", ""),
@@ -128,32 +278,36 @@ def notion_webhook():
         "platform_split": data.get("platform_split", {}),
     }
 
-    sound_url = _db._canonical_sound_url(tiktok_sound)
-    result = _db.save_campaign(
-        slug, meta, expected_official_sound="" if sound_url is not None else None,
-        create_only=True,
-    )
-    if result not in (None, "updated"):
-        if result == "exists":
-            return jsonify({"error": f"Campaign '{slug}' already exists", "slug": slug}), 409
-        if result == "linked":
-            return jsonify({"error": "That CRM row already belongs to another campaign", "slug": slug,
-                            "code": "linked"}), 409
-        if result == "duplicate":
+    result = _intake_campaign(entry)
+    slug = result["slug"]
+
+    if result["status"] == "created":
+        return jsonify({
+            "ok": True,
+            "slug": slug,
+            "title": title,
+            "message": f"Campaign '{title}' created from Notion",
+        }), 201
+    if result["status"] == "existing":
+        return jsonify({
+            "ok": True,
+            "slug": slug,
+            "title": title,
+            "message": f"Campaign '{title}' already synced from Notion",
+        }), 200
+    if result["status"] == "conflict":
+        return jsonify({"error": f"Campaign '{slug}' already exists", "slug": slug}), 409
+    if result["status"] == "skipped":
+        if result.get("reason") == "duplicate sound URL":
             return jsonify({"error": "That link already belongs to another campaign", "slug": slug,
                             "code": "duplicate"}), 409
-        if result in ("conflict", "missing_revision"):
-            return jsonify({"error": "Campaign changed while it was being created; retry the sync", "slug": slug,
-                            "code": "conflict"}), 409
-        return jsonify({"error": "Campaign could not be saved", "slug": slug,
-                        "code": "save_failed"}), 500
-
-    return jsonify({
-        "ok": True,
-        "slug": slug,
-        "title": title,
-        "message": f"Campaign '{title}' created from Notion",
-    }), 201
+        if result.get("reason") == "CRM row already linked":
+            return jsonify({"error": "That CRM row already belongs to another campaign", "slug": slug,
+                            "code": "linked"}), 409
+        return jsonify({"error": "Campaign changed while it was being created; retry the sync", "slug": slug,
+                        "code": "conflict"}), 409
+    return jsonify({"error": "Campaign could not be saved", "slug": slug,
+                    "code": "save_failed"}), 500
 
 
 @webhooks_bp.post("/notion/sync")
@@ -188,15 +342,36 @@ def sync_crm_campaigns(scheduled: bool = False) -> dict:
     refreshed = []
 
     for entry in new_entries:
-        slug = entry["slug"]
+        page_id = _db.normalize_notion_page_id(entry.get("notion_page_id"))
+        base_slug = entry["slug"]
 
-        if _db.campaign_exists(slug):
+        # Refresh (not create) when this CRM page was already imported, or when
+        # the title slug maps to a legacy campaign with no recorded page id
+        # (the content_types backfill). The legacy match is page-id aware on
+        # both sides: it only merges when the incoming entry ALSO has no page
+        # id (an indistinguishable plain duplicate). A repeat booking — an
+        # incoming page id, even where the existing campaign has none — falls
+        # through to the shared intake below and becomes a round-suffixed
+        # campaign instead of being silently merged.
+        refresh_slug = None
+        if page_id:
+            existing_by_page = _db.get_campaign_by_notion_page_id(page_id)
+            # A page linked under another title goes to intake, which reports
+            # it as already linked rather than refreshing a renamed campaign.
+            if existing_by_page and _is_round_of(existing_by_page["slug"], base_slug):
+                refresh_slug = existing_by_page["slug"]
+        if refresh_slug is None:
+            existing = _db.get_campaign(base_slug)
+            if existing is not None and not page_id and not (existing.get("notion_page_id") or ""):
+                refresh_slug = base_slug
+
+        if refresh_slug is not None:
             # Niches and captions follow only the CRM row this campaign is
             # linked to, and only when readable; a same-titled row never
             # overwrites them.
-            existing = _db.get_campaign(slug) or {}
+            existing = _db.get_campaign(refresh_slug) or {}
             changes = {}
-            if existing.get("notion_page_id") == entry["notion_page_id"]:
+            if _db._notion_page_id_key(existing.get("notion_page_id")) == _db._notion_page_id_key(page_id):
                 entry_types = entry.get("content_types")
                 if (entry_types is not None
                         and sorted(entry_types) != sorted(existing.get("content_types") or [])):
@@ -205,59 +380,23 @@ def sync_crm_campaigns(scheduled: bool = False) -> dict:
                 if entry_captions is not None and entry_captions != existing.get("internal_captions"):
                     changes["internal_captions"] = entry_captions
             if changes:
-                _db.update_campaign_fields(slug, changes)
-                refreshed.append({"slug": slug, **changes})
+                _db.update_campaign_fields(refresh_slug, changes)
+                refreshed.append({"slug": refresh_slug, **changes})
             else:
-                skipped.append({"slug": slug, "reason": "already exists"})
+                skipped.append({"slug": refresh_slug, "reason": "already exists"})
             continue
 
-        meta = {
-            "title": entry["title"],
-            "name": entry["title"],
-            "slug": slug,
-            "artist": entry["artist"],
-            "song": entry["song"],
-            "official_sound": entry["official_sound"],
-            "sound_id": entry["sound_id"],
-            "start_date": entry["start_date"],
-            "budget": entry["budget"],
-            "status": "queued",
-            "platform": "tiktok",
-            "created_at": datetime.now().isoformat(),
-            "stats": {"total_views": 0, "total_likes": 0},
-            # Extended fields
-            "source": "notion",
-            "notion_page_id": entry["notion_page_id"],
-            "insta_sound": entry.get("insta_sound", ""),
-            "cobrand_share_url": entry.get("cobrand_share_url", ""),
-            "campaign_stage": entry.get("campaign_stage", ""),
-            "round": entry.get("round", ""),
-            "label": entry.get("label", ""),
-            "project_lead": entry.get("project_lead", []),
-            "client_email": entry.get("client_email", ""),
-            "content_types": entry.get("content_types") or [],
-            "internal_captions": entry.get("internal_captions"),
-            "platform_split": entry.get("platform_split", {}),
-        }
-
-        sound_url = _db._canonical_sound_url(meta["official_sound"])
-        result = _db.save_campaign(
-            slug, meta, expected_official_sound="" if sound_url is not None else None,
-            create_only=True,
-        )
-        if result not in (None, "updated"):
-            if result == "exists":
-                skipped.append({"slug": slug, "reason": "already exists"})
-            elif result == "linked":
-                skipped.append({"slug": slug, "reason": "CRM row already linked"})
-            elif result == "duplicate":
-                skipped.append({"slug": slug, "reason": "duplicate sound URL"})
-            elif result in ("conflict", "missing_revision"):
-                skipped.append({"slug": slug, "reason": "campaign changed during creation"})
-            else:
-                errors.append({"slug": slug, "reason": "campaign save failed"})
-            continue
-        created.append({"slug": slug, "title": entry["title"]})
+        result = _intake_campaign(entry)
+        status = result["status"]
+        if status == "created":
+            created.append({"slug": result["slug"], "title": entry["title"]})
+        elif status in ("existing", "conflict"):
+            skipped.append({"slug": result["slug"], "reason": "already exists"})
+        elif status == "skipped":
+            skipped.append({"slug": result["slug"],
+                            "reason": result.get("reason") or "campaign changed during creation"})
+        else:
+            errors.append({"slug": result["slug"], "reason": "campaign save failed"})
 
     # Refresh pass for the EXISTING fleet, keyed by stored notion_page_id —
     # independent of Pipeline Status. The client-import funnel above only

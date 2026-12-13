@@ -195,8 +195,8 @@ class TestNotionSync:
                 "budget": 0,
             },
         ]
-        # Seed an existing campaign so we exercise the skip path too.
-        db.save_campaign("b_two", {"title": "B - Two", "artist": "B"})
+        # Seed an existing campaign (keyed by page id) so we exercise the skip path too.
+        db.save_campaign("b_two", {"title": "B - Two", "artist": "B", "notion_page_id": "page-2"})
 
         with patch(
             "campaign_manager.services.notion.query_new_clients",
@@ -292,7 +292,7 @@ class TestNotionSync:
         assert db.get_campaign("unreadable")["content_types"] == ["Trucktok"]
 
     def test_unchanged_content_types_skip_quietly(self, client, db):
-        db.save_campaign("b_two", {"title": "B - Two", "content_types": ["Trucktok"]})
+        db.save_campaign("b_two", {"title": "B - Two", "content_types": ["Trucktok"], "notion_page_id": "page-2"})
         entries = [
             {
                 "notion_page_id": "page-2", "title": "B - Two", "slug": "b_two",
@@ -549,7 +549,11 @@ class TestScheduledNotionSync:
                 patch("campaign_manager.services.notion.fetch_page_campaign_fields", return_value=None):
             body = client.post("/api/webhooks/notion/sync").get_json()
         meta = db.get_campaign("b_two")
-        assert body["refreshed"] == [] and body["created"] == []
+        # page-2 is a different booking of the same title: its own round
+        # campaign, while the linked b_two keeps its niches and bookings.
+        assert body["refreshed"] == []
+        assert [c["slug"] for c in body["created"]] == ["b_two_round_2"]
+        assert db.get_campaign("b_two_round_2")["notion_page_id"] == "page-2"
         assert meta["content_types"] == ["Keep"] and meta["budget"] == 500
         assert [c["username"] for c in db.get_creators("b_two")] == ["booked"]
 
