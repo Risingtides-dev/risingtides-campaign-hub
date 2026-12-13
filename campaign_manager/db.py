@@ -5,7 +5,9 @@ Falls back to file-based storage if DATABASE_URL is not set.
 """
 from __future__ import annotations
 
+import hashlib
 import math
+import re
 import os
 import threading
 import time
@@ -1072,13 +1074,66 @@ def _canonical_sound_url(value: str) -> Optional[str]:
     return urlunsplit((scheme, host, parsed.path or "/", parsed.query, ""))
 
 
-def _is_round_sibling(other, meta: Dict) -> bool:
+CAMPAIGN_SLUG_MAX = 255  # Campaign.slug is String(255)
+
+
+def round_slug(base_slug: str, number: int) -> str:
+    """``<base>_round_<N>``, trimming the base so the slug fits the column.
+
+    A trimmed base keeps a digest of the full base, so two long bases that
+    differ only past the cut never share a round slug (or a round family).
+    """
+    suffix = f"_round_{number}"
+    if len(base_slug) + len(suffix) <= CAMPAIGN_SLUG_MAX:
+        return base_slug + suffix
+    digest = "_" + hashlib.sha256(base_slug.encode("utf-8")).hexdigest()[:12]
+    return base_slug[:CAMPAIGN_SLUG_MAX - len(suffix) - len(digest)] + digest + suffix
+
+
+_UUID_HEX_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def normalize_notion_page_id(value) -> str:
+    """Canonical CRM page id: a UUID (with or without hyphens) becomes the
+    lowercase hyphenated form; anything else is only stripped."""
+    raw = str(value or "").strip()
+    compact = raw.lower().replace("-", "")
+    if _UUID_HEX_RE.fullmatch(compact):
+        return f"{compact[:8]}-{compact[8:12]}-{compact[12:16]}-{compact[16:20]}-{compact[20:]}"
+    return raw
+
+
+def _notion_page_id_key(value) -> str:
+    """Identity key for comparing page ids stored in either UUID format."""
+    return str(value or "").strip().lower().replace("-", "")
+
+
+def _notion_page_id_matches(page_id: str):
+    """SQL filter matching rows whose stored page id has ``page_id``'s identity."""
+    column_key = func.replace(func.lower(func.trim(Campaign.notion_page_id)), "-", "")
+    return column_key == _notion_page_id_key(page_id)
+
+
+def is_round_of(slug: str, base_slug: str) -> bool:
+    """True when ``slug`` is ``base_slug`` or one of its ``round_slug`` siblings."""
+    if not slug or not base_slug:
+        return False
+    if slug == base_slug:
+        return True
+    match = re.fullmatch(r".*_round_(\d+)", slug)
+    return bool(match) and slug == round_slug(base_slug, int(match.group(1)))
+
+
+def _is_round_sibling(other, meta: Dict, round_family: str) -> bool:
     """True when ``other`` is another round of the same artist+song as ``meta``.
 
     The Notion intake path only relaxes the duplicate-sound guard for a repeat
-    booking: the same artist and song, arriving under a different round or a
-    different CRM page. Any other sound reuse (a different song) is refused.
+    booking: a campaign in the incoming slug's round family with the same
+    artist and song, arriving under a different round or CRM page. Any other
+    sound reuse (a different song, or a campaign outside the family) is refused.
     """
+    if not is_round_of(other.slug or "", round_family):
+        return False
     other_artist = (other.artist or "").strip().lower()
     other_song = (other.song or "").strip().lower()
     meta_artist = (meta.get("artist") or "").strip().lower()
@@ -1087,30 +1142,43 @@ def _is_round_sibling(other, meta: Dict) -> bool:
         return False
     if other_artist != meta_artist or other_song != meta_song:
         return False
+    # Round isolation needs a dated boundary on one shared sound ID; an
+    # undated campaign counts every post, so both bookings would claim the
+    # same delivery. Without both dates and a matching sound ID, refuse.
+    from campaign_manager.utils.helpers import round_start_date
+    if round_start_date(other.start_date) is None or round_start_date(meta.get("start_date")) is None:
+        return False
+    other_sound_id = str(other.sound_id or "").strip()
+    meta_sound_id = str(meta.get("sound_id") or "").strip()
+    if len(meta_sound_id) < 5 or meta_sound_id == "-" or other_sound_id != meta_sound_id:
+        return False
     round_differs = (other.round or "").strip().lower() != (meta.get("round") or "").strip().lower()
-    page_differs = (other.notion_page_id or "") != (meta.get("notion_page_id") or "")
+    page_differs = _notion_page_id_key(other.notion_page_id) != _notion_page_id_key(meta.get("notion_page_id"))
     return round_differs or page_differs
 
 
 def _has_duplicate_campaign_sound_url(session, canonical_url: str, *, exclude_slug: Optional[str] = None,
-                                      allow_round_sibling_for: Optional[Dict] = None) -> bool:
+                                      allow_round_sibling_for: Optional[Dict] = None,
+                                      round_family: Optional[str] = None) -> bool:
     query = session.query(
         Campaign.slug, Campaign.official_sound, Campaign.artist,
         Campaign.song, Campaign.round, Campaign.notion_page_id,
+        Campaign.start_date, Campaign.sound_id,
     )
     if exclude_slug is not None:
         query = query.filter(Campaign.slug != exclude_slug)
     for other in query:
         if _canonical_sound_url(other.official_sound or "") != canonical_url:
             continue
-        if allow_round_sibling_for is not None and _is_round_sibling(other, allow_round_sibling_for):
+        if (allow_round_sibling_for is not None and round_family
+                and _is_round_sibling(other, allow_round_sibling_for, round_family)):
             continue
         return True
     return False
 
 
 def _check_sound_url_write(session, campaign: Campaign, meta: Dict, expected_official_sound: Optional[str],
-                           *, allow_round_sibling_sound: bool = False) -> Optional[str]:
+                           *, round_family: Optional[str] = None) -> Optional[str]:
     """Validate a legacy whole-campaign sound URL write inside its transaction."""
     current = campaign.official_sound or ""
     candidate = meta.get("official_sound") or ""
@@ -1126,7 +1194,7 @@ def _check_sound_url_write(session, campaign: Campaign, meta: Dict, expected_off
         return "missing_revision"
     if _has_duplicate_campaign_sound_url(
         session, canonical, exclude_slug=campaign.slug,
-        allow_round_sibling_for=meta if allow_round_sibling_sound else None,
+        allow_round_sibling_for=meta if round_family else None, round_family=round_family,
     ):
         return "duplicate"
     meta["official_sound"] = canonical
@@ -1149,26 +1217,28 @@ def get_campaign_obj(slug: str) -> Optional[Campaign]:
 
 def get_campaign_by_notion_page_id(page_id: str) -> Optional[Dict]:
     """Get campaign metadata by its Notion CRM page id, or None."""
-    if not page_id:
+    if not _notion_page_id_key(page_id):
         return None
     with get_session() as s:
-        c = s.query(Campaign).filter_by(notion_page_id=page_id).first()
+        # Older rows may hold a padded or unhyphenated id; compare UUID identity.
+        c = s.query(Campaign).filter(_notion_page_id_matches(page_id)).first()
         if not c:
             return None
         return c.to_meta_dict()
 
 
 def save_campaign(slug: str, meta: Dict, *, expected_official_sound: Optional[str] = None,
-                  create_only: bool = False, allow_round_sibling_sound: bool = False):
+                  create_only: bool = False, round_family: Optional[str] = None):
     """Create or update a campaign from a meta dict.
 
     ``create_only`` refuses an existing slug (``exists``) or a CRM page already
     linked to a campaign (``linked``), and reports a competing insert as
     ``exists`` instead of overwriting it.
 
-    ``allow_round_sibling_sound`` lets the Notion intake path reuse a sound
-    for a repeat booking of the same artist+song (new round or new CRM page);
-    every other caller keeps the strict one-sound-per-campaign guard.
+    ``round_family`` (a base slug) lets the Notion intake path reuse a sound
+    held by a campaign of that base slug's round family with the same
+    artist+song (new round or new CRM page); every other caller keeps the
+    strict one-sound-per-campaign guard.
     """
     with get_session() as s:
         candidate_url = _canonical_sound_url(meta.get("official_sound") or "")
@@ -1184,7 +1254,7 @@ def save_campaign(slug: str, meta: Dict, *, expected_official_sound: Optional[st
             if c is not None:
                 return "exists"
             page_id = meta.get("notion_page_id")
-            if page_id and s.query(Campaign.id).filter_by(notion_page_id=page_id).first():
+            if _notion_page_id_key(page_id) and s.query(Campaign.id).filter(_notion_page_id_matches(page_id)).first():
                 return "linked"
         if not c:
             if guarded_sound_write:
@@ -1192,7 +1262,8 @@ def save_campaign(slug: str, meta: Dict, *, expected_official_sound: Optional[st
                     return "conflict"
                 if _has_duplicate_campaign_sound_url(
                     s, candidate_url,
-                    allow_round_sibling_for=meta if allow_round_sibling_sound else None,
+                    allow_round_sibling_for=meta if round_family else None,
+                    round_family=round_family,
                 ):
                     return "duplicate"
                 meta["official_sound"] = candidate_url
@@ -1207,7 +1278,7 @@ def save_campaign(slug: str, meta: Dict, *, expected_official_sound: Optional[st
         else:
             result = _check_sound_url_write(
                 s, c, meta, expected_official_sound,
-                allow_round_sibling_sound=allow_round_sibling_sound,
+                round_family=round_family,
             )
             if result:
                 return result
@@ -1238,7 +1309,7 @@ def save_campaign(slug: str, meta: Dict, *, expected_official_sound: Optional[st
         c.completion_status = meta.get("completion_status", c.completion_status or "none")
         # Use None instead of "" so the unique constraint allows multiple unset values
         raw_notion_id = meta.get("notion_page_id", c.notion_page_id)
-        c.notion_page_id = raw_notion_id if raw_notion_id else None
+        c.notion_page_id = normalize_notion_page_id(raw_notion_id) or None
         c.insta_sound = meta.get("insta_sound", c.insta_sound or "")
         c.tt_artist_label = meta.get("tt_artist_label", c.tt_artist_label or "")
         c.tt_track_name = meta.get("tt_track_name", c.tt_track_name or "")

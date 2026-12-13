@@ -72,16 +72,14 @@ def _round_number(round_value) -> int | None:
     return int(match.group()) if match else None
 
 
+def _is_round_of(slug: str, base_slug: str) -> bool:
+    """True when ``slug`` is ``base_slug`` itself or one of its round siblings."""
+    return _db.is_round_of(slug, base_slug)
+
+
 def _existing_round_siblings(base_slug: str) -> int:
-    """Campaigns that are this title's rounds: base or base_round_<digits>."""
-    prefix = f"{base_slug}_round_"
-    count = 0
-    for slug in _db.get_campaign_slugs():
-        if slug == base_slug:
-            count += 1
-        elif slug.startswith(prefix) and slug[len(prefix):].isdigit():
-            count += 1
-    return count
+    """Campaigns that are this title's rounds: base or its round slugs."""
+    return sum(1 for slug in _db.get_campaign_slugs() if _is_round_of(slug, base_slug))
 
 
 def _resolve_round_slug(base_slug: str, round_value) -> str:
@@ -89,14 +87,20 @@ def _resolve_round_slug(base_slug: str, round_value) -> str:
 
     An explicit CRM round ('Round 2') picks its number; otherwise the next
     free number after the existing rounds (existing count + 1). If that
-    suffix is already taken, keep incrementing so intake never 409s.
+    suffix is already taken, keep incrementing so intake never 409s. The
+    base is trimmed so the slug fits the 255-character column.
     """
     number = _round_number(round_value)
     if not number or number < 2:
         number = _existing_round_siblings(base_slug) + 1
-    while _db.campaign_exists(f"{base_slug}_round_{number}"):
+    while _db.campaign_exists(_db.round_slug(base_slug, number)):
         number += 1
-    return f"{base_slug}_round_{number}"
+    return _db.round_slug(base_slug, number)
+
+
+# A competing booking can claim the chosen slug between allocation and the
+# locked insert; retry allocation a bounded number of times.
+_SLUG_ALLOCATION_ATTEMPTS = 5
 
 
 def _build_campaign_meta(slug: str, entry: dict) -> dict:
@@ -140,54 +144,76 @@ def _intake_campaign(entry: dict) -> dict:
     rows: notion_page_id, title, slug, artist, song, official_sound,
     sound_id, start_date, budget, round, and the extended CRM fields.
     """
-    page_id = (entry.get("notion_page_id") or "").strip()
+    page_id = _db.normalize_notion_page_id(entry.get("notion_page_id"))
     base_slug = (entry.get("slug") or "").strip() or slugify(entry.get("title") or "")
 
-    # Idempotency: the same CRM page is one campaign no matter how often it
-    # arrives (re-sync, or a webhook racing the sync). Never overwrite the
-    # existing row — operator-edited Hub fields stay untouched.
-    if page_id:
-        existing = _db.get_campaign_by_notion_page_id(page_id)
-        if existing:
-            return {"status": "existing", "slug": existing["slug"]}
-
     slug = base_slug
-    took_round_path = False
-    if _db.campaign_exists(slug):
-        # Without a CRM page id we cannot tell a repeat booking from a plain
-        # duplicate, so keep the old slug-uniqueness refusal.
-        if not page_id:
-            return {"status": "conflict", "slug": slug}
-        # A different CRM page with the same title is a repeat booking.
-        slug = _resolve_round_slug(slug, entry.get("round"))
-        took_round_path = True
+    for _attempt in range(_SLUG_ALLOCATION_ATTEMPTS):
+        # Idempotency: the same CRM page is one campaign no matter how often
+        # it arrives (re-sync, or a webhook racing the sync). Never overwrite
+        # the existing row — operator-edited Hub fields stay untouched.
+        if page_id:
+            existing = _db.get_campaign_by_notion_page_id(page_id)
+            if existing:
+                if _is_round_of(existing["slug"], base_slug):
+                    return {"status": "existing", "slug": existing["slug"]}
+                # The page belongs to a campaign under another title: never
+                # create a second campaign for it.
+                return {"status": "skipped", "slug": base_slug, "reason": "CRM row already linked"}
 
-    meta = _build_campaign_meta(slug, entry)
-    sound_url = _db._canonical_sound_url(meta["official_sound"])
-    result = _db.save_campaign(
-        slug, meta,
-        expected_official_sound="" if sound_url is not None else None,
-        create_only=True,
-        # A reused sound is allowed ONLY on the round-suffixed path: a repeat
-        # booking of an existing campaign of the same artist+song (same base
-        # slug resolved to its next _round_N). Any other sound reuse — a
-        # retyped title, or a new page that is not a round of an existing
-        # campaign — is refused as 'duplicate sound URL', exactly like main.
-        allow_round_sibling_sound=took_round_path,
-    )
-    if result not in (None, "updated"):
+        slug = base_slug
+        took_round_path = False
+        if _db.campaign_exists(slug):
+            # Without a CRM page id we cannot tell a repeat booking from a
+            # plain duplicate, so keep the old slug-uniqueness refusal.
+            if not page_id:
+                return {"status": "conflict", "slug": slug}
+            # A legacy row with no recorded page id may be this very CRM page,
+            # so it only gets a sibling when the entry names a strictly later
+            # round than the legacy row's own. Otherwise keep the refusal.
+            legacy = _db.get_campaign(slug) or {}
+            if not _db._notion_page_id_key(legacy.get("notion_page_id")):
+                number = _round_number(entry.get("round"))
+                if not number or number < 2 or number <= (_round_number(legacy.get("round")) or 1):
+                    return {"status": "conflict", "slug": slug}
+            # A different CRM page with the same title is a repeat booking.
+            slug = _resolve_round_slug(slug, entry.get("round"))
+            took_round_path = True
+
+        meta = _build_campaign_meta(slug, entry)
+        # Store the same normalized CRM page id the lookup used.
+        meta["notion_page_id"] = page_id
+        sound_url = _db._canonical_sound_url(meta["official_sound"])
+        result = _db.save_campaign(
+            slug, meta,
+            expected_official_sound="" if sound_url is not None else None,
+            create_only=True,
+            # A reused sound is allowed ONLY on the round-suffixed path, and
+            # only from a campaign in this title's round family with the same
+            # artist+song. Any other reuse is refused as 'duplicate sound URL'.
+            round_family=base_slug if took_round_path else None,
+        )
         if result == "exists":
-            # A competing insert of the same slug landed first.
-            return {"status": "conflict", "slug": slug}
-        if result == "linked":
-            return {"status": "skipped", "slug": slug, "reason": "CRM row already linked"}
-        if result == "duplicate":
-            return {"status": "skipped", "slug": slug, "reason": "duplicate sound URL"}
-        if result in ("conflict", "missing_revision"):
-            return {"status": "skipped", "slug": slug, "reason": "campaign changed during creation"}
-        return {"status": "error", "slug": slug, "reason": "campaign save failed"}
-    _db.save_creators(slug, [])
-    return {"status": "created", "slug": slug}
+            # A competing insert claimed this slug first: recheck page
+            # ownership and allocate again.
+            continue
+        if result not in (None, "updated"):
+            if result == "linked":
+                # A competing intake linked this page after our lookup: if
+                # it is this title's round, the booking already exists.
+                owner = _db.get_campaign_by_notion_page_id(page_id)
+                if owner and _is_round_of(owner["slug"], base_slug):
+                    return {"status": "existing", "slug": owner["slug"]}
+                return {"status": "skipped", "slug": slug, "reason": "CRM row already linked"}
+            if result == "duplicate":
+                return {"status": "skipped", "slug": slug, "reason": "duplicate sound URL"}
+            if result in ("conflict", "missing_revision"):
+                return {"status": "skipped", "slug": slug, "reason": "campaign changed during creation"}
+            return {"status": "error", "slug": slug, "reason": "campaign save failed"}
+        # A new campaign already has an empty roster; never replace it here,
+        # since a booking added after the insert committed would be deleted.
+        return {"status": "created", "slug": slug}
+    return {"status": "conflict", "slug": slug}
 
 
 @webhooks_bp.post("/notion")
@@ -316,7 +342,7 @@ def sync_crm_campaigns(scheduled: bool = False) -> dict:
     refreshed = []
 
     for entry in new_entries:
-        page_id = entry.get("notion_page_id") or ""
+        page_id = _db.normalize_notion_page_id(entry.get("notion_page_id"))
         base_slug = entry["slug"]
 
         # Refresh (not create) when this CRM page was already imported, or when
@@ -330,7 +356,9 @@ def sync_crm_campaigns(scheduled: bool = False) -> dict:
         refresh_slug = None
         if page_id:
             existing_by_page = _db.get_campaign_by_notion_page_id(page_id)
-            if existing_by_page:
+            # A page linked under another title goes to intake, which reports
+            # it as already linked rather than refreshing a renamed campaign.
+            if existing_by_page and _is_round_of(existing_by_page["slug"], base_slug):
                 refresh_slug = existing_by_page["slug"]
         if refresh_slug is None:
             existing = _db.get_campaign(base_slug)
@@ -343,7 +371,7 @@ def sync_crm_campaigns(scheduled: bool = False) -> dict:
             # overwrites them.
             existing = _db.get_campaign(refresh_slug) or {}
             changes = {}
-            if existing.get("notion_page_id") == entry["notion_page_id"]:
+            if _db._notion_page_id_key(existing.get("notion_page_id")) == _db._notion_page_id_key(page_id):
                 entry_types = entry.get("content_types")
                 if (entry_types is not None
                         and sorted(entry_types) != sorted(existing.get("content_types") or [])):
