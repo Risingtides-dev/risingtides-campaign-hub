@@ -100,6 +100,8 @@ TIDES_TRACKER_PUBLIC_BASE = os.environ.get(
 ).rstrip("/")
 
 _HTTP_TIMEOUT_SECONDS = 15
+# Page guard for the cursor loop: 100 videos/page, so 200 pages = 20k videos.
+_MAX_PAGES = 200
 
 
 # ---------------------------------------------------------------------------
@@ -263,6 +265,7 @@ def fetch_campaign_submissions(
         - ``http_4xx`` / ``http_5xx`` — non-200 response
         - ``bad_json``           — 200 but body wasn't JSON
         - ``bad_payload``        — JSON returned but `videos` was not an array
+        - ``pagination``         — `next_cursor` looped or exceeded the page guard
 
     The cron caller (`pull_all_trackers`) buckets these in the audit
     log; this lets us tell "tracker doesn't exist anymore (404)" from
@@ -289,9 +292,60 @@ def fetch_campaign_submissions(
 
     url = f"{TIDES_TRACKER_PUBLIC_BASE}/api/public/{tid}"
 
+    # The public endpoint returns at most 100 videos per response plus a
+    # `next_cursor` (2026-12). Follow the cursor until it runs out. Any page
+    # failing fails the WHOLE fetch: a partial list would silently undercount
+    # (campaigns stuck at exactly 100 posts), which is worse than "unknown".
+    submissions: List[Submission] = []
+    first_payload: Dict[str, Any] = {}
+    status_code = 0
+    cursor = ""
+    seen_cursors: set = set()
+    for _ in range(_MAX_PAGES):
+        page = _fetch_page(url, tid, cursor, timeout)
+        if isinstance(page, TidesTrackerFetchResult):
+            return page
+        payload, status_code = page
+        if not first_payload:
+            first_payload = payload
+        submissions.extend(
+            _parse_submission(v) for v in payload["videos"] if isinstance(v, dict)
+        )
+        cursor = _coerce_str(payload.get("next_cursor")).strip()
+        if not cursor:
+            break
+        if cursor in seen_cursors:
+            return TidesTrackerFetchResult(
+                ok=False, tracker_id=tid,
+                error_kind="pagination",
+                detail=f"next_cursor repeated after {len(submissions)} videos",
+                status_code=status_code,
+            )
+        seen_cursors.add(cursor)
+    else:
+        return TidesTrackerFetchResult(
+            ok=False, tracker_id=tid,
+            error_kind="pagination",
+            detail=f"more than {_MAX_PAGES} pages; stopped at {len(submissions)} videos",
+            status_code=status_code,
+        )
+
+    return TidesTrackerFetchResult(
+        ok=True,
+        tracker_id=tid,
+        submissions=submissions,
+        fetched_at=_coerce_str(first_payload.get("fetched_at")) or datetime.now(timezone.utc).isoformat(),
+        status_code=status_code,
+    )
+
+
+def _fetch_page(url: str, tid: str, cursor: str, timeout: float):
+    """GET one page. Returns ``(payload, status_code)`` or an error result."""
+    params = {"cursor": cursor} if cursor else None
     try:
         resp = requests.get(
             url,
+            params=params,
             timeout=timeout,
             headers={"Accept": "application/json"},
         )
@@ -336,17 +390,7 @@ def fetch_campaign_submissions(
             detail="response missing a `videos` array",
             status_code=resp.status_code,
         )
-
-    videos = payload["videos"]
-    submissions = [_parse_submission(v) for v in videos if isinstance(v, dict)]
-
-    return TidesTrackerFetchResult(
-        ok=True,
-        tracker_id=tid,
-        submissions=submissions,
-        fetched_at=_coerce_str(payload.get("fetched_at")) or datetime.now(timezone.utc).isoformat(),
-        status_code=resp.status_code,
-    )
+    return payload, resp.status_code
 
 
 # ---------------------------------------------------------------------------

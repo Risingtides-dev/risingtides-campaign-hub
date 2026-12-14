@@ -212,19 +212,17 @@ def get_tracked_videos(tracker_id: str, force: bool = False) -> Dict:
 
     url = f"{TIDESTRACKER_PUBLIC_URL.rstrip('/')}/api/public/{tracker_id}"
     try:
-        resp = _requests.get(url, timeout=15, headers={"Accept": "application/json"})
-        resp.raise_for_status()
-        payload = resp.json()
+        payload, videos = _fetch_all_tracked_pages(url)
     except Exception as e:
         result = {
             "ok": False, "tracker_id": tracker_id, "count": 0,
             "urls": set(), "video_ids": set(), "raw_videos": [],
             "error": str(e),
         }
-        # Don't cache failures — retry next call
+        # Don't cache failures — retry next call. A partial list is treated as
+        # a failure too: under-reporting what's in Cobrand re-queues posts.
         return result
 
-    videos = payload.get("videos") or []
     urls: set = set()
     vids: set = set()
     for v in videos:
@@ -246,6 +244,41 @@ def get_tracked_videos(tracker_id: str, force: bool = False) -> Dict:
     }
     _tracker_videos_cache[tracker_id] = (now, result)
     return result
+
+
+# The public endpoint returns at most 100 videos per response plus a
+# `next_cursor` (2026-12). 200 pages = 20k videos, far past any campaign.
+_TRACKER_MAX_PAGES = 200
+
+
+def _fetch_all_tracked_pages(url: str) -> Tuple[Dict, List[Dict]]:
+    """Follow `next_cursor` across every page. Returns (first_payload, videos).
+
+    Raises on any failed page, a repeated cursor, or too many pages, so the
+    caller never mistakes a truncated list for the full one.
+    """
+    videos: List[Dict] = []
+    first: Dict = {}
+    cursor = ""
+    seen: set = set()
+    for _ in range(_TRACKER_MAX_PAGES):
+        params = {"cursor": cursor} if cursor else None
+        resp = _requests.get(url, params=params, timeout=15,
+                             headers={"Accept": "application/json"})
+        resp.raise_for_status()
+        payload = resp.json()
+        if not isinstance(payload, dict):
+            raise ValueError("tracker response was not a JSON object")
+        if not first:
+            first = payload
+        videos.extend(payload.get("videos") or [])
+        cursor = str(payload.get("next_cursor") or "").strip()
+        if not cursor:
+            return first, videos
+        if cursor in seen:
+            raise ValueError(f"next_cursor repeated after {len(videos)} videos")
+        seen.add(cursor)
+    raise ValueError(f"more than {_TRACKER_MAX_PAGES} pages; stopped at {len(videos)} videos")
 
 
 def is_video_tracked(tracker_id: str, video_url: str) -> bool:
