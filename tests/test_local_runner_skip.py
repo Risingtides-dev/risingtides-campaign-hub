@@ -60,6 +60,8 @@ def test_hourly_wrapper_maps_only_noop_to_neutral_status(tmp_path):
         (1, 1, "STATUS:false scrape-exit 1"),
         (77, 77, "STATUS:false export-exit 77"),
         (0, 0, "STATUS:true completed 0"),
+        (124, 124, "STATUS:false scrape-timeout 124"),
+        (125, 125, "STATUS:false scrape-children-unknown 125"),
     ):
         fake = tmp_path / "fake-child"
         fake.write_text("#!/bin/sh\nexit " + str(child_rc) + "\n")
@@ -69,6 +71,11 @@ def test_hourly_wrapper_maps_only_noop_to_neutral_status(tmp_path):
             'stamp(){ print 2026-10-07T19:00:00Z; }\n'
             'write_status(){ print "STATUS:$1 $2 $3"; }\n'
             'fail(){ write_status false "$1" "$2"; exit "$2"; }\n'
+            'keep_tombstone(){ print "TOMBSTONE:$1"; }\n'
+            'bounded_run(){ print "DEADLINE:$1"; shift; "$@"; }\n'
+            'SCRAPE_TIMEOUT=5400\n'
+            'source_sha=' + 'a' * 40 + '\n'
+            'GOOD_SHA_FILE=' + str(tmp_path / 'last-good-sha') + '\n'
         )
         run = subprocess.run(
             [zsh, "-c", prelude + footer],
@@ -76,6 +83,13 @@ def test_hourly_wrapper_maps_only_noop_to_neutral_status(tmp_path):
         )
         assert run.returncode == expected_rc
         assert expected in run.stdout
+        # The scrape always runs under the whole-process-group deadline.
+        assert "DEADLINE:5400" in run.stdout
+        assert ("TOMBSTONE:scrape-children-unknown" in run.stdout) == (child_rc == 125)
+        # Only a finished run becomes the last-known-good revision.
+        good = tmp_path / "last-good-sha"
+        assert good.exists() == (child_rc == 0)
+        good.unlink(missing_ok=True)
         if child_rc == 76:
             assert "STATUS:true completed" not in run.stdout
 
