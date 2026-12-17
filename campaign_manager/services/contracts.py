@@ -33,19 +33,25 @@ def _missing(obj: Any, keys, where: str) -> List[str]:
     return [f"{where} has no '{k}'" for k in keys if k not in obj]
 
 
+TRACKER_PAGE_SIZE = 100
+
+
 def tracker_page(payload: Any, url_keys=("video_url",)) -> List[str]:
-    """GET <tracker>/api/public/<id>: videos[] each with one of `url_keys`,
-    plus next_cursor on every page (null on the last). A renamed paging field
-    would otherwise stop after page one and look complete."""
-    problems = _missing(payload, ("videos", "next_cursor"), "tracker page")
+    """GET <tracker>/api/public/<id>: a videos[] list whose entries carry one
+    of `url_keys`. A full page (100 videos) must also carry next_cursor (null
+    on the last page): without it a renamed paging field would stop after
+    page one and look complete. A short page is complete either way."""
+    problems = _missing(payload, ("videos",), "tracker page")
     if problems:
         return problems
-    if not isinstance(payload["videos"], list):
+    videos = payload["videos"]
+    if not isinstance(videos, list):
         return ["tracker page 'videos' is not a list"]
-    for v in payload["videos"][:5]:
-        if not isinstance(v, dict):
-            problems.append(f"tracker video is {type(v).__name__}, not an object")
-        elif not any(k in v for k in url_keys):
+    if len(videos) >= TRACKER_PAGE_SIZE and "next_cursor" not in payload:
+        problems.append("full tracker page has no 'next_cursor'")
+    entries = [v for v in videos if isinstance(v, dict)][:5]  # junk entries are skipped by the parsers
+    for v in entries:
+        if not any(k in v for k in url_keys):
             problems.append(f"tracker video has none of {', '.join(url_keys)}")
     return problems
 

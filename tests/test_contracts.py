@@ -54,8 +54,13 @@ def test_tracker_pages_follow_the_recorded_contract(monkeypatch):
     assert contracts.take() == {}
 
 
+def _full(p):
+    p["videos"] = (p["videos"] * contracts.TRACKER_PAGE_SIZE)[:contracts.TRACKER_PAGE_SIZE]
+    return p
+
+
 @pytest.mark.parametrize("drift", [
-    lambda p: p.pop("next_cursor"),                            # paging renamed: would stop at page one
+    lambda p: _full(p).pop("next_cursor"),                     # paging renamed: would stop at page one
     lambda p: p.__setitem__("items", p.pop("videos")),         # list renamed: would read as empty
     lambda p: [v.__setitem__("url", v.pop("video_url")) for v in p["videos"]],
 ])
@@ -175,7 +180,7 @@ def test_a_website_only_table_never_stops_the_scrape(monkeypatch):
 
 def test_the_stats_pull_refuses_a_drifted_tracker_page(monkeypatch):
     from campaign_manager.services import tides_tracker
-    page = _json("tracker_page1.json")
+    page = _full(_json("tracker_page1.json"))
     page.pop("next_cursor")
     monkeypatch.setattr(tides_tracker, "_fetch_page", lambda *_a, **_k: (page, 200))
     out = tides_tracker.fetch_campaign_submissions("0b6f3c1e-1d2a-4f5b-9c8d-7e6f5a4b3c2d")
