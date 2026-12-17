@@ -596,3 +596,19 @@ def test_booking_probe_never_downgrades_what_reads_proved(monkeypatch, store):
     fake_web(monkeypatch, {"https://www.tiktok.com/@su4vi3d": profile_page(10221)})
     ah.check_booking("tiktok", "su4vi3d")
     assert _identity("su4vi3d")["label"] == "renamed"
+
+
+def test_read_by_id_without_uploader_still_stores_a_public_url(monkeypatch):
+    import subprocess
+    from src.scrapers import master_tracker
+
+    row = {"url": f"https://www.tiktok.com/@{SEC_OLD}/video/77", "timestamp": 1797519600}
+    monkeypatch.setattr(master_tracker, "enrich_videos_with_sound_ids", lambda *_a: {"ok": 0, "total": 0})
+    monkeypatch.setattr(master_tracker.subprocess, "run", lambda cmd, **_kw: subprocess.CompletedProcess(
+        cmd, 0, stdout=json.dumps(row), stderr=""))
+    [video] = master_tracker.scrape_tiktok_account("@booked", use_cache=False, source=f"tiktokuser:{SEC_OLD}")
+    assert video["url"] == "https://www.tiktok.com/@booked/video/77" and video["account"] == "@booked"
+
+
+def test_stale_unchecked_account_gets_an_action_not_none_yet():
+    assert not ah.next_step("unchecked", "x", stale=True).startswith("None")

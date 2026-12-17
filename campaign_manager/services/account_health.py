@@ -77,14 +77,14 @@ def next_step(label: str, handle: str, current_handle: str = "", platform: str =
     if label == "deleted":
         return (f"Replace this creator. The {site} account @{handle} could not be found "
                 "from the web, Apify or the phone; it was deleted or banned.")
-    if label == "unchecked":
-        return "None yet. The next scrape checks this account."
     if label == "phone_down":
         return "Get the phone fallback running again on the Studio; it is how this account gets read."
     if label == "handle_reused":
         return (f"Ask the creator for their new handle; @{handle} now belongs to a different "
                 "TikTok account and none of our reads lead to theirs.")
     if not stale:
+        if label == "unchecked":
+            return "None yet. The next scrape checks this account."
         if label == "unconfirmed_not_found":
             return (f"None yet. {site}'s public page cannot find @{handle}; the scraper "
                     "double-checks it through Apify and the phone.")

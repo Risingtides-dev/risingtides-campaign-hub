@@ -434,9 +434,12 @@ def scrape_tiktok_account(account: str, start_date: Optional[datetime] = None,
                 # Extract metadata
                 track = video_data.get('track', '') or 'Unknown'
                 artist = video_data.get('artist', '') or (video_data.get('artists', [])[0] if video_data.get('artists') else 'Unknown')
+                # A read by permanent id lists @<secUid> URLs; rebuild the
+                # public form from the post's uploader, else the booked
+                # handle (TikTok resolves a post URL by its id either way).
                 video_url = canonical_tiktok_post_url(
                     video_data.get('webpage_url') or video_data.get('url', ''),
-                    video_data.get('uploader'),
+                    video_data.get('uploader') or username,
                 )
                 if identity is not None and not identity.get("sec_uid"):
                     uid = str(video_data.get('uploader_id') or "").strip()
