@@ -206,6 +206,14 @@ def main() -> int:
                 "empty_creator_rate": summary.get("empty_creator_rate"),
                 "degraded": summary.get("degraded"),
                 "auto_dedupe": summary.get("auto_dedupe"),
+                # Which tier read each account (ytdlp, ytdlp_id, apify, phone)
+                # or why it is still waiting, and what needs a person.
+                "account_tiers": summary.get("account_tiers"),
+                "account_reads": summary.get("account_reads"),
+                "renamed_accounts": summary.get("renamed_accounts"),
+                "apify_fallback": summary.get("apify_fallback"),
+                "account_watchdog": summary.get("account_watchdog"),
+                "self_heal_errors": summary.get("self_heal_errors"),
                 "errors": (
                     summary.get("errors")
                     or ([summary.get("error")] if summary.get("error") else [])

@@ -74,6 +74,18 @@ def _build_test_app():
     return app
 
 
+@pytest.fixture(autouse=True)
+def _no_live_account_network(monkeypatch):
+    """Account-health code must never reach TikTok or Apify from a test."""
+    from campaign_manager.services import account_health, apify_scraper
+
+    def _offline(*_args, **_kwargs):
+        raise ConnectionError("network disabled in tests")
+
+    monkeypatch.setattr(account_health, "_http_get", _offline)
+    monkeypatch.setattr(apify_scraper, "scrape_profiles_by_account", _offline)
+
+
 @pytest.fixture
 def app():
     flask_app = _build_test_app()

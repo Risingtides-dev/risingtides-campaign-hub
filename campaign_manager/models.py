@@ -1186,3 +1186,98 @@ class ClientCampaignSubmission(Base):
     campaign_id = Column(
         Integer, ForeignKey("campaigns.id", ondelete="SET NULL"), unique=True
     )
+
+
+class AccountIdentity(Base):
+    """Permanent identity and read health for one booked social account.
+
+    Keyed by the handle as booked (lowercase, no @). The booked handle is the
+    payout and booking key, so it is never rewritten here: when TikTok says the
+    account now answers to another handle, ``current_handle`` records it and the
+    scraper follows the permanent ``sec_uid`` instead.
+    """
+    __tablename__ = "account_identities"
+    __table_args__ = (
+        UniqueConstraint("platform", "handle", name="uq_account_identity_handle"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    platform = Column(String(20), nullable=False, default="tiktok")
+    handle = Column(String(255), nullable=False, index=True)
+    user_id = Column(String(64), nullable=True, index=True)
+    sec_uid = Column(Text, nullable=True)
+    current_handle = Column(String(255), default="")
+    # ok | not_found | renamed | private | restricted | blocked | rate_limited
+    # | timeout | extractor_broken | unknown | deleted | unchecked
+    label = Column(String(32), default="unchecked")
+    label_detail = Column(Text, default="")
+    last_ok_at = Column(DateTime, nullable=True)
+    last_ok_tier = Column(String(32), default="")
+    last_checked_at = Column(DateTime, nullable=True)
+    fail_streak = Column(Integer, default=0)
+    first_seen_at = Column(DateTime, nullable=True)
+    # Escalation shown to a person, at most once per state: "" or the label
+    # that was escalated. Cleared by the next successful read.
+    escalated_label = Column(String(32), default="")
+    escalated_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, nullable=True)
+
+    def to_dict(self):
+        return {
+            "platform": self.platform or "tiktok",
+            "handle": self.handle or "",
+            "user_id": self.user_id or "",
+            "has_sec_uid": bool(self.sec_uid),
+            "current_handle": self.current_handle or "",
+            "label": self.label or "unchecked",
+            "label_detail": self.label_detail or "",
+            "last_ok_at": self.last_ok_at.isoformat() if self.last_ok_at else None,
+            "last_ok_tier": self.last_ok_tier or "",
+            "last_checked_at": self.last_checked_at.isoformat() if self.last_checked_at else None,
+            "fail_streak": self.fail_streak or 0,
+            "escalated_label": self.escalated_label or "",
+        }
+
+
+class PhoneRecoveryJob(Base):
+    """Accounts the scraper could not read; a phone worker reads them.
+
+    The scraper enqueues (status ``pending``). A phone worker claims a job
+    (``claimed``), then completes it with the posts it read (``done``) or a
+    failure label (``failed``). The next campaign refresh ingests ``done``
+    posts and marks them ``ingested``. A successful scraper read closes any
+    open job for that account (``superseded``).
+    """
+    __tablename__ = "phone_recovery_jobs"
+
+    id = Column(Integer, primary_key=True)
+    platform = Column(String(20), nullable=False, default="tiktok")
+    handle = Column(String(255), nullable=False, index=True)
+    sec_uid = Column(Text, nullable=True)
+    current_handle = Column(String(255), default="")
+    reason = Column(String(32), default="")
+    status = Column(String(20), nullable=False, default="pending", index=True)
+    enqueued_at = Column(DateTime, nullable=False)
+    claimed_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    worker = Column(String(100), default="")
+    result_label = Column(String(32), default="")
+    videos = Column(JSONB, default=list)
+    cron_log_id = Column(Integer, nullable=True)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "platform": self.platform,
+            "handle": self.handle,
+            "sec_uid": self.sec_uid or "",
+            "current_handle": self.current_handle or "",
+            "reason": self.reason or "",
+            "status": self.status,
+            "enqueued_at": self.enqueued_at.isoformat() if self.enqueued_at else None,
+            "claimed_at": self.claimed_at.isoformat() if self.claimed_at else None,
+            "finished_at": self.finished_at.isoformat() if self.finished_at else None,
+            "worker": self.worker or "",
+            "result_label": self.result_label or "",
+            "video_count": len(self.videos or []),
+        }

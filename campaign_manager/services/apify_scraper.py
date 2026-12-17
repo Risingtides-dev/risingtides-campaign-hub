@@ -191,3 +191,54 @@ def scrape_by_sound(
 
     log.info("Apify: got %d videos for sound %s", len(videos), sound_id)
     return videos
+
+
+class ApifyTikTokError(RuntimeError):
+    """The Apify TikTok run did not complete; no account was read by it."""
+
+
+def scrape_profiles_by_account(
+    usernames: List[str],
+    results_per_page: int = 30,
+) -> dict:
+    """Read a few TikTok profiles through Apify and group posts per handle.
+
+    Unlike :func:`scrape_profiles`, a failed run raises
+    :class:`ApifyTikTokError` instead of looking like "no posts", so the
+    caller can tell an Apify outage from an account with nothing new.
+    Returns ``{handle_lower: [video, ...]}``; a handle with no rows is absent.
+    """
+    wanted = [u.strip().lstrip("@").lower() for u in usernames if u and u.strip().lstrip("@")]
+    if not wanted:
+        return {}
+    try:
+        client = _get_client()
+        run = client.actor(ACTOR_ID).call(run_input={
+            "profiles": [f"https://www.tiktok.com/@{u}" for u in wanted],
+            "resultsPerPage": results_per_page,
+            "shouldDownloadCovers": False,
+            "shouldDownloadVideos": False,
+            "shouldDownloadSubtitles": False,
+        })
+        if not run or run.get("status") not in (None, "SUCCEEDED"):
+            raise ApifyTikTokError("apify_run_not_succeeded")
+        items = client.dataset(run["defaultDatasetId"]).list_items().items
+    except ApifyTikTokError:
+        raise
+    except Exception as exc:
+        # Only a fixed code leaves this function: client errors can echo the
+        # request URL, which carries the token.
+        raise ApifyTikTokError(
+            "apify_token_missing" if "APIFY_API_TOKEN" in str(exc) else "apify_call_failed"
+        ) from None
+    by_handle: dict = {}
+    wanted_set = set(wanted)
+    for item in items or []:
+        try:
+            video = _normalize_video(item)
+        except Exception:
+            continue
+        handle = (video.get("account") or "").lstrip("@").lower()
+        if video.get("url") and handle in wanted_set:
+            by_handle.setdefault(handle, []).append(video)
+    return by_handle
