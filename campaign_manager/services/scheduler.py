@@ -88,8 +88,24 @@ def _save_discovered_sounds(slug: str, meta: dict, discovered_sound_ids: list[st
 
 
 def _contract_problems() -> dict:
+    """Upstream format changes for this run's summary: the ones this run hit,
+    plus the ones the web app's tracker stats pull hit (read from its newest
+    audit row), so the Studio alert route raises and clears both."""
     from campaign_manager.services import contracts
-    return contracts.take()
+    problems = contracts.take()
+    try:
+        pull = _db.stats_pull_contract_problems()
+    except Exception as exc:  # noqa: BLE001 - the run summary must still be written
+        pull = [f"could not read the stats pull log, so its format check is unknown: {exc}"[:200]]
+    if pull:
+        problems["tidestracker_stats_pull"] = pull
+    try:
+        stale = _db.stats_pull_staleness()
+    except Exception as exc:  # noqa: BLE001 - the run summary must still be written
+        stale = f"could not read the stats pull log, so its freshness is unknown: {exc}"
+    if stale:
+        problems["tidestracker_stats_pull_stale"] = [stale[:200]]
+    return problems
 
 
 def run_tiktok_freshness_check() -> dict:
