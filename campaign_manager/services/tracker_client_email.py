@@ -443,11 +443,45 @@ def _tracker_name(c: Campaign) -> str:
     return c.title or c.slug
 
 
+def _tracker_holder(tracker_id: str, slug: str) -> str:
+    """Slug of another campaign that already uses this tracker ("" if none)."""
+    with _db.get_session() as s:
+        row = (
+            s.query(Campaign.slug)
+            .filter(Campaign.tracker_campaign_id == tracker_id, Campaign.slug != slug)
+            .first()
+        ) or (
+            s.query(TrackerCampaignLink.campaign_slug)
+            .filter(TrackerCampaignLink.tracker_id == tracker_id, TrackerCampaignLink.campaign_slug != slug)
+            .first()
+        )
+    return row[0] if row else ""
+
+
 def _create_tracker(c: Campaign) -> tuple:
-    from campaign_manager.services.tidestracker import create_tracker_campaign
-    return create_tracker_campaign(
-        name=_tracker_name(c), slug=c.slug, cobrand_share_url=c.cobrand_share_url,
+    """Make the campaign's tracker. When TidesTracker says this Cobrand promotion already has one
+    (the intake job made it but its id never reached the campaign), use that tracker, unless another
+    campaign already uses it: then a person must say which campaign it belongs to."""
+    from campaign_manager.services.tidestracker import (
+        TidesTrackerError, create_tracker_campaign, tracker_url_for,
     )
+    try:
+        return create_tracker_campaign(
+            name=_tracker_name(c), slug=c.slug, cobrand_share_url=c.cobrand_share_url,
+        )
+    except TidesTrackerError as exc:
+        existing = (exc.existing_id or "").strip() if exc.status_code == 409 else ""
+        if not existing:
+            raise
+        holder = _tracker_holder(existing, c.slug)
+        if holder:
+            raise TidesTrackerError(
+                f"this Cobrand promotion is already tracked by tracker {existing}, which campaign "
+                f"{holder} uses; a person must say which campaign it belongs to",
+                status_code=409,
+            ) from exc
+        log.info("tracker email: %s already had tracker %s on TidesTracker; using it", c.slug, existing)
+        return existing, tracker_url_for(existing)
 
 
 def _claim_tracker_create(session, campaign_id: int, at: datetime) -> bool:

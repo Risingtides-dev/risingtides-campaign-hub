@@ -19,9 +19,11 @@ log = logging.getLogger(__name__)
 class TidesTrackerError(Exception):
     """Raised when the TidesTracker API call fails or is unconfigured."""
 
-    def __init__(self, message: str, status_code: int = 502):
+    def __init__(self, message: str, status_code: int = 502, existing_id: str = ""):
         super().__init__(message)
         self.status_code = status_code
+        # 409 from create: the id of the tracker that already follows this Cobrand promotion.
+        self.existing_id = existing_id
 
 
 # Pinned to the canonical TidesTracker domain so the integration can't
@@ -119,6 +121,20 @@ def create_tracker_campaign(
             },
             timeout=15,
         )
+        if resp.status_code == 409:
+            # TidesTracker keeps one active tracker per Cobrand promotion and names it in the reply.
+            try:
+                body = resp.json()
+            except ValueError:
+                body = {}
+            body = body if isinstance(body, dict) else {}
+            existing = body.get("existing")
+            existing_id = existing.get("id") if isinstance(existing, dict) else ""
+            raise TidesTrackerError(
+                str(body.get("error") or "This Cobrand promotion is already tracked"),
+                status_code=409,
+                existing_id=existing_id if isinstance(existing_id, str) else "",
+            )
         resp.raise_for_status()
         result = resp.json()
     except _requests.RequestException as e:
