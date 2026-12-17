@@ -97,7 +97,7 @@ SCRAPE_TABLES = frozenset({
     "account_identities", "campaigns", "creators", "cron_log",
     "internal_creator_group_members", "internal_creators", "internal_scrape_results",
     "internal_video_cache", "internal_video_group_attribution", "matched_videos",
-    "scrape_logs", "tracker_archives", "tracker_campaign_links",
+    "scrape_logs", "tides_tracker_sync_log", "tracker_archives", "tracker_campaign_links",
 })
 
 
@@ -1336,6 +1336,27 @@ def get_session() -> Session:
     if not _SessionLocal:
         raise RuntimeError("Database not initialized. Call db.init() first.")
     return _SessionLocal()
+
+
+def stats_pull_contract_problems() -> List[str]:
+    """Format changes the newest tracker stats pull refused (FAILURES #23).
+
+    The stats pull runs on the web app's scheduler, away from the Studio's
+    alert route. The scrape reads the pull's newest audit row, so the same
+    `hub-contract-*` alert is raised while the problem lasts and closes on
+    the first clean pull."""
+    s = get_session()
+    try:
+        row = (s.query(TidesTrackerSyncLog)
+               .filter(TidesTrackerSyncLog.sync_type == "pull")
+               .order_by(TidesTrackerSyncLog.id.desc())
+               .first())
+        errors = list(row.errors or []) if row is not None else []
+    finally:
+        s.close()
+    details = {str(e.get("detail") or "")[:200] for e in errors
+               if isinstance(e, dict) and e.get("error_kind") == "contract"}
+    return sorted(details)[:3]
 
 
 # ── Campaign CRUD ─────────────────────────────────────────────────────
