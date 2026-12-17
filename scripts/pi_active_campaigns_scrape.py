@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -19,7 +20,6 @@ if str(ROOT) not in sys.path:
 OUTPUT_ROOT = ROOT / "output" / "local-scraper"
 RUNS_ROOT = OUTPUT_ROOT / "agent-runs"
 LOCK_PATH = OUTPUT_ROOT / "active_campaigns_scrape.lock"
-STALE_LOCK_SECONDS = 3 * 60 * 60
 
 
 def now_iso() -> str:
@@ -73,14 +73,58 @@ def pid_is_running(pid: int) -> bool:
         return True
 
 
+def boot_id() -> str:
+    """This boot's identity (macOS kern.bootsessionuuid, Linux boot_id)."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(["sysctl", "-n", "kern.bootsessionuuid"], capture_output=True,
+                             text=True, timeout=5)
+        return out.stdout.strip() if out.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def pid_is_this_scraper(pid: int) -> bool:
+    """A live pid that is no longer this script (pid reuse) does not own the lock."""
+    try:
+        out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return True  # cannot tell: keep the lock (safe side)
+    return out.returncode != 0 or "pi_active_campaigns_scrape" in out.stdout or not out.stdout.strip()
+
+
 def clear_stale_lock() -> bool:
+    """FAILURES #18: the lock belongs to a live owner, never to a clock.
+
+    Lock text is ``<pid> <boot id>``. It is stale only when that process is
+    gone, the machine has rebooted since, or the pid now runs something else.
+    A long run that is still alive keeps its lock however old it is (the
+    wrapper bounds the run's wall time itself).
+    """
     if not LOCK_PATH.exists():
         return False
-    raw = LOCK_PATH.read_text(encoding="utf-8", errors="ignore").strip()
-    pid = int(raw) if raw.isdigit() else 0
-    age = time.time() - LOCK_PATH.stat().st_mtime
-    if (pid and not pid_is_running(pid)) or age > STALE_LOCK_SECONDS:
-        LOCK_PATH.unlink()
+    judged = LOCK_PATH.read_text(encoding="utf-8", errors="ignore")
+    parts = judged.split()
+    pid = int(parts[0]) if parts and parts[0].isdigit() else 0
+    owner_boot = parts[1] if len(parts) > 1 else ""
+    this_boot = boot_id()
+    stale = (
+        not pid
+        or not pid_is_running(pid)
+        or bool(owner_boot and this_boot and owner_boot != this_boot)
+        or not pid_is_this_scraper(pid)
+    )
+    if stale:
+        try:
+            if LOCK_PATH.read_text(encoding="utf-8", errors="ignore") != judged:
+                return False  # another run replaced it; that one is live
+        except FileNotFoundError:
+            return True  # another run cleared it first
+        LOCK_PATH.unlink(missing_ok=True)
         return True
     return False
 
@@ -89,7 +133,7 @@ def acquire_lock() -> int:
     OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
     clear_stale_lock()
     fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    os.write(fd, str(os.getpid()).encode("ascii"))
+    os.write(fd, f"{os.getpid()} {boot_id()}".strip().encode("ascii"))
     return fd
 
 
@@ -108,15 +152,96 @@ def write_json(path: Path, payload: Dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
 
 
+# FAILURES #13: a Hub database the proxy refuses is waited out (about 29
+# minutes in all, inside the wrapper's 90-minute bound), not reported as a
+# failed run. #19: a failed hand-off of links is retried.
+DB_PROBE_WAITS = (10, 30, 60, 120, 300, 300, 300, 300, 300)
+EXPORT_RETRY_WAITS = (15, 45)
+
+# Exit code for "the world was not ready" (database down, schema missing).
+# The wrapper records it as env-unavailable, which never pins old code.
+EXIT_ENV_UNAVAILABLE = 78
+
+
+class EnvironmentUnavailable(RuntimeError):
+    """The run could not start for a reason outside this code."""
+
+
+def fresh_database_url() -> str:
+    """DATABASE_URL as the env files say now, so a rotated proxy host or port
+    is picked up between attempts; the process environment otherwise."""
+    for path in [OUTPUT_ROOT / ".env", OUTPUT_ROOT / "runtime" / "pi_node.env"]:
+        value = parse_env_file(path).get("DATABASE_URL")
+        if value:
+            os.environ["DATABASE_URL"] = value
+            return value
+    return os.environ.get("DATABASE_URL", "")
+
+
+def wait_for_database(url, waits=None, sleep=time.sleep, connect=None) -> Dict[str, Any]:
+    """Connect once per attempt; retry with backoff. Never echoes the URL.
+    `url` may be a callable, read again before every attempt. Every attempt is
+    a new connection, so the host name is resolved again as well. Only a
+    Postgres URL is probed (the Hub database); others are not ours to wait on."""
+    waits = DB_PROBE_WAITS if waits is None else waits
+    url_of = url if callable(url) else (lambda: url)
+    errors: List[str] = []
+    for attempt in range(len(waits) + 1):
+        current = url_of()
+        if connect is None and not current.startswith(("postgres://", "postgresql://", "postgresql+")):
+            return {"ok": True, "attempts": attempt, "errors": errors, "skipped": "not a postgres url"}
+        try:
+            if connect is None:
+                import psycopg2
+                psycopg2.connect(re.sub(r"^postgres(?:ql)?\+\w+://", "postgresql://", current),
+                                 connect_timeout=10).close()
+            else:
+                connect(current)
+            return {"ok": True, "attempts": attempt + 1, "errors": errors}
+        except Exception as exc:  # psycopg2.OperationalError and friends
+            errors.append(type(exc).__name__)
+            if attempt < len(waits):
+                sleep(waits[attempt])
+    return {"ok": False, "attempts": len(waits) + 1, "errors": errors}
+
+
+def probe_url_source():
+    """First attempt: the URL this run started with; later ones: re-read."""
+    calls = []
+
+    def current() -> str:
+        calls.append(1)
+        return os.environ.get("DATABASE_URL", "") if len(calls) == 1 else fresh_database_url()
+    return current
+
+
+def export_queue_with_retry(waits=None, sleep=time.sleep, export=None) -> Dict[str, Any]:
+    waits = EXPORT_RETRY_WAITS if waits is None else waits
+    export = export or export_queue
+    result: Dict[str, Any] = {}
+    for attempt in range(len(waits) + 1):
+        result = export()
+        result["attempts"] = attempt + 1
+        if result.get("ok"):
+            return result
+        if attempt < len(waits):
+            sleep(waits[attempt])
+    return result
+
+
 def export_queue() -> Dict[str, Any]:
     started = time.monotonic()
-    proc = subprocess.run(
-        [sys.executable, "tools/yt-scraper/export_hub_queue_links.py", "--limit", "500"],
-        cwd=str(ROOT),
-        text=True,
-        capture_output=True,
-        timeout=120,
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "tools/yt-scraper/export_hub_queue_links.py", "--limit", "500"],
+            cwd=str(ROOT),
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "returncode": None, "error": "timeout",
+                "duration_seconds": round(time.monotonic() - started, 3)}
     parsed: Dict[str, Any] = {}
     if proc.stdout.strip():
         try:
@@ -181,11 +306,27 @@ def main() -> int:
 
         if not os.environ.get("DATABASE_URL"):
             raise RuntimeError("DATABASE_URL is required for local campaign_refresh")
+        report["database_probe"] = wait_for_database(probe_url_source())
+        if not report["database_probe"]["ok"]:
+            raise EnvironmentUnavailable("Hub database unreachable after "
+                                         f"{report['database_probe']['attempts']} attempts")
 
+        from sqlalchemy.exc import OperationalError
         from campaign_manager import db as _db
         from campaign_manager.services.scheduler import run_campaign_refresh
 
-        _db.init()
+        try:
+            _db.init()
+            # The boot self-heal adds missing columns; anything still missing
+            # would fail mid-run after partial writes, so stop here and name it.
+            drift = _db.schema_drift()
+        except OperationalError as exc:
+            raise EnvironmentUnavailable(
+                "Hub database dropped during start: " + type(getattr(exc, "orig", exc)).__name__) from None
+        report["schema_probe"] = {"ok": not drift, "missing": drift}
+        if drift:
+            raise EnvironmentUnavailable("Hub database is missing " + "; ".join(
+                t + ": " + ", ".join(cols) for t, cols in sorted(drift.items())))
         active_campaigns = _db.list_campaigns(exclude_completed=True)
         report["active_campaigns_excluding_completed"] = len(active_campaigns)
 
@@ -216,11 +357,22 @@ def main() -> int:
                 "self_heal_errors": summary.get("self_heal_errors"),
                 # Every TikTok account the phone tier should read (uncapped).
                 "phone_tier_handles": summary.get("phone_tier_handles"),
+                "sound_repairs": summary.get("sound_repairs"),
+                "sound_candidates": summary.get("sound_candidates"),
                 "errors": (
                     summary.get("errors")
                     or ([summary.get("error")] if summary.get("error") else [])
                 )[:10],
             }
+            # Items that need a person go down the Studio's one alert road
+            # (escalate.sh: phone, Slack, GitHub issue, with receipts); items
+            # that fixed themselves are cleared there.
+            try:
+                from campaign_manager.services import alert_route
+                report["alerts"] = alert_route.route(
+                    alert_route.collect(summary), OUTPUT_ROOT / "hub_alerts_open.json")
+            except Exception as exc:  # alerting must not fail the scrape
+                report["alerts"] = {"error": type(exc).__name__}
             status = refresh_result.get("status")
             report["scrape_outcome"] = status
             # A partial run (some accounts errored but others came back) still
@@ -243,7 +395,7 @@ def main() -> int:
 
         if args.export and not report.get("skipped"):
             core_ok = bool(report["ok"])
-            report["export"] = export_queue()
+            report["export"] = export_queue_with_retry()
             report["ok"] = bool(core_ok and report["export"].get("ok"))
             if core_ok and not report["export"].get("ok"):
                 report["failure_stage"] = "export"
@@ -270,7 +422,21 @@ def main() -> int:
         if args.write_report:
             write_json(run_dir / "report.json", report)
         print(json.dumps(report, indent=2, sort_keys=True, default=str), file=sys.stderr)
-        return 75
+        # Another scrape (a manual run) holds the lock: a skip, not a failure,
+        # so it never pins old code.
+        return 76
+    except EnvironmentUnavailable as exc:
+        report.update({
+            "ok": False,
+            "error": str(exc),
+            "failure_stage": "environment",
+            "finished_at": now_iso(),
+            "duration_seconds": round(time.monotonic() - started, 1),
+        })
+        if args.write_report:
+            write_json(run_dir / "report.json", report)
+        print(json.dumps(report, indent=2, sort_keys=True, default=str), file=sys.stderr)
+        return EXIT_ENV_UNAVAILABLE
     except Exception as exc:
         report.update({
             "ok": False,

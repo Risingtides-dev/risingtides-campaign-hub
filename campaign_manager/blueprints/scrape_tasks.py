@@ -254,14 +254,23 @@ def health():
             "started_at": log.get("started_at") or "",
             "finished_at": log.get("finished_at") or "",
             "degraded": bool(summary.get("degraded", False)),
+            "run_state": summary.get("run_state") or "",
+            "run_state_reason": summary.get("run_state_reason") or "",
+            "tiktok_fetch": summary.get("tiktok_fetch") or "enabled",
             "campaigns_refreshed": summary.get("campaigns_refreshed", 0),
             "total_new_matches": summary.get("total_new_matches", 0),
             "empty_creator_rate": summary.get("empty_creator_rate", 0),
         })
 
+    # The age of the newest GOOD TikTok read (from any host), never just
+    # "some refresh row was written".
+    from datetime import datetime
+    from campaign_manager.db import EST
+    from campaign_manager.services.run_health import freshness, recent_refresh_rows
     return jsonify({
         "last_run": last,
         "history": history,
+        "tiktok_freshness": freshness(recent_refresh_rows(_db), datetime.now(EST).replace(tzinfo=None)),
     })
 
 

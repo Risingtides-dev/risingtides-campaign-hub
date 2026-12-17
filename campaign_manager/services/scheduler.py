@@ -22,7 +22,7 @@ from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 
 from campaign_manager import db as _db
 from campaign_manager.services.apify_instagram import clean_username
-from campaign_manager.utils.helpers import build_round_end_by_slug, round_end_for_video, round_qualified_videos
+from campaign_manager.utils.helpers import build_round_end_by_slug, round_end_for_video, round_qualified_videos, video_post_date
 
 log = logging.getLogger(__name__)
 
@@ -85,6 +85,71 @@ def _save_discovered_sounds(slug: str, meta: dict, discovered_sound_ids: list[st
         if sound_id not in snapshot and sound_id not in additional:
             additional.append(sound_id)
     _db.update_campaign_fields(slug, {"additional_sounds": additional})
+
+
+def run_tiktok_freshness_check() -> dict:
+    """Scheduler entry: never raises."""
+    from campaign_manager.services.run_health import ensure_fresh_tiktok
+    try:
+        result = ensure_fresh_tiktok()
+    except Exception as exc:
+        log.exception("TikTok freshness check failed")
+        return {"action": "error", "error": type(exc).__name__}
+    if result.get("action") == "needs_person":
+        # One post per receipt row; the row's 3 h cooldown bounds repeats.
+        result["slack_delivered"] = _post_tiktok_stale_slack(result)
+    return result
+
+
+def _post_tiktok_stale_slack(result: dict) -> bool:
+    client = _get_slack_client() or _token_slack_client()
+    channel = _get_cron_channel()
+    if not client or not channel:
+        return False
+    age = result.get("age_hours")
+    text = (":rotating_light: *TikTok has not been read for "
+            + (f"{age} hours" if age is not None else "a long time")
+            + "* and the hub could not start a catch-up scrape.\nNext step: "
+            + str(result.get("next_step") or "check the Studio scrape node."))
+    try:
+        client.chat_postMessage(channel=channel, text=text)
+        return True
+    except Exception as e:
+        log.error("CRON: TikTok stale Slack post failed: %s", type(e).__name__)
+        return False
+
+
+def _sound_owners(all_campaigns: list) -> dict:
+    """sound id -> slug of the open campaign registered on it."""
+    from campaign_manager.services.sound_heal import campaign_sound_ids
+    owners: dict = {}
+    for meta in all_campaigns:
+        if meta.get("completion_status") == "completed":
+            continue
+        for sid in campaign_sound_ids(meta):
+            owners.setdefault(sid, meta.get("slug", ""))
+    return owners
+
+
+def _repair_sounds(campaigns: list, all_campaigns: list, lease) -> tuple:
+    """Write sound-field repairs; the run's own metas see them at once."""
+    from campaign_manager.services.sound_heal import repair_campaign_sounds
+    try:
+        updates, candidates = repair_campaign_sounds(campaigns, all_campaigns)
+    except Exception as exc:  # a repair bug must not stop the scrape
+        log.exception("CRON: sound repair failed")
+        return [], [{"slug": "", "reason": "sound_repair_error", "action": f"Fix sound repair: {type(exc).__name__}"}]
+    repairs = []
+    by_slug = {m.get("slug"): m for m in campaigns}
+    for slug, fix in updates.items():
+        note = fix.pop("_note", "")
+        if lease is not None:
+            lease.assert_held()
+        _db.update_campaign_fields(slug, fix)
+        by_slug[slug].update(fix)
+        repairs.append({"slug": slug, "fields": sorted(fix), "note": note})
+        log.info("CRON: repaired sound fields on %s: %s %s", slug, sorted(fix), note)
+    return repairs, candidates
 
 
 # A native subprocess crash (SIGABRT etc.) kills one creator's yt-dlp, not the
@@ -493,6 +558,16 @@ def init_scheduler(
             misfire_grace_time=300,
         )
 
+    # FAILURES #4/#11: a host that cannot read TikTok (Railway) checks every
+    # 30 minutes that the scrape node's last good TikTok read is fresh, and
+    # asks the node for a catch-up run when it is not.
+    if not _tiktok_fetch_enabled():
+        _scheduler.add_job(
+            run_tiktok_freshness_check, "interval", minutes=30,
+            id="tiktok_freshness", replace_existing=True,
+            coalesce=True, max_instances=1, misfire_grace_time=600,
+        )
+
     # Cron-log janitor: reaps cron_log rows stuck in 'running' beyond
     # CRON_REAP_THRESHOLD_MINUTES (default 30). Daemon threads spawned
     # from /api/cron/trigger die on worker recycle and leave their rows
@@ -761,6 +836,10 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
     total_new_matches = 0
     total_videos_checked = 0
     discovered_sound_ids = []
+    sound_repairs: list = []
+    total_fetched_videos = 0
+    total_undated_videos = 0
+    sound_candidates: list = []
     errors = []
     per_campaign = {}
 
@@ -772,6 +851,11 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             wanted = {s for s in only_slugs}
             campaigns = [c for c in campaigns if c.get("slug", "") in wanted]
         campaigns_total = len(campaigns)
+
+        # FAILURES #1: repair sound fields that can match nothing before any
+        # matching runs, and know which open campaign owns each sound.
+        sound_repairs, sound_candidates = _repair_sounds(campaigns, all_campaigns, lease)
+        sound_owners = _sound_owners(all_campaigns)
 
         # Improvement #4: Deduplicate creators across campaigns
         # Scrape each unique creator once, share results across all their campaigns
@@ -885,8 +969,11 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
                 lease.assert_held()
                 result = _refresh_single_campaign(
                     slug, meta, shared_videos=shared_videos, lease=lease,
-                    round_end=round_ends.get(slug),
+                    round_end=round_ends.get(slug), sound_owners=sound_owners,
                 )
+                sound_candidates.extend(result.get("sound_candidates", []))
+                total_fetched_videos += result.get("fetched_videos", 0)
+                total_undated_videos += result.get("undated_videos", 0)
                 campaigns_refreshed += 1
                 total_new_matches += result.get("new_matches", 0)
                 total_videos_checked += result.get("videos_checked", 0)
@@ -963,7 +1050,13 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             if total_creators_scraped > 0
             else 0.0
         )
-        is_degraded = _scrape_run_is_degraded(
+        # FAILURES #5: a date-format change upstream makes every post
+        # "undated", which drops it silently. Most posts undated = alarm.
+        date_parse_failure = total_fetched_videos > 20 and total_undated_videos > total_fetched_videos / 2
+        if date_parse_failure:
+            errors.append(f"date parse: {total_undated_videos} of {total_fetched_videos} fetched posts "
+                          "have no readable post date and were dropped")
+        is_degraded = date_parse_failure or _scrape_run_is_degraded(
             outcome_counts,
             total_creators=total_creators_scraped,
             # With TikTok skipped by design, few or no new videos is
@@ -981,6 +1074,8 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             "total_new_matches": total_new_matches,
             "total_videos_checked": total_videos_checked,
             "discovered_sound_ids": discovered_sound_ids,
+            "sound_repairs": sound_repairs,
+            "sound_candidates": sound_candidates,
             "errors": errors[:10],
             "per_campaign": per_campaign,
             # New observability fields
@@ -1003,7 +1098,11 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             "self_heal_errors": self_heal["self_heal_errors"],
             "phone_tier_handles": self_heal["phone_tier_handles"],
             "tiktok_fetch": "enabled" if tiktok_enabled else "skipped_on_this_host",
+            "fetched_videos": total_fetched_videos,
+            "undated_videos": total_undated_videos,
         }
+        from campaign_manager.services.run_health import run_state
+        summary["run_state"], summary["run_state_reason"] = run_state("completed", summary)
 
         lease.assert_held()
         _db.finish_cron_log(log_id, "completed", summary)
@@ -1023,7 +1122,8 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
         }
 
     except Exception as e:
-        failure_summary = {"error": str(e), "errors": errors[:10]}
+        failure_summary = {"error": str(e), "errors": errors[:10],
+                           "run_state": "failed", "run_state_reason": str(e)[:200]}
         _db.finish_cron_log(log_id, "failed", failure_summary)
         _post_failure_slack("campaign_refresh", str(e))
         log.error("CRON: campaign_refresh failed: %s", e)
@@ -1134,7 +1234,7 @@ def _self_heal_accounts(scrape_outcomes, shared_videos, ig_usernames, ig_outcome
 
 
 def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, lease=None,
-                             round_end=None) -> dict:
+                             round_end=None, sound_owners: dict = None) -> dict:
     """Refresh a single campaign using yt-dlp + HTML sound extraction (free).
 
     Pipeline:
@@ -1237,6 +1337,8 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
 
     # Scope candidates before matching; malformed dates cannot prove round
     # membership. No-start campaigns retain the full legacy candidate set.
+    fetched_videos = len(all_videos)
+    undated_videos = sum(1 for v in all_videos if video_post_date(v) is None)
     all_videos = round_qualified_videos(all_videos, meta.get("start_date"), end_date=round_end)
 
     # Step 3: Match using strategy specified by the campaign.
@@ -1261,6 +1363,19 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
         match_strategy=match_strategy,
     )
     matched.extend(extra_matched)
+
+    # FAILURES #1 backstop: a second "original sound" that many of this
+    # campaign's own booked creators use is the campaign's sound too.
+    from campaign_manager.services.sound_heal import find_unregistered_sounds, register_matches
+    owners = {sid: owner for sid, owner in (sound_owners or {}).items() if owner != slug}
+    cluster_ids, sound_candidates = find_unregistered_sounds(
+        tiktok_videos, matched, usernames, sound_ids, owners,
+        slug=slug, match_strategy=match_strategy,
+    )
+    if cluster_ids:
+        log.info("CRON %s: auto-registered second sound(s) %s", slug, cluster_ids)
+        matched.extend(register_matches(tiktok_videos, set(cluster_ids), matched, usernames))
+        discovered_sound_ids = list(discovered_sound_ids) + cluster_ids
 
     # Auto-add discovered sounds to campaign (only happens in fuzzy mode now)
     if discovered_sound_ids:
@@ -1387,6 +1502,9 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
         "total_matches": len(countable),
         "videos_checked": len(all_videos),
         "discovered_sound_ids": discovered_sound_ids,
+        "sound_candidates": sound_candidates,
+        "fetched_videos": fetched_videos,
+        "undated_videos": undated_videos,
         "strategy_breakdown": strategy_breakdown,
         "new_match_links": new_match_links,
     }

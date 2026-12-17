@@ -227,6 +227,9 @@ def test_renamed_account_is_followed_by_id_and_read_in_the_same_run(monkeypatch,
     ah.heal_tiktok({"su4vi3d": _failed("profile_hidden")}, {}, scrape_fn=scrape, apify_fn=no_apify)
     with db.get_session() as s:
         assert s.query(Creator).filter_by(username="su4vi3d").one().notes.count("@rawdinii") == 1
+        # Following a rename never books the new handle: still one row, the booked one.
+        assert s.query(Creator).count() == 1
+        assert s.query(Creator).filter_by(username="rawdinii").count() == 0
 
 
 def test_hidden_profile_with_same_handle_is_read_by_id(monkeypatch, store):

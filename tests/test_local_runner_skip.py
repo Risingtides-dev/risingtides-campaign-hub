@@ -23,6 +23,7 @@ def test_local_runner_treats_same_type_skip_as_noop(monkeypatch, tmp_path, capsy
     monkeypatch.setattr(runner, "LOCK_PATH", tmp_path / "runner.lock")
     monkeypatch.setattr(runner, "load_local_env",
                         lambda: {"loaded_files": [], "loaded_names": []})
+    monkeypatch.setattr(runner, "EXPORT_RETRY_WAITS", ())  # retries without sleeping
     monkeypatch.setattr(runner, "export_queue",
                         lambda: (_ for _ in ()).throw(AssertionError(
                             "skipped scrape must not export as a fresh run")))
@@ -59,6 +60,7 @@ def test_hourly_wrapper_maps_only_noop_to_neutral_status(tmp_path):
         (76, 0, "STATUS:null skipped 0"),
         (1, 1, "STATUS:false scrape-exit 1"),
         (77, 77, "STATUS:false export-exit 77"),
+        (78, 78, "STATUS:false env-unavailable 78"),
         (0, 0, "STATUS:true completed 0"),
         (124, 124, "STATUS:false scrape-timeout 124"),
         (125, 125, "STATUS:false scrape-children-unknown 125"),
@@ -113,6 +115,7 @@ def test_local_runner_preserves_completed_scrape_when_export_fails(
     monkeypatch.setattr(runner, "LOCK_PATH", tmp_path / "runner.lock")
     monkeypatch.setattr(runner, "load_local_env",
                         lambda: {"loaded_files": [], "loaded_names": []})
+    monkeypatch.setattr(runner, "EXPORT_RETRY_WAITS", ())  # retries without sleeping
     monkeypatch.setattr(runner, "export_queue",
                         lambda: {"ok": False, "returncode": 1})
     monkeypatch.setenv("DATABASE_URL", "test-only-url")

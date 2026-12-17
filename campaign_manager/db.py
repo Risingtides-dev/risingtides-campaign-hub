@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
@@ -90,6 +91,26 @@ def _sync_columns():
                 pass
 
 
+def schema_drift() -> Dict[str, List[str]]:
+    """FAILURES #23: tables/columns the code needs that the database lacks
+    (after the boot self-heal has tried to add them). Read-only."""
+    from sqlalchemy import inspect
+    if _engine is None:
+        return {}
+    insp = inspect(_engine)
+    tables = set(insp.get_table_names())
+    missing: Dict[str, List[str]] = {}
+    for table in Base.metadata.sorted_tables:
+        if table.name not in tables:
+            missing[table.name] = ["<table>"]
+            continue
+        have = {col["name"] for col in insp.get_columns(table.name)}
+        lacking = sorted(c.name for c in table.columns if c.name not in have)
+        if lacking:
+            missing[table.name] = lacking
+    return missing
+
+
 def dialect_insert(table):
     """Dialect-aware INSERT construct for upserts.
 
@@ -119,11 +140,68 @@ def _sql_greatest(current, incoming):
     return fn(func.coalesce(current, 0), func.coalesce(incoming, 0))
 
 
+_ADD_COLUMN = re.compile(r"ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS \"?(\w+)\"?", re.IGNORECASE)
+_SET_DEFAULT = re.compile(r"ALTER TABLE (\w+) ALTER COLUMN (\w+) SET DEFAULT (.+)$", re.IGNORECASE)
+_CREATE_INDEX = re.compile(r"CREATE (?:UNIQUE )?INDEX IF NOT EXISTS (\w+)", re.IGNORECASE)
+
+
+def _ddl_still_needed(session, statement: str) -> bool:
+    """FAILURES #24: schema DDL takes a table lock even when it changes
+    nothing, so a boot behind a long query waited (or timed out). Read the
+    catalog first; only run DDL that would change something."""
+    sa = __import__("sqlalchemy")
+    m = _ADD_COLUMN.match(statement)
+    if m:
+        return session.execute(sa.text(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+            "AND table_name = :t AND column_name = :c"), {"t": m.group(1), "c": m.group(2)}).first() is None
+    m = _SET_DEFAULT.match(statement)
+    if m:
+        current = session.execute(sa.text(
+            "SELECT column_default FROM information_schema.columns WHERE table_schema = current_schema() "
+            "AND table_name = :t AND column_name = :c"), {"t": m.group(1), "c": m.group(2)}).scalar()
+        wanted = m.group(3).split("::")[0].strip().lower()
+        return not (current or "").lower().startswith(wanted)
+    m = _CREATE_INDEX.match(statement)
+    if m:
+        return session.execute(sa.text(
+            "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = :i"),
+            {"i": m.group(1)}).first() is None
+    return True
+
+
+class _RepairSession(Session):
+    """Session for boot schema repair: DDL the catalog shows is already in
+    place is skipped, because Postgres takes the table lock even for
+    `ADD COLUMN IF NOT EXISTS` that changes nothing."""
+
+    def execute(self, statement, params=None, **kw):
+        sql = getattr(statement, "text", None)
+        if isinstance(sql, str) and not _ddl_still_needed(self, sql.strip()):
+            return _SKIPPED_DDL
+        return super().execute(statement, params, **kw)
+
+
+_SKIPPED_DDL = SimpleNamespace(rowcount=0, first=lambda: None, scalar=lambda: None,
+                               fetchall=lambda: [], all=lambda: [])
+
+
+def _run_schema_statements(session, statements) -> int:
+    """Run only the statements still needed, each waiting at most 5 s for a lock."""
+    sa = __import__("sqlalchemy")
+    session.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+    ran = 0
+    for statement in statements:
+        if _ddl_still_needed(session, statement):
+            session.execute(sa.text(statement))
+            ran += 1
+    return ran
+
+
 def _self_heal_chartmetric_columns():
     """Add and normalize the additive Chartmetric campaign columns."""
     try:
         with _SessionLocal() as s:
-            sa = __import__("sqlalchemy")
             statements = (
                 "ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS chartmetric_track_id BIGINT NULL",
                 "ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS chartmetric_link TEXT DEFAULT ''",
@@ -140,8 +218,7 @@ def _self_heal_chartmetric_columns():
                 "UPDATE campaigns SET end_date_auto = FALSE WHERE end_date_auto IS NULL",
                 "ALTER TABLE campaigns ALTER COLUMN end_date_auto SET DEFAULT FALSE",
             )
-            for statement in statements:
-                s.execute(sa.text(statement))
+            _run_schema_statements(s, statements)
             s.commit()
     except Exception:
         pass
@@ -174,13 +251,32 @@ def _self_heal_payout_columns():
     )
     try:
         with _SessionLocal() as s:
-            for statement in statements:
-                s.execute(sa.text(statement))
+            _run_schema_statements(s, statements)
             s.commit()
     except Exception as exc:
         # A concurrent worker may win the CREATE INDEX race; anything else
         # is worth seeing in the logs but must not block boot.
         log.warning("payout column self-heal failed: %s", exc)
+
+
+def _completion_status_schema_verified(version: str) -> bool:
+    """Read-only: is the completion_status migration recorded and intact?"""
+    from sqlalchemy import text
+    try:
+        with _SessionLocal() as s:
+            applied = s.execute(text(
+                "SELECT 1 FROM campaign_schema_migrations WHERE version = :v"), {"v": version}).first()
+            schema = s.execute(text(
+                "SELECT column_default, is_nullable FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = 'campaigns' "
+                "AND column_name = 'completion_status'")).mappings().one_or_none()
+            nulls = s.execute(text(
+                "SELECT COUNT(*) FROM campaigns WHERE completion_status IS NULL")).scalar_one() if schema else 1
+            s.rollback()
+    except Exception:
+        return False
+    return bool(applied and schema and "'none'" in (schema["column_default"] or "")
+                and schema["is_nullable"] == "YES" and not nulls)
 
 
 def _self_heal_completion_status() -> bool:
@@ -209,6 +305,13 @@ def _self_heal_completion_status() -> bool:
     version = "2026_10_04_campaign_completion_status_v1"
     acquired = False
     last_error = None
+    if _completion_status_schema_verified(version):
+        # Already migrated and intact: no DDL, so no table lock at boot.
+        _completion_status_repair_ok = True
+        _completion_status_retry_count = 0
+        _completion_status_retry_after = 0.0
+        _completion_status_verify_after = time.monotonic() + _COMPLETION_STATUS_VERIFY_INTERVAL_SECONDS
+        return True
     try:
         # PostgreSQL's transaction advisory lock has no timeout setting. Poll
         # try-lock instead, with a hard five-second budget, so a wedged boot
@@ -399,6 +502,28 @@ def init(database_url: Optional[str] = None, *, reconcile_schema: bool = True):
 
     if not reconcile_schema:
         return True
+
+    # FAILURES #24: schema repair runs on its own short-lived pool whose
+    # sessions give up on a table lock after 5 s. A busy table then skips that
+    # step (each block below already tolerates failure) instead of blocking
+    # boot, and the queued lock no longer stalls every reader behind it.
+    if getattr(getattr(_engine, "dialect", None), "name", "") == "postgresql":
+        main_engine, main_sessions = _engine, _SessionLocal
+        repair_args = dict(connect_args, options="-c lock_timeout=5000")
+        repair = create_engine(url, pool_size=2, max_overflow=2, hide_parameters=True,
+                               connect_args=repair_args)
+        _engine, _SessionLocal = repair, sessionmaker(bind=repair, class_=_RepairSession)
+        try:
+            return _reconcile_schema()
+        finally:
+            repair.dispose()
+            _engine, _SessionLocal = main_engine, main_sessions
+    return _reconcile_schema()
+
+
+def _reconcile_schema() -> bool:
+    """Create missing tables and run the additive repairs (see init)."""
+    global _engine, _SessionLocal
 
     # Create all tables.
     #
@@ -1686,8 +1811,11 @@ def replace_matched_videos(slug: str, videos: List[Dict]):
                 row.song = vd.get("song", row.song)
                 row.artist = vd.get("artist", row.artist)
                 row.account = vd.get("account", row.account)
-                row.views = int(vd.get("views", row.views) or 0)
-                row.likes = int(vd.get("likes", row.likes) or 0)
+                # FAILURES #9: views and likes only grow on TikTok/IG. A read
+                # that came back 0 or partial must never lower a stored count,
+                # whichever caller wrote it.
+                row.views = max(int(row.views or 0), int(vd.get("views") or 0))
+                row.likes = max(int(row.likes or 0), int(vd.get("likes") or 0))
                 row.upload_date = vd.get("upload_date", row.upload_date)
                 row.timestamp = str(vd.get("timestamp", row.timestamp))
                 if vd.get("music_id"):
@@ -2295,12 +2423,13 @@ def finish_cron_log(log_id: int, status: str, summary: dict):
             s.commit()
 
 
-def get_cron_logs(limit: int = 20, offset: int = 0) -> List[Dict]:
-    """Get paginated cron log history, newest first."""
+def get_cron_logs(limit: int = 20, offset: int = 0, job_type_prefix: Optional[str] = None) -> List[Dict]:
+    """Get paginated cron log history, newest first (optionally one job type)."""
     with get_session() as s:
-        logs = s.query(CronLog)\
-            .order_by(desc(CronLog.started_at))\
-            .offset(offset).limit(limit).all()
+        query = s.query(CronLog)
+        if job_type_prefix:
+            query = query.filter(CronLog.job_type.startswith(job_type_prefix, autoescape=True))
+        logs = query.order_by(desc(CronLog.started_at)).offset(offset).limit(limit).all()
         return [_public_cron_log(l) for l in logs]
 
 
