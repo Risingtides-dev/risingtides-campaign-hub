@@ -207,3 +207,12 @@ def test_schema_probe_names_what_the_database_lacks(monkeypatch):
     drift = db.schema_drift()
     assert drift["account_identities"] == ["<table>"]
     assert "completion_status" in drift["campaigns"] and "slug" not in drift["campaigns"]
+
+
+def test_probe_connects_with_a_libpq_url(tmp_path, monkeypatch):
+    import psycopg2
+    mod = _scrape_script(tmp_path, monkeypatch)
+    used = []
+    monkeypatch.setattr(psycopg2, "connect", lambda url, **_k: used.append(url) or SimpleNamespace(close=lambda: None))
+    out = mod.wait_for_database("postgresql+psycopg2://u@h:5432/hub", waits=())
+    assert out["ok"] is True and used == ["postgresql://u@h:5432/hub"]

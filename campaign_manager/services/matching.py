@@ -173,7 +173,7 @@ def match_videos(
             continue
 
         # Strategy 2b: the same song key once accents and punctuation are
-        # folded away ("Beyoncé" vs "Beyonce", "Too $hort" vs "Too Short").
+        # folded away ("Beyoncé" vs "Beyonce", "Ñengo" vs "Nengo").
         v_song = video.get("song", "") or ""
         if v_song and video.get("artist") and folded_keys and (
                 f"{fold(core_song_name(v_song))} - {fold(video.get('artist'))}" in folded_keys

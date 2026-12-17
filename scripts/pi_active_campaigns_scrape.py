@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -117,7 +118,7 @@ def clear_stale_lock() -> bool:
         or not pid_is_this_scraper(pid)
     )
     if stale:
-        LOCK_PATH.unlink()
+        LOCK_PATH.unlink(missing_ok=True)  # another run may have cleared it first
         return True
     return False
 
@@ -186,7 +187,8 @@ def wait_for_database(url, waits=None, sleep=time.sleep, connect=None) -> Dict[s
         try:
             if connect is None:
                 import psycopg2
-                psycopg2.connect(current, connect_timeout=10).close()
+                psycopg2.connect(re.sub(r"^postgres(?:ql)?\+\w+://", "postgresql://", current),
+                                 connect_timeout=10).close()
             else:
                 connect(current)
             return {"ok": True, "attempts": attempt + 1, "errors": errors}

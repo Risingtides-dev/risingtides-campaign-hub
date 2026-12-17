@@ -24,6 +24,15 @@ def test_post_dates_that_used_to_be_dropped_now_count():
     assert video_post_date({"timestamp": date(2026, 12, 10)}) == date(2026, 12, 10)
 
 
+def test_one_post_gets_one_day_whatever_shape_its_time_has():
+    # 00:30 UTC on 03-01 is still 02-28 in New York; every shape says 03-01.
+    iso = "2026-03-01T00:30:00+00:00"
+    epoch = int(datetime.fromisoformat(iso).timestamp())
+    days = {video_post_date({"timestamp": iso}), video_post_date({"timestamp": epoch}),
+            video_post_date({"timestamp": str(epoch * 1000)}), video_post_date({"upload_date": "20260301"})}
+    assert days == {date(2026, 3, 1)}
+
+
 def test_dates_that_always_parsed_keep_their_day():
     assert video_post_date({"timestamp": "2026-12-01T02:00:00+00:00"}) == date(2026, 12, 1)
     assert video_post_date({"timestamp": datetime(2026, 12, 1, 23, 30)}) == date(2026, 12, 1)

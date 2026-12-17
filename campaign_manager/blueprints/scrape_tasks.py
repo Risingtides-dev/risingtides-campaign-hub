@@ -235,8 +235,7 @@ def queue():
 @scrape_tasks_bp.get("/api/scrape-tasks/health")
 def health():
     """Return cron run health summary for the Scrape Tasks tab."""
-    logs_wide = _db.get_cron_logs(limit=60) or []
-    logs = logs_wide[:10]
+    logs = _db.get_cron_logs(limit=10) or []
 
     # Filter to the campaign refresh job specifically
     refresh_logs = [
@@ -267,11 +266,11 @@ def health():
     # "some refresh row was written".
     from datetime import datetime
     from campaign_manager.db import EST
-    from campaign_manager.services.run_health import freshness
+    from campaign_manager.services.run_health import freshness, recent_refresh_rows
     return jsonify({
         "last_run": last,
         "history": history,
-        "tiktok_freshness": freshness(logs_wide, datetime.now(EST).replace(tzinfo=None)),
+        "tiktok_freshness": freshness(recent_refresh_rows(_db), datetime.now(EST).replace(tzinfo=None)),
     })
 
 

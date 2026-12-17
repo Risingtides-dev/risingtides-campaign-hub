@@ -226,17 +226,6 @@ def round_start_date(value: object) -> date | None:
         return None
 
 
-_POST_TZ = None
-
-
-def _post_tz():
-    global _POST_TZ
-    if _POST_TZ is None:
-        from zoneinfo import ZoneInfo
-        _POST_TZ = ZoneInfo("America/New_York")
-    return _POST_TZ
-
-
 def post_datetime(value: object) -> datetime | None:
     """The one parse boundary for post times (FAILURES #5): an aware UTC
     datetime from a datetime (naive = this host's local time, as
@@ -272,7 +261,9 @@ def post_datetime(value: object) -> datetime | None:
 
 
 def video_post_date(video: Dict) -> date | None:
-    """A post's calendar date (US Eastern, the campaigns' calendar), if trustworthy."""
+    """A post's calendar date, if trustworthy. Epoch times use the UTC day:
+    the day yt-dlp's ``upload_date`` (the old fallback for them) and an ISO
+    "...Z" time already give, so one post never lands on two different days."""
     ts = video.get("timestamp")
     # Inputs that always parsed keep their own calendar date.
     if isinstance(ts, datetime):
@@ -288,7 +279,7 @@ def video_post_date(video: Dict) -> date | None:
     if isinstance(ts, (int, float)) or (isinstance(ts, str) and re.fullmatch(r"\d{9,13}(\.\d+)?", ts.strip())):
         parsed = post_datetime(ts)
         if parsed is not None:
-            return parsed.astimezone(_post_tz()).date()
+            return parsed.date()  # post_datetime returns aware UTC
     upload = video.get("upload_date")
     if isinstance(upload, str) and re.fullmatch(r"\d{8}", upload.strip()):
         try:

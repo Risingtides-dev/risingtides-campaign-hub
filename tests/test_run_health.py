@@ -32,12 +32,40 @@ def test_freshness_ignores_runs_that_did_not_read_tiktok():
     assert rh.freshness([], NOW)["stale"] is True
 
 
+def _of_type(rows, prefix):
+    return [r for r in rows if not prefix or str(r.get("job_type")).startswith(prefix)]
+
+
+def test_only_tiktok_reads_make_a_good_tiktok_read():
+    ig_only = _run(2)
+    ig_only["summary"]["account_reads"] = {"tiktok:a": {"tier": "failed"}, "instagram:b": {"tier": "apify"}}
+    assert rh.is_good_tiktok_run(ig_only) is False
+    ig_only["summary"]["account_reads"]["tiktok:c"] = {"tier": "ytdlp_id"}
+    assert rh.is_good_tiktok_run(ig_only) is True
+
+
+def test_aware_times_are_read_on_the_eastern_clock():
+    from datetime import timezone
+    row = _run(0)
+    row["finished_at"] = datetime(2026, 12, 16, 23, 0, tzinfo=timezone.utc)  # 18:00 Eastern
+    assert rh.freshness([row], NOW)["age_hours"] == 18.0
+    row["finished_at"] = "2026-12-16T23:00:00Z"
+    assert rh.freshness([row], NOW)["age_hours"] == 18.0
+
+
+def test_other_jobs_never_push_the_good_read_out_of_view():
+    noise = [_run(0, job="tracker_sync") for _ in range(80)]
+    db = _DB(noise + [_run(3)])
+    calls, agent = _agent()
+    assert rh.ensure_fresh_tiktok(NOW, db=db, agent=agent)["action"] == "none" and calls == []
+
+
 class _DB:
     def __init__(self, rows):
         self.rows, self.made, self.moves = rows, [], []
 
-    def get_cron_logs(self, limit=20):
-        return self.rows
+    def get_cron_logs(self, limit=20, job_type_prefix=None):
+        return _of_type(self.rows, job_type_prefix)[:limit]
 
     def create_cron_log(self, job, status):
         self.made.append(job)
@@ -87,7 +115,8 @@ def test_health_view_reports_run_state_and_freshness(app, monkeypatch):
     from campaign_manager import db
     rows = [_run(1, fetch="skipped_on_this_host"), _run(4)]
     rows[0]["summary"].update(run_state="ok", run_state_reason="all reads done")
-    monkeypatch.setattr(db, "get_cron_logs", lambda limit=20: rows)
+    monkeypatch.setattr(db, "get_cron_logs",
+                        lambda limit=20, job_type_prefix=None: _of_type(rows, job_type_prefix)[:limit])
     body = app.test_client().get("/api/scrape-tasks/health").get_json()
     assert body["history"][0]["run_state"] == "ok"
     assert body["history"][0]["tiktok_fetch"] == "skipped_on_this_host"

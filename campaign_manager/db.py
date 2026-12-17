@@ -2423,12 +2423,13 @@ def finish_cron_log(log_id: int, status: str, summary: dict):
             s.commit()
 
 
-def get_cron_logs(limit: int = 20, offset: int = 0) -> List[Dict]:
-    """Get paginated cron log history, newest first."""
+def get_cron_logs(limit: int = 20, offset: int = 0, job_type_prefix: Optional[str] = None) -> List[Dict]:
+    """Get paginated cron log history, newest first (optionally one job type)."""
     with get_session() as s:
-        logs = s.query(CronLog)\
-            .order_by(desc(CronLog.started_at))\
-            .offset(offset).limit(limit).all()
+        query = s.query(CronLog)
+        if job_type_prefix:
+            query = query.filter(CronLog.job_type.startswith(job_type_prefix, autoescape=True))
+        logs = query.order_by(desc(CronLog.started_at)).offset(offset).limit(limit).all()
         return [_public_cron_log(l) for l in logs]
 
 

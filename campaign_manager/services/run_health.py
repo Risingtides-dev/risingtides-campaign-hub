@@ -44,12 +44,29 @@ def run_state(status: str, summary: dict) -> Tuple[str, str]:
 
 
 def _when(value) -> Optional[datetime]:
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=None)
-    try:
-        return datetime.fromisoformat(str(value)).replace(tzinfo=None)
-    except (TypeError, ValueError):
-        return None
+    """Naive US Eastern, the clock cron rows and ``now`` use."""
+    if not isinstance(value, datetime):
+        try:
+            value = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+    if value.tzinfo is not None:
+        from campaign_manager.db import EST
+        value = value.astimezone(EST)
+    return value.replace(tzinfo=None)
+
+
+TIKTOK_READ_TIERS = ("ytdlp", "ytdlp_id", "apify")
+
+
+def _tiktok_reads(summary: dict) -> int:
+    """TikTok accounts actually read in this run. ``account_reads`` names the
+    platform per account; older rows without it fall back to the run counts."""
+    reads = summary.get("account_reads")
+    if isinstance(reads, dict):
+        return sum(1 for key, r in reads.items() if str(key).startswith("tiktok:")
+                   and isinstance(r, dict) and r.get("tier") in TIKTOK_READ_TIERS)
+    return int((summary.get("scrape_outcome_counts") or {}).get("ok") or 0)
 
 
 def is_good_tiktok_run(row: dict) -> bool:
@@ -59,7 +76,7 @@ def is_good_tiktok_run(row: dict) -> bool:
     if summary.get("tiktok_fetch") == "skipped_on_this_host":
         return False
     state = summary.get("run_state") or run_state("completed", summary)[0]
-    return state in ("ok", "partial") and int((summary.get("scrape_outcome_counts") or {}).get("ok") or 0) > 0
+    return state in ("ok", "partial") and _tiktok_reads(summary) > 0
 
 
 def freshness(rows: List[dict], now: datetime) -> Dict:
@@ -75,6 +92,12 @@ def freshness(rows: List[dict], now: datetime) -> Dict:
     }
 
 
+def recent_refresh_rows(db) -> List[dict]:
+    """Newest campaign refresh rows, fetched by job type so other jobs can
+    never push a good read out of view."""
+    return db.get_cron_logs(limit=30, job_type_prefix="campaign_refresh") or []
+
+
 def ensure_fresh_tiktok(now: Optional[datetime] = None, *, db=None, agent=None) -> Dict:
     """If the TikTok read is stale, ask the scrape node for a catch-up run."""
     from campaign_manager import db as _default_db
@@ -84,11 +107,11 @@ def ensure_fresh_tiktok(now: Optional[datetime] = None, *, db=None, agent=None) 
     db = db or _default_db
     agent = agent or _default_agent
     now = now or datetime.now(EST).replace(tzinfo=None)
-    rows = db.get_cron_logs(limit=60) or []
-    state = freshness(rows, now)
+    state = freshness(recent_refresh_rows(db), now)
     if not state["stale"]:
         return {**state, "action": "none"}
-    recent = [r for r in rows if r.get("job_type") == CATCHUP_JOB
+    catchups = db.get_cron_logs(limit=5, job_type_prefix=CATCHUP_JOB) or []
+    recent = [r for r in catchups if r.get("job_type") == CATCHUP_JOB
               and (_when(r.get("started_at")) or datetime.min) > now - DISPATCH_COOLDOWN]
     if recent:
         return {**state, "action": "waiting_on_catchup", "catchup_log_id": recent[0].get("id")}
