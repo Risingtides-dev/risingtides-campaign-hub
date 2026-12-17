@@ -58,6 +58,9 @@ def build_sound_sets(meta: dict) -> Tuple[Set[str], Set[str], Set[str]]:
     for sid in (meta.get("additional_sounds") or []):
         if sid:
             sound_ids.add(str(sid))
+    # A sound saved as its TikTok music-page URL still matches by its id.
+    from campaign_manager.services.sound_heal import sound_id_from
+    sound_ids |= {sound_id_from(s) for s in sound_ids} - {""}
 
     # Use TikTok-specific labels when available, fall back to campaign fields
     artist = meta.get("artist", "")
@@ -131,14 +134,23 @@ def match_videos(
     A run that's heavy on `fuzzy` matches in a multi-original-sound-campaign
     setup is a signal that something's drifting.
     """
+    from campaign_manager.services.sound_heal import fold
+
     matched = []
 
-    # Build set of artist name variants to check against
+    # Build set of artist name variants to check against (accent/punct folded)
     artist_variants: Set[str] = set()
     if artist:
-        artist_variants.add(artist.lower().strip())
+        artist_variants.add(fold(artist))
     if tt_artist_label:
-        artist_variants.add(tt_artist_label.lower().strip())
+        artist_variants.add(fold(tt_artist_label))
+    artist_variants.discard("")
+    folded_keys = set()
+    for key in sound_keys:
+        song_part, sep, artist_part = key.partition(" - ")
+        if sep:
+            folded_keys.add(f"{fold(song_part)} - {fold(artist_part)}")
+    folded_words = {w for w in fold(" ".join(sorted(core_song_words))).split() if len(w) > 2}
 
     for video in all_videos:
         # Strategy 1: direct sound_id check (always tried, all modes)
@@ -160,12 +172,22 @@ def match_videos(
             matched.append(v)
             continue
 
-        # Strategy 3: fuzzy word overlap + artist match (LAST RESORT)
+        # Strategy 2b: the same song key once accents and punctuation are
+        # folded away ("Beyoncé" vs "Beyonce", "Too $hort" vs "Too Short").
         v_song = video.get("song", "") or ""
-        v_artists = artist_names(video.get("artist", ""))
+        if v_song and video.get("artist") and folded_keys and (
+                f"{fold(core_song_name(v_song))} - {fold(video.get('artist'))}" in folded_keys
+                or f"{fold(v_song)} - {fold(video.get('artist'))}" in folded_keys):
+            v = dict(video)
+            v["match_strategy"] = "folded_song_key"
+            matched.append(v)
+            continue
+
+        # Strategy 3: fuzzy word overlap + artist match (LAST RESORT)
+        v_artists = {fold(a) for a in artist_names(video.get("artist", ""))}
         if core_song_words and v_song:
-            v_words = set(core_song_name(v_song).split())
-            overlap = core_song_words & v_words
+            v_words = set(fold(core_song_name(v_song)).split())
+            overlap = folded_words & v_words
             if overlap and artist_variants and v_artists & artist_variants:
                 v = dict(video)
                 v["match_strategy"] = "fuzzy_word_overlap"
@@ -203,12 +225,15 @@ def discover_original_sounds(
     if not artist and not tt_artist_label:
         return [], []
 
-    # Build the set of artist names to match against
+    from campaign_manager.services.sound_heal import fold
+
+    # Build the set of artist names to match against (accent/punct folded)
     artist_variants: Set[str] = set()
     if artist:
-        artist_variants.add(artist.lower().strip())
+        artist_variants.add(fold(artist))
     if tt_artist_label:
-        artist_variants.add(tt_artist_label.lower().strip())
+        artist_variants.add(fold(tt_artist_label))
+    artist_variants.discard("")
 
     creator_set = {u.lower() for u in usernames}
     matched_urls = {v.get("url") for v in matched}
@@ -224,11 +249,11 @@ def discover_original_sounds(
             continue
 
         vid_song = (video.get("song", "") or "").lower()
-        vid_artist = (video.get("artist", "") or "").lower().strip()
+        vid_artists = {fold(a) for a in artist_names(video.get("artist", "") or "")}
         vid_music_id = video.get("extracted_sound_id") or video.get("music_id", "")
         is_orig = video.get("is_original_sound", False) or vid_song.startswith("original sound")
 
-        if is_orig and vid_artist in artist_variants and vid_music_id and vid_music_id not in sound_ids:
+        if is_orig and vid_artists & artist_variants and vid_music_id and vid_music_id not in sound_ids:
             v = dict(video)
             v["match_strategy"] = "discovered_original_sound"
             additional.append(v)

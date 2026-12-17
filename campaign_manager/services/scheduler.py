@@ -87,6 +87,39 @@ def _save_discovered_sounds(slug: str, meta: dict, discovered_sound_ids: list[st
     _db.update_campaign_fields(slug, {"additional_sounds": additional})
 
 
+def _sound_owners(all_campaigns: list) -> dict:
+    """sound id -> slug of the open campaign registered on it."""
+    from campaign_manager.services.sound_heal import campaign_sound_ids
+    owners: dict = {}
+    for meta in all_campaigns:
+        if meta.get("completion_status") == "completed":
+            continue
+        for sid in campaign_sound_ids(meta):
+            owners.setdefault(sid, meta.get("slug", ""))
+    return owners
+
+
+def _repair_sounds(campaigns: list, all_campaigns: list, lease) -> tuple:
+    """Write sound-field repairs; the run's own metas see them at once."""
+    from campaign_manager.services.sound_heal import repair_campaign_sounds
+    try:
+        updates, candidates = repair_campaign_sounds(campaigns, all_campaigns)
+    except Exception as exc:  # a repair bug must not stop the scrape
+        log.exception("CRON: sound repair failed")
+        return [], [{"slug": "", "reason": "sound_repair_error", "action": f"Fix sound repair: {type(exc).__name__}"}]
+    repairs = []
+    by_slug = {m.get("slug"): m for m in campaigns}
+    for slug, fix in updates.items():
+        note = fix.pop("_note", "")
+        if lease is not None:
+            lease.assert_held()
+        _db.update_campaign_fields(slug, fix)
+        by_slug[slug].update(fix)
+        repairs.append({"slug": slug, "fields": sorted(fix), "note": note})
+        log.info("CRON: repaired sound fields on %s: %s %s", slug, sorted(fix), note)
+    return repairs, candidates
+
+
 # A native subprocess crash (SIGABRT etc.) kills one creator's yt-dlp, not the
 # fleet. Only a widespread crash rate means the environment itself is broken.
 NATIVE_CRASH_PREFIX = "native subprocess crash: "
@@ -761,6 +794,8 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
     total_new_matches = 0
     total_videos_checked = 0
     discovered_sound_ids = []
+    sound_repairs: list = []
+    sound_candidates: list = []
     errors = []
     per_campaign = {}
 
@@ -772,6 +807,11 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             wanted = {s for s in only_slugs}
             campaigns = [c for c in campaigns if c.get("slug", "") in wanted]
         campaigns_total = len(campaigns)
+
+        # FAILURES #1: repair sound fields that can match nothing before any
+        # matching runs, and know which open campaign owns each sound.
+        sound_repairs, sound_candidates = _repair_sounds(campaigns, all_campaigns, lease)
+        sound_owners = _sound_owners(all_campaigns)
 
         # Improvement #4: Deduplicate creators across campaigns
         # Scrape each unique creator once, share results across all their campaigns
@@ -885,8 +925,9 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
                 lease.assert_held()
                 result = _refresh_single_campaign(
                     slug, meta, shared_videos=shared_videos, lease=lease,
-                    round_end=round_ends.get(slug),
+                    round_end=round_ends.get(slug), sound_owners=sound_owners,
                 )
+                sound_candidates.extend(result.get("sound_candidates", []))
                 campaigns_refreshed += 1
                 total_new_matches += result.get("new_matches", 0)
                 total_videos_checked += result.get("videos_checked", 0)
@@ -981,6 +1022,8 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             "total_new_matches": total_new_matches,
             "total_videos_checked": total_videos_checked,
             "discovered_sound_ids": discovered_sound_ids,
+            "sound_repairs": sound_repairs,
+            "sound_candidates": sound_candidates,
             "errors": errors[:10],
             "per_campaign": per_campaign,
             # New observability fields
@@ -1134,7 +1177,7 @@ def _self_heal_accounts(scrape_outcomes, shared_videos, ig_usernames, ig_outcome
 
 
 def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, lease=None,
-                             round_end=None) -> dict:
+                             round_end=None, sound_owners: dict = None) -> dict:
     """Refresh a single campaign using yt-dlp + HTML sound extraction (free).
 
     Pipeline:
@@ -1262,6 +1305,19 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
     )
     matched.extend(extra_matched)
 
+    # FAILURES #1 backstop: a second "original sound" that many of this
+    # campaign's own booked creators use is the campaign's sound too.
+    from campaign_manager.services.sound_heal import find_unregistered_sounds, register_matches
+    owners = {sid: owner for sid, owner in (sound_owners or {}).items() if owner != slug}
+    cluster_ids, sound_candidates = find_unregistered_sounds(
+        tiktok_videos, matched, usernames, sound_ids, owners,
+        slug=slug, match_strategy=match_strategy,
+    )
+    if cluster_ids:
+        log.info("CRON %s: auto-registered second sound(s) %s", slug, cluster_ids)
+        matched.extend(register_matches(tiktok_videos, set(cluster_ids), matched, usernames))
+        discovered_sound_ids = list(discovered_sound_ids) + cluster_ids
+
     # Auto-add discovered sounds to campaign (only happens in fuzzy mode now)
     if discovered_sound_ids:
         if lease is not None:
@@ -1387,6 +1443,7 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
         "total_matches": len(countable),
         "videos_checked": len(all_videos),
         "discovered_sound_ids": discovered_sound_ids,
+        "sound_candidates": sound_candidates,
         "strategy_breakdown": strategy_breakdown,
         "new_match_links": new_match_links,
     }

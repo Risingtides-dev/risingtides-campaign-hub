@@ -216,11 +216,22 @@ def main() -> int:
                 "self_heal_errors": summary.get("self_heal_errors"),
                 # Every TikTok account the phone tier should read (uncapped).
                 "phone_tier_handles": summary.get("phone_tier_handles"),
+                "sound_repairs": summary.get("sound_repairs"),
+                "sound_candidates": summary.get("sound_candidates"),
                 "errors": (
                     summary.get("errors")
                     or ([summary.get("error")] if summary.get("error") else [])
                 )[:10],
             }
+            # Items that need a person go down the Studio's one alert road
+            # (escalate.sh: phone, Slack, GitHub issue, with receipts); items
+            # that fixed themselves are cleared there.
+            try:
+                from campaign_manager.services import alert_route
+                report["alerts"] = alert_route.route(
+                    alert_route.collect(summary), OUTPUT_ROOT / "hub_alerts_open.json")
+            except Exception as exc:  # alerting must not fail the scrape
+                report["alerts"] = {"error": type(exc).__name__}
             status = refresh_result.get("status")
             report["scrape_outcome"] = status
             # A partial run (some accounts errored but others came back) still
