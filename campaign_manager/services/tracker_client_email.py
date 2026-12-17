@@ -476,14 +476,13 @@ def heal_missing_pieces(
     without anyone pressing anything.
     """
     from campaign_manager.services import client_campaign_autolink, notion
-    from campaign_manager.services.tidestracker import TidesTrackerError
 
     now = now or datetime.now
     page_fields = page_fields or notion.fetch_page_campaign_fields
     crm_entries = crm_entries or client_campaign_autolink.fetch_crm_entries
     make_tracker = make_tracker or _create_tracker
     summary = {"email_filled": 0, "tracker_created": 0, "waiting": 0}
-    crm = None  # read at most once per tick, and only when needed
+    crm, crm_read = None, False  # read at most once per tick, and only when needed
 
     with _db.get_session() as s:
         ids = _pending_ids(s, cfg, now())
@@ -503,8 +502,8 @@ def heal_missing_pieces(
                         email = first_address(fields.get("client_email"))
                         why = "Key Contact Email is empty on its Notion CRM page"
                 else:
-                    if crm is None:
-                        crm = crm_entries()
+                    if not crm_read:
+                        crm, crm_read = crm_entries(), True
                     email = _crm_match_email(c, crm or [])
                     why = ("no Notion CRM page is linked and the CRM could not be read" if crm is None
                            else "no Notion CRM page is linked and no single CRM entry matches it")
@@ -541,8 +540,8 @@ def heal_missing_pieces(
                 })
                 summary["tracker_created"] += 1
                 log.info("tracker email: made the tracker for %s", snapshot.slug)
-            except TidesTrackerError as exc:
-                # The tracker service said no: release the claim so the next tick retries.
+            except Exception as exc:  # TidesTrackerError, a bad reply, or a DB error
+                # Release the claim so the next tick retries; a stuck claim would mean no email ever.
                 with _db.get_session() as s:
                     s.query(Campaign).filter(Campaign.id == campaign_id).update(
                         {Campaign.tracker_autocreate_at: None}, synchronize_session=False)

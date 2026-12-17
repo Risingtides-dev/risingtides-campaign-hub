@@ -189,6 +189,33 @@ def test_tracker_service_refusal_is_retried_next_tick(db):
     assert len(send.calls) == 1
 
 
+def test_unexpected_tracker_error_releases_the_claim_too(db):
+    _add(db, email="c@label.com", tracker_id=None)
+    results = iter([KeyError("id"), ("uuid-3", "")])
+
+    def make(c):
+        r = next(results)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    send = Sender()
+    clock = Clock(NEW + timedelta(hours=1))
+    tce.run_tracker_email_pass(cfg=_cfg(), send=send, heal=_heal(make_tracker=make), now=clock)
+    tce.run_tracker_email_pass(cfg=_cfg(), send=send, heal=_heal(make_tracker=make), now=clock)
+    assert len(send.calls) == 1 and "uuid-3" in send.calls[0]["text"]
+
+
+def test_unreadable_crm_is_read_once_per_tick(db):
+    _add(db, "a1", page=None)
+    _add(db, "a2", page=None, artist="Other")
+    reads = []
+    heal = _heal(crm_entries=lambda: reads.append(1))  # returns None: unreadable
+    tce.run_tracker_email_pass(cfg=_cfg(), send=Sender(), heal=heal, now=Clock(NEW))
+    assert reads == [1]
+    assert "could not be read" in _get(db, "a1").tracker_email_error
+
+
 def test_no_cobrand_link_is_named_as_the_missing_piece(db):
     _add(db, email="c@label.com", tracker_id=None, cobrand="")
     tce.run_tracker_email_pass(cfg=_cfg(), send=Sender(), heal=_heal(),
