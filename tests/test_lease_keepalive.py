@@ -61,7 +61,7 @@ def test_without_a_heartbeat_the_same_step_loses_the_lock():
         lease.stop()
 
 
-def test_a_heartbeat_failure_is_reported_as_lock_loss():
+def test_a_dead_connection_is_still_reported_as_lock_loss():
     conn = _IdleDroppingConnection(idle=0.3)
     conn.dead = True
     lease = db._ScrapeJobLease(conn, 42, key=7, heartbeat_secs=0.02)
@@ -71,6 +71,43 @@ def test_a_heartbeat_failure_is_reported_as_lock_loss():
             lease.assert_held()
     finally:
         lease.stop()
+
+
+def test_one_heartbeat_hiccup_does_not_end_the_lease():
+    conn = _IdleDroppingConnection(idle=5)
+    real = conn.execute
+    calls = {"n": 0}
+
+    def flaky(statement, params=None):
+        if "SELECT 1" == str(statement) and calls["n"] == 0:
+            calls["n"] += 1
+            raise ConnectionError("statement timeout")
+        return real(statement, params)
+
+    conn.execute = flaky
+    lease = db._ScrapeJobLease(conn, 42, key=7, heartbeat_secs=0.02)
+    try:
+        time.sleep(0.2)
+        lease.assert_held()
+    finally:
+        lease.stop()
+    assert calls["n"] == 1
+
+
+def test_a_stuck_heartbeat_never_shares_the_connection(monkeypatch):
+    release = threading.Event()
+
+    class Stuck(_IdleDroppingConnection):
+        def execute(self, statement, params=None):
+            if str(statement) == "SELECT 1":
+                release.wait(5)
+            return super().execute(statement, params)
+
+    monkeypatch.setattr(db, "LEASE_STOP_WAIT_SECS", 0.1)
+    lease = db._ScrapeJobLease(Stuck(idle=60), 42, key=7, heartbeat_secs=0.01)
+    time.sleep(0.05)
+    assert lease.stop() is False
+    release.set()
 
 
 def test_postgres_engine_turns_on_tcp_keepalives(monkeypatch):

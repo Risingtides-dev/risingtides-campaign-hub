@@ -914,6 +914,8 @@ class ScrapeJobLockLost(RuntimeError):
 # The lock session sends a tiny query this often while the scrape runs, so no
 # proxy ever sees it idle (12-17: lost after ~9.5 idle minutes).
 LEASE_HEARTBEAT_SECS = 60
+# Longer than a dead socket takes to fail under the TCP keepalives (~80 s).
+LEASE_STOP_WAIT_SECS = 100
 
 
 class _ScrapeJobLease:
@@ -942,15 +944,21 @@ class _ScrapeJobLease:
                 try:
                     self.connection.execute(text("SELECT 1"))
                     self.connection.commit()
-                except Exception as exc:  # assert_held reports it on the main thread
+                    self._beat_error = None
+                except Exception as exc:
+                    # Keep beating: a brief hiccup must not end the lease.
+                    # assert_held's own check decides whether the lock is held.
                     self._beat_error = exc
-                    return
 
-    def stop(self) -> None:
-        """Stop the heartbeat; the caller then owns the connection again."""
+    def stop(self) -> bool:
+        """Stop the heartbeat. True when the caller owns the connection again;
+        False when a heartbeat query is still stuck on a dead network, so the
+        caller must not touch the connection (invalidate it instead)."""
         self._stop.set()
         if self._beat is not None and self._beat is not threading.current_thread():
-            self._beat.join(timeout=30)
+            self._beat.join(timeout=LEASE_STOP_WAIT_SECS)
+            return not self._beat.is_alive()
+        return True
 
     def assert_held(self):
         """Detect lock loss after a long external scrape, before writes."""
@@ -964,8 +972,6 @@ class _ScrapeJobLease:
                 raise ScrapeJobLockLost("local scrape job lock descriptor lost") from exc
 
     def _assert_connection_held(self):
-        if self._beat_error is not None:
-            raise ScrapeJobLockLost("scrape job lock connection lost") from self._beat_error
         try:
             actual_pid = self.connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
             if actual_pid != self.backend_pid:
@@ -1052,8 +1058,11 @@ def scrape_job_lease(job_type: str):
                                     backend_start=backend_start) if acquired else None
             yield lease
         finally:
-            if lease is not None:
-                lease.stop()
+            if lease is not None and not lease.stop():
+                # A heartbeat is stuck on a dead socket: never share the
+                # connection with it. Dropping it frees the lock server-side.
+                connection.invalidate()
+                acquired = False
             if acquired:
                 try:
                     actual_pid = connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
