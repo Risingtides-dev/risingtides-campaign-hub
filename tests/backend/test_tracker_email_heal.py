@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
+import requests
+
 from campaign_manager.models import Campaign, CronLog
 from campaign_manager.services import tracker_client_email as tce
 from campaign_manager.services.tidestracker import TidesTrackerError
@@ -316,3 +318,59 @@ def test_command_line_pass_runs_in_utc_whatever_the_machine_clock(monkeypatch):
     finally:
         monkeypatch.delenv("TZ")
         time.tzset()
+
+
+# --- tracker already exists on TidesTracker ---------------------------------
+# The intake job can make the tracker and then fail to save it on the campaign. Asking again gets
+# "409: this Cobrand promotion is already tracked" with the existing tracker in the reply. The job
+# must take that tracker (when no other campaign uses it) instead of waiting for it forever.
+
+EXISTING = "9f1c2d3e-0000-4000-8000-00000000abcd"
+
+
+def _tracker_409(monkeypatch, existing=EXISTING):
+    from unittest.mock import MagicMock
+    from campaign_manager.services import tidestracker
+
+    resp = MagicMock()
+    resp.status_code = 409
+    resp.json.return_value = {
+        "error": "This Cobrand promotion is already tracked as \"Artist - Song\"",
+        "existing": {"id": existing, "name": "Artist - Song", "slug": "c1"},
+    }
+    resp.raise_for_status.side_effect = requests.HTTPError("409 Client Error: Conflict")
+    posts = []
+    monkeypatch.setattr(tidestracker, "_config",
+                        lambda: ("https://tracker.test/api", "key", "https://risingtides-tracker.com"))
+    monkeypatch.setattr(tidestracker._requests, "post", lambda *a, **kw: posts.append(kw) or resp)
+    return posts
+
+
+def test_already_tracked_promotion_reuses_the_existing_tracker_and_sends(db, monkeypatch):
+    _add(db, email="c@label.com", tracker_id=None)
+    posts = _tracker_409(monkeypatch)
+    send = Sender()
+    clock = Clock(NEW + timedelta(hours=1))
+    heal = _heal(make_tracker=tce._create_tracker)
+    tce.run_tracker_email_pass(cfg=_cfg(), send=send, heal=heal, now=clock)
+    c = _get(db)
+    assert len(posts) == 1
+    assert c.tracker_campaign_id == EXISTING
+    assert c.tracker_url == "https://risingtides-tracker.com/" + EXISTING
+    assert len(send.calls) == 1 and EXISTING in send.calls[0]["text"]
+    tce.run_tracker_email_pass(cfg=_cfg(), send=send, heal=heal, now=clock)
+    assert len(send.calls) == 1 and len(posts) == 1
+
+
+def test_already_tracked_promotion_used_by_another_campaign_is_not_taken(db, monkeypatch):
+    _add(db, "other", email="x@label.com", tracker_id=EXISTING, page="page-2")
+    _add(db, email="c@label.com", tracker_id=None)
+    _tracker_409(monkeypatch)
+    send = Sender()
+    clock = Clock(NEW + timedelta(hours=1))
+    tce.run_tracker_email_pass(cfg=_cfg(), send=send, heal=_heal(make_tracker=tce._create_tracker), now=clock)
+    c = _get(db)
+    assert not c.tracker_campaign_id
+    assert "other" in c.tracker_email_error and "already tracked" in c.tracker_email_error
+    assert not any(m["to"] == "c@label.com" for m in send.calls)
+    assert c.tracker_autocreate_at is None  # claim released: tried again next tick
