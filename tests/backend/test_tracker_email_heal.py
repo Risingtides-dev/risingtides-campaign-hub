@@ -297,3 +297,22 @@ def test_notion_page_fields_carry_the_key_contact_email(monkeypatch):
     monkeypatch.setattr(notion, "_get_api_key", lambda: "k")
     monkeypatch.setattr(notion.requests, "get", lambda *a, **k: R())
     assert notion.fetch_page_campaign_fields("p1")["client_email"] == "m@label.com"
+
+
+def test_command_line_pass_runs_in_utc_whatever_the_machine_clock(monkeypatch):
+    import time
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    for k, v in {"TRACKER_EMAIL_ENABLED": "true", "TRACKER_EMAIL_SINCE": "2026-12-17T16:53:00+00:00",
+                 "TRACKER_EMAIL_FROM": "noreply@example.test", "CLOUDFLARE_ACCOUNT_ID": "a",
+                 "CLOUDFLARE_EMAIL_API_TOKEN": "t"}.items():
+        monkeypatch.setenv(k, v)
+    seen = []
+    monkeypatch.setattr(tce._db, "init", lambda *a, **k: True)
+    monkeypatch.setattr(tce, "run_tracker_email_pass", lambda: seen.append(tce.load_config().since) or {})
+    try:
+        assert tce.main() == 0
+        assert seen == [datetime(2026, 12, 17, 16, 53)]  # not 11:53 Eastern
+    finally:
+        monkeypatch.delenv("TZ")
+        time.tzset()
