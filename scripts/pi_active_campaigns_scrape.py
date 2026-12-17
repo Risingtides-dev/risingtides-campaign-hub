@@ -214,6 +214,8 @@ def main() -> int:
                 "apify_fallback": summary.get("apify_fallback"),
                 "account_watchdog": summary.get("account_watchdog"),
                 "self_heal_errors": summary.get("self_heal_errors"),
+                # Every TikTok account the phone tier should read (uncapped).
+                "phone_tier_handles": summary.get("phone_tier_handles"),
                 "errors": (
                     summary.get("errors")
                     or ([summary.get("error")] if summary.get("error") else [])

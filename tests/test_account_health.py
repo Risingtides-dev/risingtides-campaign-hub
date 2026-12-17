@@ -14,7 +14,7 @@ import pytest
 
 from campaign_manager import db
 from campaign_manager.models import (
-    AccountIdentity, Campaign, Creator, MatchedVideo, PhoneRecoveryJob,
+    AccountIdentity, Campaign, Creator, MatchedVideo,
 )
 from campaign_manager.services import account_health as ah
 from campaign_manager.services.matching import merge_matched_videos
@@ -150,6 +150,11 @@ def test_renamed_post_is_the_same_match_not_a_new_one():
 
 # ── heal pass (sqlite DB from the app fixture) ───────────────────────
 
+@pytest.fixture(autouse=True)
+def _no_phone_dir(monkeypatch, tmp_path):
+    monkeypatch.setenv("BURNER_FALLBACK_HOME", str(tmp_path / "no-phone"))
+
+
 @pytest.fixture
 def store(app):
     with db.get_session() as s:
@@ -243,34 +248,119 @@ def test_hidden_profile_with_same_handle_is_read_by_id(monkeypatch, store):
     }
 
 
-def test_deleted_account_escalates_once_and_clears_on_read(monkeypatch, store):
+NO_PHONE_VERDICT = {"present": True, "line": "burner-fallback 0/1, queued 0", "stuck": False,
+                    "stopped": False, "gone": []}
+
+
+def test_one_logged_out_not_found_is_never_a_verdict(monkeypatch, store):
+    # TikTok served 10221 for @thoughtswithred to a blocked host while the
+    # account was live. Without a second vantage it stays unconfirmed.
     _book(store, "gone")
     post = _hold_post(store, "gone", 1)
     fake_web(monkeypatch, {"https://www.tiktok.com/@gone": profile_page(10221), post: (404, "")})
-    result = ah.heal_tiktok({"gone": _failed("profile_hidden")}, {},
-                            scrape_fn=no_apify, apify_fn=no_apify)
-    assert result.reads["gone"]["label"] == "deleted"
-    assert result.reads["gone"]["status"] == "failed"
-    assert "Replace this creator" in result.reads["gone"]["next_step"]
-    with db.get_session() as s:
-        assert s.query(PhoneRecoveryJob).count() == 0  # a phone cannot read a deleted account
+    result = ah.heal_tiktok({"gone": _failed("profile_hidden")}, {}, scrape_fn=no_apify,
+                            apify_fn=lambda _h: {}, phone=NO_PHONE_VERDICT)
+    assert result.reads["gone"]["label"] == "unconfirmed_not_found"
+    assert result.reads["gone"]["status"] == "pending_phone"
+    assert "double-checks" in result.reads["gone"]["next_step"]
+    assert ah.watchdog({"tiktok": ["gone"]}, phone=NO_PHONE_VERDICT)["new_alerts"] == []
 
-    first = ah.watchdog({"tiktok": ["gone"]}, {("tiktok", "gone"): ["live"]})
-    assert [(a["account"], a["label"], a["campaigns"]) for a in first["new_alerts"]] == [("@gone", "deleted", ["live"])]
+
+def test_deleted_needs_web_apify_and_phone_then_escalates_once_and_clears(monkeypatch, store):
+    _book(store, "gone")
+    post = _hold_post(store, "gone", 1)
+    fake_web(monkeypatch, {"https://www.tiktok.com/@gone": profile_page(10221), post: (404, "")})
+    phone = dict(NO_PHONE_VERDICT, gone=["gone"])
+    sent = []
+    result = ah.heal_tiktok({"gone": _failed("profile_hidden")}, {}, scrape_fn=no_apify,
+                            apify_fn=lambda h: sent.append(h) or {}, phone=phone)
+    assert sent == [["gone"]]  # Apify was the second vantage before the verdict
+    assert result.reads["gone"]["label"] == "deleted" and result.reads["gone"]["status"] == "failed"
+    assert "Replace this creator" in result.reads["gone"]["next_step"]
+
+    first = ah.watchdog({"tiktok": ["gone"]}, {("tiktok", "gone"): ["live"]}, phone=phone)
+    assert [(a["account"], a["reason"], a["campaigns"]) for a in first["new_alerts"]] == [
+        ("@gone", "deleted", ["live"])]
     assert "Replace this creator" in first["new_alerts"][0]["next_step"]
-    second = ah.watchdog({"tiktok": ["gone"]})
+    second = ah.watchdog({"tiktok": ["gone"]}, phone=phone)
     assert second["new_alerts"] == [] and len(second["open_alerts"]) == 1
 
     ah.record_read_ok("tiktok", "gone", "ytdlp")
-    third = ah.watchdog({"tiktok": ["gone"]})
+    third = ah.watchdog({"tiktok": ["gone"]}, phone=phone)
     assert third["open_alerts"] == [] and _identity("gone")["escalated_label"] == ""
 
 
-def test_unknown_handle_with_no_posts_asks_to_check_spelling(monkeypatch, store):
-    fake_web(monkeypatch, {"https://www.tiktok.com/@typo": profile_page(10221)})
-    result = ah.heal_tiktok({"typo": _failed("profile_hidden")}, {}, scrape_fn=no_apify, apify_fn=no_apify)
-    assert result.reads["typo"]["label"] == "not_found"
-    assert "Check the handle" in result.reads["typo"]["next_step"]
+def test_phone_verdict_never_overrides_a_read_by_id(monkeypatch, store):
+    # The phone parked @su4vi3d as gone (app search finds no exact match),
+    # but the account was renamed: the read by id wins and nothing escalates.
+    post = _hold_post(store, "su4vi3d", 7713027040810781974)
+    fake_web(monkeypatch, {
+        "https://www.tiktok.com/@su4vi3d": profile_page(10221),
+        post: post_page("rawdinii", "7500333336273060886", SEC_OLD),
+    })
+
+    def scrape(account, **kwargs):
+        kwargs["identity"].update(current_handle="rawdinii")
+        return []
+
+    phone = dict(NO_PHONE_VERDICT, gone=["su4vi3d"])
+    result = ah.heal_tiktok({"su4vi3d": _failed("profile_hidden")}, {}, scrape_fn=scrape,
+                            apify_fn=no_apify, phone=phone)
+    assert result.reads["su4vi3d"]["label"] == "renamed"
+    assert ah.watchdog({"tiktok": ["su4vi3d"]}, phone=phone)["open_alerts"] == []
+
+
+def test_post_author_alone_does_not_rename(monkeypatch, store):
+    # A post page names a new author, but the read by id fails: no rename is
+    # recorded and no note is written.
+    _book(store, "old")
+    post = _hold_post(store, "old", 5)
+    fake_web(monkeypatch, {"https://www.tiktok.com/@old": profile_page(10221),
+                           post: post_page("new", "9", SEC_OLD)})
+
+    def scrape(account, **kwargs):
+        raise TikTokScrapeError("blocked")
+
+    result = ah.heal_tiktok({"old": _failed("profile_hidden")}, {}, scrape_fn=scrape,
+                            apify_fn=lambda _h: {}, phone=NO_PHONE_VERDICT)
+    assert result.reads["old"]["status"] == "pending_phone" and result.renamed == []
+    with db.get_session() as s:
+        assert s.query(Creator).filter_by(username="old").one().notes == ""
+
+
+def test_stale_account_escalates_after_24h_with_its_next_step(store):
+    long_ago = ah._now() - timedelta(hours=30)
+    ah.record_failure("tiktok", "shy", "private", now=long_ago)
+    [alert] = ah.watchdog({"tiktok": ["shy"]}, phone=NO_PHONE_VERDICT)["new_alerts"]
+    assert alert["reason"] == "private" and "make the account public" in alert["next_step"]
+
+
+def test_stale_account_names_a_stopped_phone_tier(store):
+    long_ago = ah._now() - timedelta(hours=30)
+    ah.record_failure("tiktok", "wait", "blocked", now=long_ago)
+    phone = dict(NO_PHONE_VERDICT, stopped=True, line="burner-fallback 0/1, queued 1 STOPPED (see STOPPED)")
+    [alert] = ah.watchdog({"tiktok": ["wait"]}, phone=phone)["new_alerts"]
+    assert "phone fallback running again" in alert["next_step"] and "STOPPED" in alert["next_step"]
+
+
+def test_recent_failure_is_waiting_not_alerting(store):
+    ah.record_failure("tiktok", "fresh", "blocked")
+    watch = ah.watchdog({"tiktok": ["fresh"]}, phone=NO_PHONE_VERDICT)
+    assert watch["new_alerts"] == [] and watch["waiting_on_automatic_steps"] == 1
+
+
+def test_phone_tier_state_reads_the_workers_files(monkeypatch, tmp_path):
+    monkeypatch.setenv("BURNER_FALLBACK_HOME", str(tmp_path))
+    assert ah.phone_tier_state() == {"present": False, "line": "", "stuck": False,
+                                     "stopped": False, "gone": []}
+    (tmp_path / "status.line").write_text(
+        "burner-fallback 0/1, queued 2, oldest pending 40 min, last wake 10:00 ET STUCK\n")
+    (tmp_path / "state.json").write_text(json.dumps({"gone": {"@Su4vi3d": "2026-12-24", "x": "2026-12-24"}}))
+    state = ah.phone_tier_state()
+    assert state["present"] and state["stuck"] and not state["stopped"]
+    assert state["gone"] == ["su4vi3d", "x"]
+    (tmp_path / "state.json").write_text("not json")
+    assert ah.phone_tier_state()["gone"] == []
 
 
 def test_transient_failures_go_to_apify_with_a_cap_then_the_phone(monkeypatch, store):
@@ -284,13 +374,11 @@ def test_transient_failures_go_to_apify_with_a_cap_then_the_phone(monkeypatch, s
 
     outcomes = {"a": _failed("blocked"), "b": _failed("rate_limited")}
     shared = {}
-    result = ah.heal_tiktok(outcomes, shared, scrape_fn=no_apify, apify_fn=apify)
+    result = ah.heal_tiktok(outcomes, shared, scrape_fn=no_apify, apify_fn=apify, phone=NO_PHONE_VERDICT)
     assert sent == [["a"]]  # only missed accounts, never more than the cap
     assert result.reads["a"]["tier"] == "apify" and outcomes["a"]["status"] == "ok"
     assert result.reads["b"]["status"] == "pending_phone" and result.apify_skipped_cap == 1
-    with db.get_session() as s:
-        job = s.query(PhoneRecoveryJob).one()
-        assert (job.handle, job.status, job.reason) == ("b", "pending", "rate_limited")
+    assert outcomes["b"]["error"] == "source_fetch_failed:rate_limited"
 
 
 def test_private_account_skips_apify_and_queues_for_phone(monkeypatch, store):
@@ -319,57 +407,6 @@ def test_reused_handle_is_not_trusted_and_the_booked_account_is_followed(monkeyp
     assert _identity("swap")["user_id"] == "111"
 
 
-def test_phone_hook_round_trip_feeds_the_next_run(monkeypatch, store):
-    fake_web(monkeypatch, {"https://www.tiktok.com/@p": (403, "")})
-    ah.heal_tiktok({"p": _failed("restricted")}, {}, scrape_fn=no_apify,
-                   apify_fn=lambda _h: {})
-    [job] = ah.claim_phone_jobs("burner-1")
-    assert job["handle"] == "p" and job["status"] == "claimed"
-    ah.complete_phone_job(job["id"], videos=[
-        {"url": "https://www.tiktok.com/@p/video/4", "timestamp": "2026-12-17T10:00:00+00:00", "views": 7},
-        {"url": "javascript:alert(1)", "timestamp": "2026-12-17T10:00:00"},
-        {"url": "https://www.tiktok.com/@p/video/5", "timestamp": "not a date"},
-    ])
-    shared = {}
-    outcomes = {"p": _failed("restricted")}
-    result = ah.heal_tiktok(outcomes, shared, scrape_fn=no_apify, apify_fn=no_apify)
-    assert result.reads["p"]["tier"] == "phone"
-    assert [v["url"] for v in shared["p"]] == ["https://www.tiktok.com/@p/video/4"]
-    assert shared["p"][0]["account"] == "@p"
-    with db.get_session() as s:
-        assert s.query(PhoneRecoveryJob).one().status == "ingested"
-
-
-def test_phone_failure_private_escalates_with_one_action(monkeypatch, store):
-    fake_web(monkeypatch, {"https://www.tiktok.com/@locked": profile_page(10222)})
-    ah.heal_tiktok({"locked": _failed("profile_hidden")}, {}, scrape_fn=no_apify, apify_fn=no_apify)
-    [job] = ah.claim_phone_jobs("burner-1")
-    ah.complete_phone_job(job["id"], failure_label="private")
-    result = ah.heal_tiktok({"locked": _failed("profile_hidden")}, {}, scrape_fn=no_apify, apify_fn=no_apify)
-    assert result.reads["locked"]["label"] == "private_unreadable"
-    alerts = ah.watchdog({"tiktok": ["locked"]})["new_alerts"]
-    assert alerts[0]["label"] == "private_unreadable"
-    assert "make the account public" in alerts[0]["next_step"]
-
-
-def test_stuck_phone_queue_says_so_and_names_the_action(store):
-    long_ago = ah._now() - timedelta(hours=30)
-    ah.record_failure("tiktok", "wait", "blocked", now=long_ago)
-    ah.enqueue_phone("tiktok", "wait", "blocked", now=long_ago)
-    status = ah.phone_queue_status()
-    assert status["stuck"] and status["line"].startswith("phone_recovery live 0/1, queued 1, oldest pending 30h")
-    assert status["line"].endswith("STUCK")
-    [alert] = ah.watchdog({"tiktok": ["wait"]})["new_alerts"]
-    assert alert["label"] == "phone_stuck" and "Start the phone recovery worker" in alert["next_step"]
-
-
-def test_recent_failure_with_a_draining_queue_is_not_an_alert(store):
-    ah.record_failure("tiktok", "fresh", "blocked")
-    ah.enqueue_phone("tiktok", "fresh", "blocked")
-    watch = ah.watchdog({"tiktok": ["fresh"]})
-    assert watch["new_alerts"] == [] and watch["waiting_on_automatic_steps"] == 1
-
-
 def test_instagram_failure_is_queued_and_success_recorded(store):
     result = ah.heal_instagram({"good", "bad"}, {
         "good": {"status": "ok"}, "bad": {"status": "error", "error": "instagram scrape failed: APIFY_API_TOKEN is not set"},
@@ -385,7 +422,8 @@ def test_heal_without_database_reports_instead_of_raising(monkeypatch):
     monkeypatch.setattr(db, "_SessionLocal", None)
     fake_web(monkeypatch, {})
     result = ah.heal_tiktok({"x": _failed("blocked")}, {}, scrape_fn=no_apify, apify_fn=lambda _h: {})
-    assert result.reads["x"]["status"] == "failed"
+    # The phone tier still gets it: it reads the run report, not the database.
+    assert result.reads["x"]["status"] == "pending_phone"
     assert any(e.startswith("load identities") for e in result.errors)
 
 
@@ -394,12 +432,14 @@ def test_heal_without_database_reports_instead_of_raising(monkeypatch):
 def test_booking_check_flags_missing_and_private_accounts(monkeypatch, store):
     fake_web(monkeypatch, {
         "https://www.tiktok.com/@nobody": profile_page(10221),
-        "https://www.tiktok.com/@shy": profile_page(10222),
+        "https://www.tiktok.com/@shy": profile_page(0, {"id": "4", "secUid": "MS4wShy",
+                                                        "uniqueId": "shy", "privateAccount": True}),
         "https://www.tiktok.com/@fine": profile_page(0, {"id": "3", "secUid": "MS4wFine",
                                                          "uniqueId": "fine", "privateAccount": False}),
     })
-    assert ah.check_booking("tiktok", "@Nobody")["label"] == "not_found"
+    assert ah.check_booking("tiktok", "@Nobody")["label"] == "unconfirmed_not_found"
     assert "private" in ah.check_booking("tiktok", "shy")["message"]
+    assert _identity("shy")["label"] == "private"
     assert ah.check_booking("tiktok", "fine")["label"] == "ok"
     assert _identity("fine")["sec_uid"] == "MS4wFine"
     flags = ah.account_flags([("tiktok", "nobody"), ("tiktok", "shy"), ("tiktok", "fine")])
@@ -459,6 +499,8 @@ def test_campaign_refresh_counts_healed_accounts_and_reports_tiers(monkeypatch, 
     assert summary["renamed_accounts"][0]["current"] == "rawdinii"
     assert summary["self_heal_errors"] == []
     assert "identity" not in summary["scrape_outcomes"]["su4vi3d"]
+    assert not any(str(e).startswith("@su4vi3d") for e in summary["errors"])
+    assert summary["phone_tier_handles"] == []
     assert seen["su4vi3d"][0]["url"].endswith("/video/1")
 
 
@@ -470,9 +512,9 @@ def test_account_alert_names_account_reason_and_next_step(monkeypatch):
                         lambda: SimpleNamespace(chat_postMessage=lambda **kw: sent.append(kw["text"])))
     monkeypatch.setenv("SLACK_CRON_CHANNEL", "C1")
     ok = scheduler._post_account_alerts_slack({"new_alerts": [{
-        "platform": "tiktok", "account": "@gone", "reason": "deleted", "label": "deleted",
+        "platform": "tiktok", "account": "@gone", "reason": "deleted",
         "next_step": "Replace this creator. The TikTok account @gone was deleted or banned.",
         "campaigns": ["live"],
-    }], "phone_queue": {"stuck": False}}, [])
+    }]}, [])
     assert ok is True
     assert "@gone (TT, deleted): Replace this creator." in sent[0] and "Campaigns: live" in sent[0]

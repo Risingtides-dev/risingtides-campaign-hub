@@ -855,6 +855,10 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             start_date=earliest_start, log_id=log_id,
             campaigns_by_account=campaigns_by_account,
         )
+        # Healed accounts leave the error list; still-failing ones lead it.
+        errors[:] = self_heal["account_errors"] + [
+            e for e in errors if not _ACCOUNT_ERROR.match(str(e))
+        ]
 
         # Roll up scrape outcome distribution
         outcome_counts = {"ok": 0, "empty": 0, "error": 0}
@@ -985,6 +989,7 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             "apify_fallback": self_heal["apify_fallback"],
             "account_watchdog": self_heal["account_watchdog"],
             "self_heal_errors": self_heal["self_heal_errors"],
+            "phone_tier_handles": self_heal["phone_tier_handles"],
         }
 
         lease.assert_held()
@@ -1016,6 +1021,9 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
         }
 
 
+_ACCOUNT_ERROR = re.compile(r"^@[A-Za-z0-9_.]+: ")
+
+
 def _self_heal_accounts(scrape_outcomes, shared_videos, ig_usernames, ig_outcomes, *,
                         start_date, log_id, campaigns_by_account) -> dict:
     """Run the account heal pass and watchdog; never raises.
@@ -1034,7 +1042,7 @@ def _self_heal_accounts(scrape_outcomes, shared_videos, ig_usernames, ig_outcome
             scrape_fn, _ = _import_scraper()
             tt = ah.heal_tiktok(
                 scrape_outcomes, shared_videos, start_date=start_date,
-                scrape_fn=scrape_fn, cron_log_id=log_id, video_limit=DEFAULT_VIDEO_LIMIT,
+                scrape_fn=scrape_fn, video_limit=DEFAULT_VIDEO_LIMIT,
             )
             reads.update({f"tiktok:{h}": r for h, r in tt.reads.items()})
             renamed = tt.renamed
@@ -1047,11 +1055,8 @@ def _self_heal_accounts(scrape_outcomes, shared_videos, ig_usernames, ig_outcome
             outcome.pop("identity", None)
     if ig_usernames:
         try:
-            ig = ah.heal_instagram(ig_usernames, ig_outcomes, cron_log_id=log_id)
+            ig = ah.heal_instagram(ig_usernames, ig_outcomes)
             for name, r in ig.reads.items():
-                videos = r.pop("videos", None)
-                if videos:
-                    shared_videos[_shared_key("instagram", name)] = videos
                 reads[f"instagram:{name}"] = r
             errors.extend(ig.errors)
         except Exception as e:
@@ -1074,9 +1079,20 @@ def _self_heal_accounts(scrape_outcomes, shared_videos, ig_usernames, ig_outcome
     except Exception as e:
         errors.append(f"watchdog: {type(e).__name__}")
         log.error("CRON: account watchdog failed: %s", type(e).__name__)
-    if watch.get("new_alerts") or errors or (watch.get("phone_queue") or {}).get("stuck"):
+    if watch.get("new_alerts") or errors:
         watch["slack_delivered"] = _post_account_alerts_slack(watch, errors)
+    # The phone tier reads still-failing accounts from these lines, so they
+    # carry the settled label and come first (the report keeps ten errors).
+    account_errors = sorted(
+        f"@{name}: {o.get('error')}" for name, o in scrape_outcomes.items()
+        if o.get("status") in ("error", "native_crash") and o.get("error")
+    )
     return {
+        "account_errors": account_errors,
+        "phone_tier_handles": sorted(
+            k.split(":", 1)[1] for k, r in reads.items()
+            if k.startswith("tiktok:") and r.get("status") == "pending_phone"
+        ),
         "account_reads": reads,
         "account_tiers": tiers,
         "renamed_accounts": renamed,
@@ -1783,7 +1799,6 @@ def _post_account_alerts_slack(watch: dict, heal_errors: list) -> bool:
     if not client or not channel:
         return False
     alerts = watch.get("new_alerts") or []
-    queue = watch.get("phone_queue") or {}
     lines = []
     if alerts:
         lines.append(f":rotating_light: *{len(alerts)} booked account(s) need a person*")
@@ -1791,8 +1806,6 @@ def _post_account_alerts_slack(watch: dict, heal_errors: list) -> bool:
             where = ", ".join(a.get("campaigns") or []) or "no active campaign"
             site = "IG" if a.get("platform") == "instagram" else "TT"
             lines.append(f"- {a['account']} ({site}, {a.get('reason')}): {a['next_step']} Campaigns: {where}")
-    if queue.get("stuck"):
-        lines.append(f":warning: {queue.get('line')}")
     if heal_errors:
         lines.append(":warning: Self-heal step failed: " + "; ".join(heal_errors[:5])
                      + ". Next step: check the scraper run log.")

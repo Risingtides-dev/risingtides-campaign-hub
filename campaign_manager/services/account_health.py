@@ -7,14 +7,17 @@ module fixes what it can inside the same run and only escalates true dead ends:
    permanent ``user_id`` and ``sec_uid``. A handle that stops working is read
    by ``sec_uid`` instead, and a renamed account is followed to its new handle.
 2. Correct labels. yt-dlp cannot tell a deleted, renamed, private or hidden
-   profile apart, so a failed read is settled by TikTok's own answer: the
-   profile page status (10221 = no such handle, 10222 = private) and, for a
-   missing handle, the author of a post we already hold.
+   profile apart, so a failed read is settled by TikTok's own answers: the
+   profile page status (10222 = private; 10221/10202 = "no account under this
+   handle", which TikTok also serves to blocked hosts, so it is only ever
+   ``unconfirmed_not_found``) and the author of a post we already hold.
 3. Fallback chain per account: yt-dlp by handle -> yt-dlp by permanent id ->
-   Apify (missed accounts only, capped per run) -> phone recovery queue.
-4. Watchdog. Accounts with no read for 24 hours are escalated only when no
-   automatic step is left, once per state, with the one action a person must
-   take. A later successful read clears it.
+   Apify (missed accounts only, capped per run) -> the phone tier
+   (burner-fallback, which reads the run report's still-failing accounts).
+   "Deleted" needs the web, Apify and the signed-in phone to all fail.
+4. Watchdog. Every automatic tier runs before it looks. It names an account
+   only when it is confirmed deleted or has had no read for 24 hours, once per
+   state, with the one action a person must take. A later read clears it.
 
 The booked handle (``creators.username``) is the booking and payout key, so it
 is never rewritten here. The identity row records the current handle, the
@@ -33,19 +36,13 @@ from typing import Callable, Dict, Iterable, List, Optional
 log = logging.getLogger(__name__)
 
 STALE_AFTER = timedelta(hours=24)
-PHONE_STUCK_AFTER = timedelta(hours=6)
 DEFAULT_APIFY_CAP = 25
 PROBE_TIMEOUT_SECS = 15
 BOOKING_PROBE_TIMEOUT_SECS = 6
 POSTS_TO_RESOLVE = 3
 
-# Labels a person must act on: no automatic step can read these accounts.
-TERMINAL_LABELS = {"deleted", "not_found", "private_unreadable"}
-# Labels the phone reader can still try (it views as a signed-in person).
-PHONE_LABELS = {
-    "private", "restricted", "blocked", "rate_limited", "timeout",
-    "extractor_broken", "profile_hidden", "unknown", "apify_failed",
-}
+# Labels a person must act on at once: confirmed by more than one vantage.
+TERMINAL_LABELS = {"deleted"}
 
 
 def _now() -> datetime:
@@ -60,8 +57,12 @@ def _norm(handle: str) -> str:
     return (handle or "").strip().lstrip("@").lower()
 
 
-def next_step(label: str, handle: str, current_handle: str = "", platform: str = "tiktok") -> str:
-    """The one action that follows from a label, in plain words."""
+def next_step(label: str, handle: str, current_handle: str = "", platform: str = "tiktok",
+              *, stale: bool = False) -> str:
+    """The one action that follows from a label, in plain words.
+
+    ``stale`` means every automatic tier has failed for 24 hours.
+    """
     site = "Instagram" if platform == "instagram" else "TikTok"
     if label == "ok":
         return "None. Read fine."
@@ -69,20 +70,31 @@ def next_step(label: str, handle: str, current_handle: str = "", platform: str =
         return (f"None. The {site} handle changed to @{current_handle}; "
                 "the scraper follows it automatically.")
     if label == "deleted":
-        return f"Replace this creator. The {site} account @{handle} was deleted or banned."
-    if label == "not_found":
-        return (f"Check the handle with the creator. {site} has no account @{handle} "
-                "and we hold no post that leads to a new handle.")
-    if label == "private_unreadable":
-        return (f"Ask @{handle} to make the account public. It is private and the "
-                "phone reader could not see it either.")
-    if label == "phone_stuck":
-        return "Start the phone recovery worker. Its queue has not been picked up."
+        return (f"Replace this creator. The {site} account @{handle} could not be found "
+                "from the web, Apify or the phone; it was deleted or banned.")
     if label == "unchecked":
         return "None yet. The next scrape checks this account."
-    if label in PHONE_LABELS:
-        return "None yet. Retried automatically; queued for the phone reader."
-    return "None yet. Retried automatically on the next run."
+    if label == "phone_down":
+        return "Get the phone fallback running again on the Studio; it is how this account gets read."
+    if not stale:
+        if label == "unconfirmed_not_found":
+            return (f"None yet. {site}'s public page cannot find @{handle}; the scraper "
+                    "double-checks it through Apify and the phone.")
+        if label == "private":
+            return (f"None yet, but @{handle} is private, so it may not be readable. "
+                    "The phone tries it.")
+        return "None yet. Retried automatically, then by the phone."
+    if label == "private":
+        return f"Ask @{handle} to make the account public; no reader could see it for 24 hours."
+    if label == "unconfirmed_not_found":
+        return (f"Ask the creator for their current handle and fix it on the campaign; "
+                f"nothing could find @{handle} for 24 hours.")
+    if label in ("blocked", "rate_limited", "timeout"):
+        return (f"{site} has refused our reads of @{handle} for 24 hours; check the Studio's "
+                "network and the Apify account.")
+    if label == "apify_failed":
+        return "Check the Apify account and token; Instagram reads have failed for 24 hours."
+    return f"Look at the scraper run report for @{handle}; no tier could read it for 24 hours."
 
 
 # ── TikTok public pages ───────────────────────────────────────────────
@@ -274,8 +286,6 @@ def _apply_ids(row, user_id: str = "", sec_uid: str = "", current_handle: str = 
 def record_read_ok(platform: str, handle: str, tier: str, *, user_id: str = "",
                    sec_uid: str = "", current_handle: str = "",
                    now: Optional[datetime] = None) -> None:
-    from campaign_manager.models import PhoneRecoveryJob
-
     now = now or _now()
     handle = _norm(handle)
     with _session() as s:
@@ -291,11 +301,6 @@ def record_read_ok(platform: str, handle: str, tier: str, *, user_id: str = "",
         row.escalated_label = ""
         row.escalated_at = None
         row.updated_at = now
-        s.query(PhoneRecoveryJob).filter(
-            PhoneRecoveryJob.platform == platform,
-            PhoneRecoveryJob.handle == handle,
-            PhoneRecoveryJob.status.in_(("pending", "claimed")),
-        ).update({"status": "superseded", "finished_at": now}, synchronize_session=False)
         s.commit()
 
 
@@ -375,157 +380,43 @@ def add_rename_note(handle: str, current_handle: str, user_id: str, now: Optiona
     return changed
 
 
-# ── Phone recovery queue (the hook the burner-phone worker fills) ─────
+# ── Phone tier (the burner-phone fallback on the Studio) ──────────────
+#
+# The phone tier is a separate worker (burner-fallback). It reads the run
+# report's ``cron_log.errors`` ("@handle: source_fetch_failed:<label>"), opens
+# each still-failing account on a phone, merges the posts into the scraper's
+# account cache and refreshes those campaigns. Its state file says which
+# handles it could not find on two different days ("gone"); that is the second,
+# signed-in vantage this module needs before calling an account deleted.
 
-def enqueue_phone(platform: str, handle: str, reason: str, *, sec_uid: str = "",
-                  current_handle: str = "", cron_log_id: Optional[int] = None,
-                  now: Optional[datetime] = None) -> int:
-    """Queue an account for the phone reader. One open job per account."""
-    from campaign_manager.models import PhoneRecoveryJob
-
-    now = now or _now()
-    handle = _norm(handle)
-    with _session() as s:
-        job = s.query(PhoneRecoveryJob).filter(
-            PhoneRecoveryJob.platform == platform,
-            PhoneRecoveryJob.handle == handle,
-            PhoneRecoveryJob.status.in_(("pending", "claimed")),
-        ).first()
-        if job is None:
-            job = PhoneRecoveryJob(platform=platform, handle=handle, status="pending",
-                                   enqueued_at=now, videos=[])
-            s.add(job)
-        job.reason = reason
-        job.sec_uid = sec_uid or job.sec_uid
-        job.current_handle = current_handle or job.current_handle or ""
-        job.cron_log_id = cron_log_id
-        s.commit()
-        return job.id
+def phone_tier_home() -> str:
+    return os.environ.get("BURNER_FALLBACK_HOME") or os.path.expanduser("~/dev/ec/burner-fallback")
 
 
-def claim_phone_jobs(worker: str, limit: int = 5, now: Optional[datetime] = None) -> List[dict]:
-    """Phone worker: take up to ``limit`` pending jobs (oldest first)."""
-    from campaign_manager.models import PhoneRecoveryJob
+def phone_tier_state() -> dict:
+    """What the phone tier last said: status line and handles it parked as gone.
 
-    now = now or _now()
-    with _session() as s:
-        jobs = (
-            s.query(PhoneRecoveryJob)
-            .filter(PhoneRecoveryJob.status == "pending")
-            .order_by(PhoneRecoveryJob.enqueued_at)
-            .with_for_update(skip_locked=True)
-            .limit(max(1, min(int(limit), 50)))
-            .all()
-        )
-        for job in jobs:
-            job.status = "claimed"
-            job.claimed_at = now
-            job.worker = (worker or "")[:100]
-        s.commit()
-        return [j.to_dict() for j in jobs]
-
-
-_VIDEO_FIELDS = ("url", "views", "likes", "timestamp", "upload_date", "song",
-                 "artist", "music_id", "extracted_sound_id")
-
-
-def _clean_phone_video(platform: str, handle: str, raw) -> Optional[dict]:
-    """Validate one post a phone worker returned (it crosses a trust boundary)."""
-    if not isinstance(raw, dict):
-        return None
-    url = raw.get("url")
-    host = "instagram.com" if platform == "instagram" else "tiktok.com"
-    if not isinstance(url, str) or not url.startswith("https://") or host not in url:
-        return None
-    video = {k: raw[k] for k in _VIDEO_FIELDS if k in raw}
-    for key in ("views", "likes"):
-        value = video.get(key, 0)
-        video[key] = value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
-    ts = video.get("timestamp")
-    if not isinstance(ts, str):
-        return None
-    try:
-        datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    for key in ("song", "artist", "music_id", "extracted_sound_id", "upload_date"):
-        if key in video and not isinstance(video[key], str):
-            video[key] = str(video[key])
-    video["account"] = f"@{handle}"
-    video["platform"] = platform
-    return video
-
-
-def complete_phone_job(job_id: int, *, videos: Optional[list] = None,
-                       failure_label: str = "", now: Optional[datetime] = None) -> dict:
-    """Phone worker: report a claimed job as read (``videos``) or failed.
-
-    ``failure_label`` is one of ``private`` (could not see a private account),
-    ``deleted`` or ``unknown``. Invalid posts are dropped, never stored.
+    Absent files (Railway, tests, or the worker not installed) mean "no phone
+    tier here", reported as such rather than guessed.
     """
-    from campaign_manager.models import PhoneRecoveryJob
-
-    now = now or _now()
-    with _session() as s:
-        job = s.get(PhoneRecoveryJob, int(job_id))
-        if job is None or job.status != "claimed":
-            raise ValueError("job is not claimed")
-        if failure_label:
-            if failure_label not in ("private", "deleted", "unknown"):
-                raise ValueError("failure_label must be private, deleted or unknown")
-            job.status = "failed"
-            job.result_label = failure_label
-            job.videos = []
-        else:
-            clean = [v for v in (_clean_phone_video(job.platform, job.handle, raw)
-                                 for raw in (videos or [])) if v]
-            job.status = "done"
-            job.result_label = "ok"
-            job.videos = clean
-        job.finished_at = now
-        s.commit()
-        return job.to_dict()
-
-
-def take_phone_results(platform: str, now: Optional[datetime] = None) -> List[dict]:
-    """Return finished phone jobs for a platform not yet used by a run; mark them used."""
-    from campaign_manager.models import PhoneRecoveryJob
-
-    now = now or _now()
-    out = []
-    with _session() as s:
-        jobs = s.query(PhoneRecoveryJob).filter(
-            PhoneRecoveryJob.platform == platform,
-            PhoneRecoveryJob.status.in_(("done", "failed")),
-        ).with_for_update(skip_locked=True).all()
-        for job in jobs:
-            out.append({**job.to_dict(), "videos": list(job.videos or [])})
-            job.status = "ingested" if job.status == "done" else "failed_seen"
-        s.commit()
+    home = phone_tier_home()
+    out = {"present": False, "line": "", "stuck": False, "stopped": False, "gone": []}
+    try:
+        with open(os.path.join(home, "status.line"), encoding="utf-8") as fh:
+            line = fh.read().strip()
+        out.update(present=True, line=line[:500], stuck=" STUCK" in line, stopped=" STOPPED" in line)
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(home, "state.json"), encoding="utf-8") as fh:
+            state = json.load(fh)
+        gone = state.get("gone") if isinstance(state, dict) else None
+        if isinstance(gone, dict):
+            out["gone"] = sorted(_norm(h) for h in gone if isinstance(h, str) and _norm(h))
+        out["present"] = True
+    except (OSError, ValueError):
+        pass
     return out
-
-
-def phone_queue_status(now: Optional[datetime] = None) -> dict:
-    """One status line for the phone queue (house rule: every queue says its state)."""
-    from sqlalchemy import func
-    from campaign_manager.models import PhoneRecoveryJob
-
-    now = now or _now()
-    with _session() as s:
-        pending = s.query(func.count(PhoneRecoveryJob.id)).filter(
-            PhoneRecoveryJob.status == "pending").scalar() or 0
-        claimed = s.query(func.count(PhoneRecoveryJob.id)).filter(
-            PhoneRecoveryJob.status == "claimed").scalar() or 0
-        oldest = s.query(func.min(PhoneRecoveryJob.enqueued_at)).filter(
-            PhoneRecoveryJob.status == "pending").scalar()
-        last_wake = s.query(func.max(PhoneRecoveryJob.claimed_at)).scalar()
-    age = (now - oldest) if oldest else None
-    stuck = bool(age and age > PHONE_STUCK_AFTER)
-    age_text = f"{int(age.total_seconds() // 3600)}h{int(age.total_seconds() % 3600 // 60):02d}m" if age else "none"
-    line = (f"phone_recovery live {claimed}/1, queued {pending}, oldest pending {age_text}, "
-            f"last wake {_iso(last_wake) or 'never'}" + (" STUCK" if stuck else ""))
-    return {"line": line, "pending": pending, "claimed": claimed,
-            "oldest_pending_at": _iso(oldest), "stuck": stuck}
 
 
 # ── The heal pass ─────────────────────────────────────────────────────
@@ -579,8 +470,8 @@ def heal_tiktok(
     *,
     start_date=None,
     scrape_fn: Callable,
-    cron_log_id: Optional[int] = None,
     apify_fn: Optional[Callable] = None,
+    phone: Optional[dict] = None,
     video_limit: int = 50,
     now: Optional[datetime] = None,
 ) -> HealResult:
@@ -588,19 +479,23 @@ def heal_tiktok(
 
     ``outcomes`` is the yt-dlp pass's per-handle map; ``identity`` entries are
     consumed. Healed accounts become ``ok``/``empty`` with a ``tier``; others
-    keep their failure and gain a precise ``label``.
+    keep their failure, gain a precise ``label`` and are left for the phone
+    tier (``pending_phone``).
+
+    One logged-out answer never decides an account is gone: TikTok serves
+    "Couldn't find this account" (10221) to blocked hosts and for hidden
+    profiles too. A rename needs TikTok's post page AND a successful read by
+    permanent id that shows the new handle. "Deleted" needs the phone tier to
+    have failed to find the account as well.
     """
     from src.scrapers.master_tracker import TikTokScrapeError
 
     now = now or _now()
     result = HealResult()
+    phone = phone if phone is not None else phone_tier_state()
+    phone_gone = set(phone.get("gone") or [])
     seen_ids = {h: o.pop("identity", None) for h, o in outcomes.items()}
     stored = _safe(result, "load identities", load_identities, "tiktok", outcomes.keys()) or {}
-
-    # 0. Posts the phone reader brought back since the last run.
-    phone_done: Dict[str, dict] = {}
-    for job in _safe(result, "phone results", take_phone_results, "tiktok", now) or []:
-        phone_done[_norm(job["handle"])] = job
 
     failed: List[str] = []
     for handle, outcome in outcomes.items():
@@ -633,25 +528,12 @@ def heal_tiktok(
         ident = dict(stored.get(h) or {})
         detail = f"yt-dlp: {label}"
 
-        job = phone_done.get(h)
-        if job and job.get("status") == "done":
-            videos = list(job.get("videos") or [])
-            _store(shared_videos, h, videos)
-            outcome.update(status="ok" if videos else "empty", video_count=len(videos),
-                           error=None, tier="phone", healed_from=first_error)
-            _safe(result, "record read", record_read_ok, "tiktok", h, "phone", now=now)
-            result.reads[h] = {"platform": "tiktok", "status": "ok", "tier": "phone",
-                               "label": "ok", "video_count": len(videos)}
-            continue
-        phone_verdict = bool(job and job.get("result_label") in ("private", "deleted"))
-        if phone_verdict:
-            label = "private_unreadable" if job["result_label"] == "private" else "deleted"
-
         if label == "handle_reused":
-            label = "renamed"
-        elif not ident.get("sec_uid") and not phone_verdict:
-            # yt-dlp's not_found / profile_hidden cannot tell deleted from
-            # renamed from private: TikTok's own pages decide.
+            label = "unknown"
+        elif label == "not_found":
+            label = "unconfirmed_not_found"
+        if not ident.get("sec_uid") and label != "handle_reused":
+            # yt-dlp cannot tell deleted, renamed, private and hidden apart.
             probe = probe_profile(h)
             detail += f"; {probe.detail}"
             if probe.label in ("ok", "private") and probe.sec_uid:
@@ -659,25 +541,23 @@ def heal_tiktok(
                              current_handle=probe.current_handle)
             if probe.label == "private":
                 label = "private"
-            elif probe.label == "ok":
-                if label in TERMINAL_LABELS:
-                    label = "unknown"  # the handle answers now; read it by id
             elif probe.label == "not_found":
                 urls = _safe(result, "held posts", held_post_urls, h) or []
                 owner = resolve_from_posts(urls) if urls else None
                 if owner is not None:
+                    # A candidate only: the read by id below must confirm it.
                     ident.update(user_id=owner.user_id, sec_uid=owner.sec_uid,
                                  current_handle=owner.current_handle)
-                    label = ("renamed" if owner.current_handle and owner.current_handle != h
-                             else "profile_hidden")
                     detail += f"; post author @{owner.current_handle}"
+                    label = "profile_hidden"
                 else:
-                    label = "deleted" if urls else "not_found"
+                    label = "unconfirmed_not_found"
+                    detail += "; no held post leads anywhere" if urls else "; no held posts"
             elif probe.label in ("rate_limited", "blocked", "timeout"):
                 label = probe.label
 
         # 1. yt-dlp by permanent id.
-        if ident.get("sec_uid") and label not in TERMINAL_LABELS and label != "private":
+        if ident.get("sec_uid") and label != "private":
             sink: dict = {}
             try:
                 videos = scrape_fn(
@@ -691,7 +571,7 @@ def heal_tiktok(
                 detail += f"; by id: {type(exc).__name__}"
                 videos = None
             if videos is not None:
-                current = sink.get("current_handle") or ident.get("current_handle") or ""
+                current = sink.get("current_handle") or ""
                 _store(shared_videos, h, videos)
                 outcome.update(status="ok" if videos else "empty", video_count=len(videos),
                                error=None, tier="ytdlp_id", healed_from=first_error)
@@ -709,8 +589,8 @@ def heal_tiktok(
                 continue
 
         pending[h] = {"label": label, "detail": detail, "ident": ident, "handle": handle}
-        # Apify cannot read a private or missing account either.
-        if label not in TERMINAL_LABELS and label != "private":
+        # Apify cannot read a private account either.
+        if label != "private":
             apify_queue.append((h, ident.get("current_handle") or h))
 
     # 2. Apify for the accounts still missing (only those, capped per run).
@@ -743,19 +623,16 @@ def heal_tiktok(
             result.reads[h] = {"platform": "tiktok", "status": "ok", "tier": "apify",
                                "label": "ok", "video_count": len(videos)}
 
-    # 3. Phone tier, or a precise dead end.
+    # 3. Left for the phone tier, unless the phone already could not find it.
     for h, info in pending.items():
         label, ident = info["label"], info["ident"]
+        if h in phone_gone and label in ("unconfirmed_not_found", "profile_hidden", "unknown"):
+            label = "deleted"  # web, Apify and the signed-in phone all failed
         _safe(result, "record failure", record_failure, "tiktok", h, label, info["detail"],
               user_id=ident.get("user_id", ""), sec_uid=ident.get("sec_uid", ""),
               current_handle=ident.get("current_handle", ""), now=now)
-        status = "failed"
-        if label not in TERMINAL_LABELS:
-            queued = _safe(result, "phone enqueue", enqueue_phone, "tiktok", h, label,
-                           sec_uid=ident.get("sec_uid", ""),
-                           current_handle=ident.get("current_handle", ""),
-                           cron_log_id=cron_log_id, now=now)
-            status = "pending_phone" if queued else "failed"
+        status = "failed" if label in TERMINAL_LABELS else "pending_phone"
+        outcomes[info["handle"]]["error"] = f"source_fetch_failed:{label}"
         result.reads[h] = {"platform": "tiktok", "status": status, "tier": None, "label": label,
                            "next_step": next_step(label, h, ident.get("current_handle", "")),
                            "video_count": outcomes[info["handle"]].get("video_count", 0)}
@@ -763,63 +640,50 @@ def heal_tiktok(
 
 
 def heal_instagram(requested: Iterable[str], outcomes: Dict[str, dict], *,
-                   cron_log_id: Optional[int] = None, now: Optional[datetime] = None) -> HealResult:
-    """Record Instagram reads; queue failed accounts for the phone reader.
+                   now: Optional[datetime] = None) -> HealResult:
+    """Record Instagram reads and label the failures.
 
-    Instagram already reads through Apify, so the next automatic tier is the
-    phone. Posts the phone reader returned are handed back for this run.
+    Instagram already reads through Apify; a failure stays ``pending_phone``
+    until the watchdog's 24-hour line.
     """
     from campaign_manager.services.apify_instagram import clean_username
 
     now = now or _now()
     result = HealResult()
     by_name = {clean_username(k): v for k, v in (outcomes or {}).items()}
-    phone_done = {}
-    for job in _safe(result, "phone results", take_phone_results, "instagram", now) or []:
-        phone_done[_norm(job["handle"])] = job
     for name in sorted({clean_username(n) for n in requested} - {""}):
         outcome = by_name.get(name) or {}
-        status = outcome.get("status")
-        if status in ("ok", "empty"):
+        if outcome.get("status") in ("ok", "empty"):
             _safe(result, "record read", record_read_ok, "instagram", name, "apify", now=now)
             result.reads[name] = {"platform": "instagram", "status": "ok", "tier": "apify", "label": "ok"}
             continue
-        job = phone_done.get(name)
-        if job and job.get("status") == "done":
-            _safe(result, "record read", record_read_ok, "instagram", name, "phone", now=now)
-            result.reads[name] = {"platform": "instagram", "status": "ok", "tier": "phone",
-                                  "label": "ok", "videos": list(job.get("videos") or [])}
-            continue
         err = str(outcome.get("error") or "").lower()
-        label = ("private_unreadable" if job and job.get("result_label") == "private"
-                 else "deleted" if job and job.get("result_label") == "deleted"
-                 else "private" if "private" in err
-                 else "apify_failed" if "apify" in err or not outcome else "unknown")
+        label = ("apify_failed" if "apify" in err or not outcome
+                 else "private" if "private" in err else "unknown")
         _safe(result, "record failure", record_failure, "instagram", name, label,
               (outcome.get("error") or "no outcome")[:200], now=now)
-        st = "failed"
-        if label not in TERMINAL_LABELS:
-            st = "pending_phone" if _safe(result, "phone enqueue", enqueue_phone, "instagram", name,
-                                          label, cron_log_id=cron_log_id, now=now) else "failed"
-        result.reads[name] = {"platform": "instagram", "status": st, "tier": None, "label": label,
-                              "next_step": next_step(label, name, platform="instagram")}
+        result.reads[name] = {"platform": "instagram", "status": "pending_phone", "tier": None,
+                              "label": label, "next_step": next_step(label, name, platform="instagram")}
     return result
 
 
 # ── Watchdog ──────────────────────────────────────────────────────────
 
 def watchdog(booked: Dict[str, Iterable[str]], campaigns_by_account: Optional[Dict[tuple, list]] = None,
-             *, now: Optional[datetime] = None) -> dict:
-    """Escalate only accounts no automatic step can read, once per state.
+             *, phone: Optional[dict] = None, now: Optional[datetime] = None) -> dict:
+    """Name every booked account a person must act on, once per state.
 
-    ``booked`` maps platform -> handles on active bookings. Returns the alerts
-    that are new this run, all open ones, and the phone queue status line.
+    By the time an account is here, every automatic tier has already run on
+    it in this run (and the phone tier between runs). An account escalates
+    when it is confirmed deleted, or when it has had no successful read for
+    24 hours. Each alert carries the account, its reason and the one next
+    step. A later successful read clears it (see ``record_read_ok``).
     """
     from campaign_manager.models import AccountIdentity
 
     now = now or _now()
+    phone = phone if phone is not None else phone_tier_state()
     campaigns_by_account = campaigns_by_account or {}
-    queue = phone_queue_status(now)
     new_alerts, still_open, waiting = [], [], 0
     with _session() as s:
         for platform, handles in booked.items():
@@ -830,22 +694,24 @@ def watchdog(booked: Dict[str, Iterable[str]], campaigns_by_account: Optional[Di
                 AccountIdentity.platform == platform, AccountIdentity.handle.in_(names),
             ).all()
             for row in rows:
-                fresh = row.last_ok_at and now - row.last_ok_at <= STALE_AFTER
-                if fresh:
+                if row.last_ok_at and now - row.last_ok_at <= STALE_AFTER:
                     continue
                 label = row.label or "unknown"
                 old_enough = row.first_seen_at is None or now - row.first_seen_at > STALE_AFTER
-                if label not in TERMINAL_LABELS:
-                    if not (old_enough and queue["stuck"]):
-                        waiting += 1
-                        continue
-                    label = "phone_stuck"
+                if label not in TERMINAL_LABELS and not old_enough:
+                    waiting += 1
+                    continue
+                if label not in TERMINAL_LABELS and platform == "tiktok" and (
+                    not phone.get("present") or phone.get("stuck") or phone.get("stopped")
+                ):
+                    step = next_step("phone_down", row.handle, "", platform) + " " + (phone.get("line") or "")
+                else:
+                    step = next_step(label, row.handle, row.current_handle or "", platform, stale=True)
                 alert = {
                     "platform": platform,
                     "account": f"@{row.handle}",
-                    "label": label,
-                    "reason": row.label or "unknown",
-                    "next_step": next_step(label, row.handle, row.current_handle or "", platform),
+                    "reason": label,
+                    "next_step": step.strip(),
                     "campaigns": sorted(campaigns_by_account.get((platform, row.handle), [])),
                     "last_ok_at": _iso(row.last_ok_at),
                 }
@@ -856,37 +722,39 @@ def watchdog(booked: Dict[str, Iterable[str]], campaigns_by_account: Optional[Di
                     new_alerts.append(alert)
         s.commit()
     return {"new_alerts": new_alerts, "open_alerts": still_open,
-            "waiting_on_automatic_steps": waiting, "phone_queue": queue}
+            "waiting_on_automatic_steps": waiting, "phone_tier": phone}
 
 
 # ── Booking-time check ────────────────────────────────────────────────
 
-BOOKING_FLAG_LABELS = {"not_found", "private", "deleted", "renamed", "private_unreadable"}
+BOOKING_FLAG_LABELS = {"unconfirmed_not_found", "private", "deleted", "renamed"}
 
 
 def check_booking(platform: str, handle: str) -> dict:
     """Check a newly booked account and remember it, without blocking the booking.
 
-    TikTok accounts get one quick public-profile probe. A definitive answer
-    (exists / private / no such account) is stored and shown to the booker;
-    anything else (blocked host, timeout) leaves the account ``unchecked`` for
-    the next scrape, which reads it from a host TikTok serves.
+    TikTok accounts get one quick public-profile probe. An account that exists
+    (public or private) is stored with its permanent id. "No account" from one
+    logged-out page is shown as unconfirmed, never as dead. Anything else
+    (blocked host, timeout) leaves the account ``unchecked`` for the next
+    scrape, which reads it from a host TikTok serves.
     """
     h = _norm(handle)
     now = _now()
     out = {"label": "unchecked", "message": next_step("unchecked", h, platform=platform)}
+    probe = None
     if platform == "tiktok":
         probe = probe_profile(h, timeout=BOOKING_PROBE_TIMEOUT_SECS)
-        if probe.label in ("ok", "private", "not_found"):
+        if probe.label in ("ok", "private"):
             out = {"label": probe.label, "message": next_step(probe.label, h, probe.current_handle, platform)}
-            if probe.label == "private":
-                out["message"] = ("Account is private. The scraper cannot read it; "
-                                  "ask the creator to make it public.")
+        elif probe.label == "not_found":
+            out = {"label": "unconfirmed_not_found",
+                   "message": next_step("unconfirmed_not_found", h, platform=platform)}
     try:
         with _session() as s:
             row = _get_or_create(s, platform, h, now)
             if out["label"] != "unchecked":
-                if platform == "tiktok" and out["label"] in ("ok", "private"):
+                if probe is not None and out["label"] in ("ok", "private"):
                     _apply_ids(row, probe.user_id, probe.sec_uid, probe.current_handle)
                 if row.label in ("unchecked", "", None) or out["label"] != "ok":
                     row.label = out["label"]
