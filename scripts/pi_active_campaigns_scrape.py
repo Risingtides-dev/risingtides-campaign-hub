@@ -213,10 +213,17 @@ def main() -> int:
             }
             status = refresh_result.get("status")
             report["scrape_outcome"] = status
+            # A partial run (some accounts errored but others came back) still
+            # landed real posts, so it is a completed run, flagged "partial".
+            # Only a run that brought back no account at all is a failure.
+            counts = summary.get("scrape_outcome_counts") or {}
+            accounts_ok = int(counts.get("ok") or 0)
+            degraded = bool(summary.get("degraded"))
+            report["partial"] = status == "completed" and degraded and accounts_ok > 0
             report["ok"] = (
                 status == "skipped" and summary.get("reason") == "already_running"
             ) or (
-                status == "completed" and not bool(summary.get("degraded"))
+                status == "completed" and (not degraded or accounts_ok > 0)
             )
             if status == "skipped":
                 report["skipped"] = True

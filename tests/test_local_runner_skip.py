@@ -144,3 +144,39 @@ def test_local_runner_does_not_neutralize_expired_request(monkeypatch, tmp_path,
     report = json.loads(capsys.readouterr().out)
     assert report["ok"] is False
     assert report["skip_reason"] == "request_expired"
+
+
+def _runner_with_refresh(monkeypatch, tmp_path, summary):
+    module_path = Path(__file__).resolve().parents[1] / "scripts/pi_active_campaigns_scrape.py"
+    spec = importlib.util.spec_from_file_location("local_runner_partial", module_path)
+    assert spec and spec.loader
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    monkeypatch.setattr(runner, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(runner, "RUNS_ROOT", tmp_path / "agent-runs")
+    monkeypatch.setattr(runner, "LOCK_PATH", tmp_path / "runner.lock")
+    monkeypatch.setattr(runner, "load_local_env",
+                        lambda: {"loaded_files": [], "loaded_names": []})
+    monkeypatch.setenv("DATABASE_URL", "test-only-url")
+    monkeypatch.setattr(db, "init", lambda: None)
+    monkeypatch.setattr(db, "list_campaigns", lambda **_kwargs: [])
+    monkeypatch.setattr(scheduler, "run_campaign_refresh",
+                        lambda: {"status": "completed", "summary": summary})
+    monkeypatch.setattr(sys, "argv", ["pi_active_campaigns_scrape.py", "--run"])
+    return runner
+
+
+@pytest.mark.parametrize("counts, degraded, expected_rc, partial", [
+    ({"ok": 158, "empty": 1, "error": 2}, True, 0, True),   # partial run: done
+    ({"ok": 160}, False, 0, False),                          # clean run: done
+    ({"ok": 0, "error": 161}, True, 1, False),               # nothing came back: failed
+    ({}, True, 1, False),                                    # no counts at all: failed
+])
+def test_partial_run_is_not_a_failure(monkeypatch, tmp_path, capsys,
+                                      counts, degraded, expected_rc, partial):
+    runner = _runner_with_refresh(monkeypatch, tmp_path, {
+        "scrape_outcome_counts": counts, "degraded": degraded})
+    assert runner.main() == expected_rc
+    report = json.loads(capsys.readouterr().out)
+    assert report["partial"] is partial
+    assert report["ok"] is (expected_rc == 0)
