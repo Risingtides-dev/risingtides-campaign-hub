@@ -90,6 +90,26 @@ def _sync_columns():
                 pass
 
 
+def schema_drift() -> Dict[str, List[str]]:
+    """FAILURES #23: tables/columns the code needs that the database lacks
+    (after the boot self-heal has tried to add them). Read-only."""
+    from sqlalchemy import inspect
+    if _engine is None:
+        return {}
+    insp = inspect(_engine)
+    tables = set(insp.get_table_names())
+    missing: Dict[str, List[str]] = {}
+    for table in Base.metadata.sorted_tables:
+        if table.name not in tables:
+            missing[table.name] = ["<table>"]
+            continue
+        have = {col["name"] for col in insp.get_columns(table.name)}
+        lacking = sorted(c.name for c in table.columns if c.name not in have)
+        if lacking:
+            missing[table.name] = lacking
+    return missing
+
+
 def dialect_insert(table):
     """Dialect-aware INSERT construct for upserts.
 
@@ -1752,8 +1772,11 @@ def replace_matched_videos(slug: str, videos: List[Dict]):
                 row.song = vd.get("song", row.song)
                 row.artist = vd.get("artist", row.artist)
                 row.account = vd.get("account", row.account)
-                row.views = int(vd.get("views", row.views) or 0)
-                row.likes = int(vd.get("likes", row.likes) or 0)
+                # FAILURES #9: views and likes only grow on TikTok/IG. A read
+                # that came back 0 or partial must never lower a stored count,
+                # whichever caller wrote it.
+                row.views = max(int(row.views or 0), int(vd.get("views") or 0))
+                row.likes = max(int(row.likes or 0), int(vd.get("likes") or 0))
                 row.upload_date = vd.get("upload_date", row.upload_date)
                 row.timestamp = str(vd.get("timestamp", row.timestamp))
                 if vd.get("music_id"):

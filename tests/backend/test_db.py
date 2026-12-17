@@ -335,6 +335,16 @@ class TestMatchedVideos:
             assert row.tracked_at == datetime(2026, 1, 1)
             assert row.views == 500
 
+    def test_stored_counts_never_go_down(self, db):
+        _make_campaign(db)
+        db.replace_matched_videos("my_campaign", [{"url": "v1", "views": 900, "likes": 90}])
+        # A rate-limited re-read returns zeros; a later read returns more.
+        db.replace_matched_videos("my_campaign", [{"url": "v1", "views": 0, "likes": None}])
+        assert db.get_matched_videos("my_campaign")[0]["views"] == 900
+        db.replace_matched_videos("my_campaign", [{"url": "v1", "views": 950, "likes": 95}])
+        row = db.get_matched_videos("my_campaign")[0]
+        assert (row["views"], row["likes"]) == (950, 95)
+
     def test_save_matched_videos_dedupes(self, db):
         _make_campaign(db)
         db.save_matched_videos("my_campaign", [

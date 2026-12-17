@@ -272,6 +272,13 @@ def main() -> int:
         from campaign_manager.services.scheduler import run_campaign_refresh
 
         _db.init()
+        # The boot self-heal adds missing columns; anything still missing
+        # would fail mid-run after partial writes, so stop here and name it.
+        drift = _db.schema_drift()
+        report["schema_probe"] = {"ok": not drift, "missing": drift}
+        if drift:
+            raise RuntimeError("Hub database is missing " + "; ".join(
+                t + ": " + ", ".join(cols) for t, cols in sorted(drift.items())))
         active_campaigns = _db.list_campaigns(exclude_completed=True)
         report["active_campaigns_excluding_completed"] = len(active_campaigns)
 

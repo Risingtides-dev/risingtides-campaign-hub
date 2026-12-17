@@ -138,3 +138,18 @@ def test_a_failed_link_handoff_is_retried(tmp_path, monkeypatch):
     results = iter([{"ok": False, "returncode": 77}, {"ok": True, "returncode": 0}])
     out = mod.export_queue_with_retry(waits=(5, 5), sleep=lambda _s: None, export=lambda: next(results))
     assert out["ok"] is True and out["attempts"] == 2
+
+
+def test_schema_probe_names_what_the_database_lacks(monkeypatch):
+    from sqlalchemy import create_engine, text
+    engine = create_engine("sqlite://")
+    db.Base.metadata.create_all(engine)
+    monkeypatch.setattr(db, "_engine", engine)
+    assert db.schema_drift() == {}
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE account_identities"))
+        conn.execute(text("ALTER TABLE campaigns RENAME TO campaigns_old"))
+        conn.execute(text("CREATE TABLE campaigns (id INTEGER PRIMARY KEY, slug TEXT)"))
+    drift = db.schema_drift()
+    assert drift["account_identities"] == ["<table>"]
+    assert "completion_status" in drift["campaigns"] and "slug" not in drift["campaigns"]
