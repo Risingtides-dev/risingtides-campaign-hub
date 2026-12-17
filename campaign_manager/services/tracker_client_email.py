@@ -714,6 +714,12 @@ def main() -> int:
     Exits 0 even when the flag is off, so the caller reads the printed state.
     """
     import json
+    import time
+    # The hub stores naive UTC times (Railway runs in UTC) and load_config turns
+    # TRACKER_EMAIL_SINCE into local time. Off Railway, local time must be UTC too,
+    # or campaigns from before switch-on qualify (12-17: a run in Eastern time did).
+    os.environ["TZ"] = "UTC"
+    time.tzset()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     if not _db.init(reconcile_schema=False):
         print(json.dumps({"error": "no DATABASE_URL"}))
