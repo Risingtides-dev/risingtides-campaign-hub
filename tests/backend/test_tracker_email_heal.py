@@ -374,3 +374,41 @@ def test_already_tracked_promotion_used_by_another_campaign_is_not_taken(db, mon
     assert "other" in c.tracker_email_error and "already tracked" in c.tracker_email_error
     assert not any(m["to"] == "c@label.com" for m in send.calls)
     assert c.tracker_autocreate_at is None  # claim released: tried again next tick
+
+
+# --- the job runs outside the Flask app ---------------------------------------
+# The scheduler thread and the Studio's second executor have no Flask app context. Making the tracker read its
+# settings from current_app, so every auto-made tracker failed with "Working outside of application context"
+# (drill 12-17, campaign 597). The settings come from the same environment variables the app config reads.
+
+def test_tracker_is_made_outside_the_flask_app(db, monkeypatch):
+    from unittest.mock import MagicMock
+    from campaign_manager.services import tidestracker
+
+    resp = MagicMock()
+    resp.status_code = 201
+    resp.json.return_value = {"campaign": {"id": "uuid-ctx"}}
+    monkeypatch.setenv("TIDESTRACKER_SERVICE_KEY", "key")
+    monkeypatch.delenv("TIDESTRACKER_API_URL", raising=False)
+    posted = []
+    monkeypatch.setattr(tidestracker._requests, "post", lambda url, **kw: posted.append(url) or resp)
+    _add(db, email="c@label.com", tracker_id=None)
+    send = Sender()
+    tce.run_tracker_email_pass(cfg=_cfg(), send=send, heal=_heal(make_tracker=tce._create_tracker),
+                               now=Clock(NEW + timedelta(hours=1)))
+    c = _get(db)
+    assert posted == ["https://risingtides-tracker.com/api/campaigns"]
+    assert c.tracker_campaign_id == "uuid-ctx" and c.tracker_url == "https://risingtides-tracker.com/uuid-ctx"
+    assert len(send.calls) == 1
+
+
+def test_tracker_outside_the_app_without_a_key_says_so(monkeypatch):
+    from campaign_manager.services import tidestracker
+
+    monkeypatch.delenv("TIDESTRACKER_SERVICE_KEY", raising=False)
+    try:
+        tidestracker._config()
+    except tidestracker.TidesTrackerError as exc:
+        assert "TIDESTRACKER_SERVICE_KEY" in str(exc)
+    else:
+        raise AssertionError("expected TidesTrackerError")
