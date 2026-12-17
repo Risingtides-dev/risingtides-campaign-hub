@@ -384,8 +384,16 @@ def init(database_url: Optional[str] = None, *, reconcile_schema: bool = True):
 
     # hide_parameters: DB errors must not echo bound values (payout tokens,
     # payment destinations) into tracebacks and Railway logs.
+    # TCP keepalives: a proxy between here and Postgres (Railway's) drops a
+    # connection that sends nothing for several minutes. The scrape lock's
+    # session idles through the whole external scrape.
+    connect_args = {}
+    if url.startswith("postgresql+psycopg2://"):
+        connect_args = {"keepalives": 1, "keepalives_idle": 30,
+                        "keepalives_interval": 10, "keepalives_count": 5}
     _engine = create_engine(
         url, pool_pre_ping=True, pool_size=5, max_overflow=10, hide_parameters=True,
+        connect_args=connect_args,
     )
     _SessionLocal = sessionmaker(bind=_engine)
 
@@ -903,37 +911,75 @@ class ScrapeJobLockLost(RuntimeError):
     """The dedicated PostgreSQL session no longer owns the scrape lock."""
 
 
+# The lock session sends a tiny query this often while the scrape runs, so no
+# proxy ever sees it idle (12-17: lost after ~9.5 idle minutes).
+LEASE_HEARTBEAT_SECS = 60
+
+
 class _ScrapeJobLease:
     def __init__(self, connection=None, backend_pid=None, file_fd=None, key=None,
-                 backend_start=None):
+                 backend_start=None, heartbeat_secs: float | None = None):
         self.connection = connection
         self.backend_pid = backend_pid
         self.backend_start = backend_start
         self.file_fd = file_fd
         self.key = key
+        self._mutex = threading.Lock()
+        self._stop = threading.Event()
+        self._beat_error: BaseException | None = None
+        self._beat = None
+        if connection is not None:
+            every = LEASE_HEARTBEAT_SECS if heartbeat_secs is None else heartbeat_secs
+            self._beat = threading.Thread(target=self._heartbeat, args=(every,),
+                                          name="scrape-lease-heartbeat", daemon=True)
+            self._beat.start()
+
+    def _heartbeat(self, every: float) -> None:
+        while not self._stop.wait(every):
+            with self._mutex:
+                if self._stop.is_set():
+                    return
+                try:
+                    self.connection.execute(text("SELECT 1"))
+                    self.connection.commit()
+                except Exception as exc:  # assert_held reports it on the main thread
+                    self._beat_error = exc
+                    return
+
+    def stop(self) -> None:
+        """Stop the heartbeat; the caller then owns the connection again."""
+        self._stop.set()
+        if self._beat is not None and self._beat is not threading.current_thread():
+            self._beat.join(timeout=30)
 
     def assert_held(self):
         """Detect lock loss after a long external scrape, before writes."""
         if self.connection is not None:
-            try:
-                actual_pid = self.connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
-                if actual_pid != self.backend_pid:
-                    raise ScrapeJobLockLost("scrape job lock session changed")
-                held = _postgres_advisory_lock_held(
-                    self.connection, self.backend_pid, self.key
-                )
-                self.connection.commit()
-            except ScrapeJobLockLost:
-                raise
-            except Exception as exc:
-                raise ScrapeJobLockLost("scrape job lock connection lost") from exc
-            if not held:
-                raise ScrapeJobLockLost("scrape job lock no longer held")
+            with self._mutex:
+                self._assert_connection_held()
         elif self.file_fd is not None:
             try:
                 os.fstat(self.file_fd)
             except OSError as exc:
                 raise ScrapeJobLockLost("local scrape job lock descriptor lost") from exc
+
+    def _assert_connection_held(self):
+        if self._beat_error is not None:
+            raise ScrapeJobLockLost("scrape job lock connection lost") from self._beat_error
+        try:
+            actual_pid = self.connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
+            if actual_pid != self.backend_pid:
+                raise ScrapeJobLockLost("scrape job lock session changed")
+            held = _postgres_advisory_lock_held(
+                self.connection, self.backend_pid, self.key
+            )
+            self.connection.commit()
+        except ScrapeJobLockLost:
+            raise
+        except Exception as exc:
+            raise ScrapeJobLockLost("scrape job lock connection lost") from exc
+        if not held:
+            raise ScrapeJobLockLost("scrape job lock no longer held")
 
 
 def _postgres_advisory_lock_held(connection, backend_pid: int | None, key: int) -> bool:
@@ -989,6 +1035,7 @@ def scrape_job_lease(job_type: str):
         connection = _engine.connect()
         acquired = False
         backend_pid = None
+        lease = None
         try:
             backend_pid = connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
             acquired = bool(connection.execute(
@@ -1001,9 +1048,12 @@ def scrape_job_lease(job_type: str):
                     "WHERE pid = pg_backend_pid()"
                 )).scalar_one()
             connection.commit()
-            yield _ScrapeJobLease(connection, backend_pid, key=key,
-                                  backend_start=backend_start) if acquired else None
+            lease = _ScrapeJobLease(connection, backend_pid, key=key,
+                                    backend_start=backend_start) if acquired else None
+            yield lease
         finally:
+            if lease is not None:
+                lease.stop()
             if acquired:
                 try:
                     actual_pid = connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
