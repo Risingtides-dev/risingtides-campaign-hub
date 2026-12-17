@@ -515,7 +515,7 @@ def _current_boot() -> str:
     [
         ("99999999", None, None, "lock-stale", "false", True),
         ("not-a-pid", None, None, "lock-ambiguous", "false", True),
-        ("SELF", "CURRENT", None, "lock-busy", "null", False),
+        ("SELF", "CURRENT", '{"ok": null, "stage": "scraping", "rc": 0, "at": "live"}', "lock-busy", "null", False),
         # A live pid recorded under an earlier boot is a reused pid, never a running scrape.
         ("SELF", "earlier-boot-id", None, "lock-stale", "false", True),
         (
@@ -540,8 +540,11 @@ def test_refused_lock_writes_distinct_status_and_hands_off(
     )
     assert result.returncode == 75, result.stderr
     status = (runtime / "SCRAPER_STATUS.json").read_text(encoding="utf-8")
-    assert f'"stage": "{expected_stage}"' in status
-    assert f'"ok": {expected_ok}' in status
+    if expected_stage == "lock-busy":
+        assert status == prior  # the live run's status line is left alone
+    else:
+        assert f'"stage": "{expected_stage}"' in status
+        assert f'"ok": {expected_ok}' in status
     assert f"stage={expected_stage}" in result.stderr
     assert (hook_log.read_text().split() if hook_log.exists() else []) == (
         [expected_stage] if handed_off else []

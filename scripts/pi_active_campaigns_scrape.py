@@ -152,11 +152,25 @@ def write_json(path: Path, payload: Dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
 
 
-# FAILURES #13: a Hub database the proxy refuses is waited out (about 29
-# minutes in all, inside the wrapper's 90-minute bound), not reported as a
-# failed run. #19: a failed hand-off of links is retried.
-DB_PROBE_WAITS = (10, 30, 60, 120, 300, 300, 300, 300, 300)
+# FAILURES #13: a Hub database the proxy refuses is waited out (about 22
+# minutes), not reported as a failed run. #19: a failed hand-off of links is
+# retried. A column start-up could not add (it gave up on a busy table) is
+# retried in the same run. All waits together stay within START_BUDGET_SECONDS
+# so the scrape keeps at least 55 of the wrapper's 90 minutes: a timeout after
+# a long wait must not look like a code failure (exit 124 pins old code).
+DB_PROBE_WAITS = (10, 30, 60, 120, 300, 300, 300, 120)
+DB_CONNECT_TIMEOUT = 10
+DRIFT_RETRY_WAITS = (30, 90, 180)
 EXPORT_RETRY_WAITS = (15, 45)
+EXPORT_TIMEOUT = 120
+START_BUDGET_SECONDS = 35 * 60
+
+
+def worst_case_wait_seconds() -> int:
+    """Longest time the run can spend outside the scrape itself."""
+    probe = sum(DB_PROBE_WAITS) + (len(DB_PROBE_WAITS) + 1) * DB_CONNECT_TIMEOUT
+    export = sum(EXPORT_RETRY_WAITS) + (len(EXPORT_RETRY_WAITS) + 1) * EXPORT_TIMEOUT
+    return probe + sum(DRIFT_RETRY_WAITS) + export
 
 # Exit code for "the world was not ready" (database down, schema missing).
 # The wrapper records it as env-unavailable, which never pins old code.
@@ -194,7 +208,7 @@ def wait_for_database(url, waits=None, sleep=time.sleep, connect=None) -> Dict[s
             if connect is None:
                 import psycopg2
                 psycopg2.connect(re.sub(r"^postgres(?:ql)?\+\w+://", "postgresql://", current),
-                                 connect_timeout=10).close()
+                                 connect_timeout=DB_CONNECT_TIMEOUT).close()
             else:
                 connect(current)
             return {"ok": True, "attempts": attempt + 1, "errors": errors}
@@ -237,7 +251,7 @@ def export_queue() -> Dict[str, Any]:
             cwd=str(ROOT),
             text=True,
             capture_output=True,
-            timeout=120,
+            timeout=EXPORT_TIMEOUT,
         )
     except subprocess.TimeoutExpired:
         return {"ok": False, "returncode": None, "error": "timeout",
@@ -315,15 +329,23 @@ def main() -> int:
         from campaign_manager import db as _db
         from campaign_manager.services.scheduler import run_campaign_refresh
 
-        try:
-            _db.init()
-            # The boot self-heal adds missing columns; anything still missing
-            # would fail mid-run after partial writes, so stop here and name it.
-            drift = _db.schema_drift()
-        except OperationalError as exc:
-            raise EnvironmentUnavailable(
-                "Hub database dropped during start: " + type(getattr(exc, "orig", exc)).__name__) from None
-        report["schema_probe"] = {"ok": not drift, "missing": drift}
+        # The boot self-heal adds missing columns. One it could not add (a
+        # busy table) is tried again a few minutes later in this run, rather
+        # than losing the slot; anything still missing would fail mid-run
+        # after partial writes, so then stop here and name it.
+        retries: List[Dict[str, List[str]]] = []
+        for wait in [*DRIFT_RETRY_WAITS, None]:
+            try:
+                _db.init()
+                drift = _db.schema_drift()
+            except OperationalError as exc:
+                raise EnvironmentUnavailable(
+                    "Hub database dropped during start: " + type(getattr(exc, "orig", exc)).__name__) from None
+            if not drift or wait is None:
+                break
+            retries.append(drift)
+            time.sleep(wait)
+        report["schema_probe"] = {"ok": not drift, "missing": drift, "retried": retries}
         if drift:
             raise EnvironmentUnavailable("Hub database is missing " + "; ".join(
                 t + ": " + ", ".join(cols) for t, cols in sorted(drift.items())))

@@ -87,7 +87,8 @@ refuse_lock() {  # $1=stage $2=ok(false|null) $3=message: exit 75 with a status 
   [[ -f "$STATUS" ]] && prior=$(<"$STATUS")
   # The outside reconciler refuses a lock whose run ended children-unknown; never hide that.
   [[ "$stage" != lock-busy && "$prior" == *children-unknown* ]] && stage="$stage-after-children-unknown"
-  write_status "$2" "$stage" 75
+  # lock-busy: a live run owns SCRAPER_STATUS.json; leave its line alone.
+  [[ "$stage" != lock-busy ]] && write_status "$2" "$stage" 75
   print -u2 -- "[pi_scrape_hourly] $3 (stage=$stage) at $(stamp)"
   [[ "$stage" != lock-busy ]] && recovery_handoff "$stage"
   exit 75
