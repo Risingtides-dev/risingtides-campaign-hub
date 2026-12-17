@@ -814,7 +814,14 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
         # Uses v2 scraper to capture per-creator outcomes for observability.
         shared_videos = {}  # username -> [videos]
         scrape_outcomes: dict = {}  # username -> {status, video_count, error}
-        if all_usernames:
+        # TikTok blocks Railway's datacenter IP, so a TikTok read there fails
+        # for every account, every day. Such a host skips TikTok (the Studio
+        # scrape node reads it) and still runs Instagram, trackers, matching.
+        tiktok_enabled = _tiktok_fetch_enabled()
+        if all_usernames and not tiktok_enabled:
+            log.info("CRON: TikTok reads skipped on this host (%d creators); the scrape node reads them",
+                     len(all_usernames))
+        if all_usernames and tiktok_enabled:
             log.info(
                 "CRON: pre-scraping %d unique creators across %d campaigns "
                 "(earliest start_date=%s)",
@@ -853,7 +860,10 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
         self_heal = _self_heal_accounts(
             scrape_outcomes, shared_videos, ig_usernames, ig_outcomes,
             start_date=earliest_start, log_id=log_id,
-            campaigns_by_account=campaigns_by_account,
+            campaigns_by_account=(
+                campaigns_by_account if tiktok_enabled
+                else {k: v for k, v in campaigns_by_account.items() if k[0] != "tiktok"}
+            ),
         )
         # Healed accounts leave the error list; still-failing ones lead it.
         errors[:] = self_heal["account_errors"] + [
@@ -956,7 +966,9 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
         is_degraded = _scrape_run_is_degraded(
             outcome_counts,
             total_creators=total_creators_scraped,
-            campaigns_refreshed=campaigns_refreshed,
+            # With TikTok skipped by design, few or no new videos is
+            # expected, not the "nothing worked" anomaly.
+            campaigns_refreshed=campaigns_refreshed if tiktok_enabled else 0,
             total_new_matches=total_new_matches,
             total_videos_checked=total_videos_checked,
             instagram_complete_failure=instagram_complete_failure,
@@ -990,6 +1002,7 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             "account_watchdog": self_heal["account_watchdog"],
             "self_heal_errors": self_heal["self_heal_errors"],
             "phone_tier_handles": self_heal["phone_tier_handles"],
+            "tiktok_fetch": "enabled" if tiktok_enabled else "skipped_on_this_host",
         }
 
         lease.assert_held()
@@ -1022,6 +1035,23 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
 
 
 _ACCOUNT_ERROR = re.compile(r"^@[A-Za-z0-9_.]+: ")
+
+
+_RAILWAY_MARKERS = ("RAILWAY_ENVIRONMENT", "RAILWAY_ENVIRONMENT_NAME", "RAILWAY_PROJECT_ID")
+
+
+def _tiktok_fetch_enabled() -> bool:
+    """Whether this host may read TikTok.
+
+    ``TIKTOK_FETCH_ENABLED`` (1/0) decides when set. Otherwise a Railway
+    container answers no: TikTok blocks its IP and every read there fails.
+    """
+    raw = (os.environ.get("TIKTOK_FETCH_ENABLED") or "").strip().lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    return not any((os.environ.get(k) or "").strip() for k in _RAILWAY_MARKERS)
 
 
 def _self_heal_accounts(scrape_outcomes, shared_videos, ig_usernames, ig_outcomes, *,
@@ -1193,7 +1223,7 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
             except ValueError:
                 pass
         all_videos, scrape_errors = [], []
-        if usernames:
+        if usernames and _tiktok_fetch_enabled():
             all_videos, _, scrape_errors = _scrape_creator_accounts(
                 usernames, start_date=scrape_start, max_workers=DEFAULT_MAX_WORKERS
             )

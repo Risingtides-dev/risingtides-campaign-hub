@@ -612,3 +612,65 @@ def test_read_by_id_without_uploader_still_stores_a_public_url(monkeypatch):
 
 def test_stale_unchecked_account_gets_an_action_not_none_yet():
     assert not ah.next_step("unchecked", "x", stale=True).startswith("None")
+
+
+def _quiet_refresh(monkeypatch, scheduler, scrape):
+    monkeypatch.setattr(scheduler, "_import_scraper", lambda: (scrape, None))
+    monkeypatch.setattr("random.uniform", lambda *_a: 0.0)
+    saved = {}
+    monkeypatch.setattr(scheduler, "_refresh_single_campaign",
+                        lambda slug, meta, shared_videos=None, **_kw:
+                        {"new_matches": 0, "total_matches": 0, "videos_checked": 0})
+    monkeypatch.setattr(scheduler._db, "finish_cron_log", lambda _id, state, summary: saved.update(summary=summary))
+    monkeypatch.setattr(scheduler._db, "get_cron_log_by_id", lambda _id: None)
+    for name in ("_post_campaign_refresh_slack", "_post_new_matches_digest_slack"):
+        monkeypatch.setattr(scheduler, name, lambda *_a: None)
+    monkeypatch.setattr(scheduler, "_post_active_sounds_slack", lambda: None)
+    monkeypatch.setattr(
+        "campaign_manager.services.tides_tracker.auto_track_submitted_videos",
+        lambda **_kw: SimpleNamespace(trackers_polled=0, trackers_failed=0,
+                                      submission_ids_found=0, queue_rows_auto_tracked=0),
+    )
+    return scheduler._run_campaign_refresh(None, None, SimpleNamespace(assert_held=lambda: None), 7)
+
+
+def test_railway_refresh_skips_tiktok_instead_of_failing_every_account(monkeypatch, store):
+    from campaign_manager.services import scheduler
+
+    for n in range(8):
+        _book(store, f"creator{n}")
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT", "production")
+    monkeypatch.delenv("TIKTOK_FETCH_ENABLED", raising=False)
+    calls = []
+
+    def scrape(account, **_kw):
+        calls.append(account)
+        raise TikTokScrapeError("blocked")
+
+    summary = _quiet_refresh(monkeypatch, scheduler, scrape)["summary"]
+    assert calls == []
+    assert summary["tiktok_fetch"] == "skipped_on_this_host"
+    assert summary["degraded"] is False
+    assert not any(str(e).startswith("@") for e in summary["errors"])
+    assert summary["account_watchdog"]["new_alerts"] == []
+
+
+def test_tiktok_fetch_switch():
+    from campaign_manager.services.scheduler import _tiktok_fetch_enabled
+    import os
+
+    env = dict(os.environ)
+    try:
+        for k in ("RAILWAY_ENVIRONMENT", "RAILWAY_ENVIRONMENT_NAME", "RAILWAY_PROJECT_ID", "TIKTOK_FETCH_ENABLED"):
+            os.environ.pop(k, None)
+        assert _tiktok_fetch_enabled()
+        os.environ["RAILWAY_PROJECT_ID"] = "x"
+        assert not _tiktok_fetch_enabled()
+        os.environ["TIKTOK_FETCH_ENABLED"] = "1"
+        assert _tiktok_fetch_enabled()
+        os.environ.pop("RAILWAY_PROJECT_ID")
+        os.environ["TIKTOK_FETCH_ENABLED"] = "0"
+        assert not _tiktok_fetch_enabled()
+    finally:
+        os.environ.clear()
+        os.environ.update(env)
