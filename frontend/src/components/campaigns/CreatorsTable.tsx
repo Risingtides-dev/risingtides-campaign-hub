@@ -271,7 +271,7 @@ export function CreatorsTable({
                 >
                   {c.account_check.label === "renamed"
                     ? `now @${c.account_check.current_handle}`
-                    : c.account_check.label.replace("_", " ")}
+                    : c.account_check.label.split("_").join(" ")}
                 </span>
               ) : null}
               {c.platform === "instagram" ? (
