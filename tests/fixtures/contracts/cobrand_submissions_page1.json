@@ -1,0 +1,114 @@
+{
+ "items": [
+  {
+   "id": "sub1",
+   "status": "live",
+   "is_draft": false,
+   "collaboration_id": "col1",
+   "collaboration": {
+    "id": "col1",
+    "activation": {},
+    "creator": {},
+    "creator_v2": {}
+   },
+   "cover_url": "",
+   "content_url": "",
+   "has_content_rights": false,
+   "content_rights_expires_at": null,
+   "feedback": [],
+   "tiktok_video": {
+    "spark_authorizations": []
+   },
+   "created_at": "2026-12-10T00:00:00Z",
+   "social_content": {
+    "id": "sc1",
+    "id_platform": "7500000000000000001",
+    "platform": "tiktok",
+    "play_url": "",
+    "cover_url": "",
+    "play_count": 2000,
+    "like_count": 20,
+    "comment_count": 2,
+    "share_count": 1,
+    "description": "",
+    "published_at": "2026-12-10T15:00:00Z",
+    "country_code": "US",
+    "sound": {},
+    "carousel_assets": null,
+    "engagement_rate": 1.5,
+    "url": "https://www.tiktok.com/@creator1/video/7500000000000000001",
+    "author": {
+     "username": "creator1",
+     "follower_count": 5000,
+     "avatar_url": "",
+     "id": "a1",
+     "id_platform": "",
+     "platform": "tiktok",
+     "url": "",
+     "full_name": "",
+     "bio": "",
+     "is_private": false,
+     "is_verified": false
+    }
+   }
+  },
+  {
+   "id": "sub2",
+   "status": "live",
+   "is_draft": false,
+   "collaboration_id": "col2",
+   "collaboration": {
+    "id": "col2",
+    "activation": {},
+    "creator": {},
+    "creator_v2": {}
+   },
+   "cover_url": "",
+   "content_url": "",
+   "has_content_rights": false,
+   "content_rights_expires_at": null,
+   "feedback": [],
+   "tiktok_video": {
+    "spark_authorizations": []
+   },
+   "created_at": "2026-12-10T00:00:00Z",
+   "social_content": {
+    "id": "sc2",
+    "id_platform": "7500000000000000002",
+    "platform": "tiktok",
+    "play_url": "",
+    "cover_url": "",
+    "play_count": 4000,
+    "like_count": 40,
+    "comment_count": 4,
+    "share_count": 2,
+    "description": "",
+    "published_at": "2026-12-10T15:00:00Z",
+    "country_code": "US",
+    "sound": {},
+    "carousel_assets": null,
+    "engagement_rate": 1.5,
+    "url": "https://www.tiktok.com/@creator2/video/7500000000000000002",
+    "author": {
+     "username": "creator2",
+     "follower_count": 5000,
+     "avatar_url": "",
+     "id": "a2",
+     "id_platform": "",
+     "platform": "tiktok",
+     "url": "",
+     "full_name": "",
+     "bio": "",
+     "is_private": false,
+     "is_verified": false
+    }
+   }
+  }
+ ],
+ "links": {
+  "next": "cur2",
+  "previous": "",
+  "has_next": true,
+  "has_previous": false
+ }
+}

@@ -337,7 +337,7 @@ def main() -> int:
         for wait in [*DRIFT_RETRY_WAITS, None]:
             try:
                 _db.init()
-                drift = _db.schema_drift()
+                drift = _db.schema_drift(_db.SCRAPE_TABLES)
             except OperationalError as exc:
                 raise EnvironmentUnavailable(
                     "Hub database dropped during start: " + type(getattr(exc, "orig", exc)).__name__) from None

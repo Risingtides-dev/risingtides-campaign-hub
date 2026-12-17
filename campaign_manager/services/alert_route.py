@@ -37,6 +37,11 @@ def collect(summary: dict) -> Dict[str, str]:
             f"{a.get('account')} ({site}, {a.get('reason')}): {a.get('next_step')} Campaigns: {where}")
     for c in summary.get("sound_candidates") or []:
         out[_key("sound", c.get("slug", ""), c.get("reason", ""), c.get("sound_id", ""))] = c.get("action", "")
+    for dep, problems in (summary.get("contract_problems") or {}).items():
+        out[_key("contract", dep)] = (
+            f"Upstream {dep} changed shape ({'; '.join(problems[:3])}). The hub refuses its data "
+            "until fixed. Next step: update campaign_manager/services/contracts.py, the parser "
+            "and tests/fixtures/contracts/ to the new shape.")
     if summary.get("self_heal_errors"):
         out[_key("selfheal")] = ("Self-heal step failed: " + "; ".join(summary["self_heal_errors"][:5])
                                  + ". Next step: check the hub scrape run log.")

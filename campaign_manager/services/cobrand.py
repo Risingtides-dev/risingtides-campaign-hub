@@ -91,6 +91,11 @@ def parse_next_data(html: str) -> Optional[Dict]:
     if not promotion:
         return None
 
+    from campaign_manager.services import contracts
+    try:
+        contracts.check("cobrand_share_page", contracts.cobrand_promotion(promotion))
+    except contracts.ContractBroken:
+        return None  # unknown, never zeros posing as real numbers
     return extract_performance_data(promotion)
 
 

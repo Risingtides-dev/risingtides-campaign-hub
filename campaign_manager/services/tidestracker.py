@@ -285,6 +285,8 @@ def _fetch_all_tracked_pages(url: str) -> Tuple[Dict, List[Dict]]:
         payload = resp.json()
         if not isinstance(payload, dict):
             raise ValueError("tracker response was not a JSON object")
+        from campaign_manager.services import contracts
+        contracts.check("tidestracker_public", contracts.tracker_page(payload))
         if not first:
             first = payload
         videos.extend(payload.get("videos") or [])
