@@ -73,3 +73,68 @@ def test_finished_campaigns_never_reach_the_scrape_roster(monkeypatch):
     scheduler._run_campaign_refresh(None, None, SimpleNamespace(assert_held=lambda: None), 7)
     assert "done" not in asked and "done" not in refreshed
     assert set(refreshed) == {"live", "fresh"}
+
+
+def _scrape_script(tmp_path, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location(
+        "pi_scrape_under_test", Path(__file__).resolve().parents[1] / "scripts" / "pi_active_campaigns_scrape.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "LOCK_PATH", tmp_path / "lock")
+    monkeypatch.setattr(mod, "boot_id", lambda: "boot-now")
+    return mod
+
+
+def test_a_long_live_run_keeps_its_lock_however_old(tmp_path, monkeypatch):
+    import os
+    mod = _scrape_script(tmp_path, monkeypatch)
+    mod.LOCK_PATH.write_text(f"{os.getpid()} boot-now")
+    os.utime(mod.LOCK_PATH, (1, 1))  # written long ago
+    monkeypatch.setattr(mod, "pid_is_this_scraper", lambda pid: True)
+    assert mod.clear_stale_lock() is False and mod.LOCK_PATH.exists()
+
+
+def test_lock_of_a_dead_reused_or_previous_boot_owner_is_cleared(tmp_path, monkeypatch):
+    import os
+    mod = _scrape_script(tmp_path, monkeypatch)
+    for text, owner in (("999999 boot-now", True), (f"{os.getpid()} boot-old", True),
+                        (f"{os.getpid()} boot-now", False)):
+        mod.LOCK_PATH.write_text(text)
+        monkeypatch.setattr(mod, "pid_is_this_scraper", lambda pid, o=owner: o)
+        assert mod.clear_stale_lock() is True and not mod.LOCK_PATH.exists()
+
+
+def test_new_lock_records_pid_and_boot(tmp_path, monkeypatch):
+    import os
+    mod = _scrape_script(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "OUTPUT_ROOT", tmp_path)
+    fd = mod.acquire_lock()
+    try:
+        assert mod.LOCK_PATH.read_text() == f"{os.getpid()} boot-now"
+    finally:
+        mod.release_lock(fd)
+
+
+def test_a_briefly_refused_database_is_waited_out(tmp_path, monkeypatch):
+    mod = _scrape_script(tmp_path, monkeypatch)
+    tries, naps = [], []
+
+    def connect():
+        tries.append(1)
+        if len(tries) < 3:
+            raise OSError("Connection refused")
+
+    out = mod.wait_for_database("postgresql://x", waits=(1, 2, 3), sleep=naps.append, connect=connect)
+    assert out == {"ok": True, "attempts": 3, "errors": ["OSError", "OSError"]} and naps == [1, 2]
+    down = mod.wait_for_database("postgresql://x", waits=(1,), sleep=naps.append,
+                                 connect=lambda: (_ for _ in ()).throw(OSError("down")))
+    assert down["ok"] is False and down["attempts"] == 2
+
+
+def test_a_failed_link_handoff_is_retried(tmp_path, monkeypatch):
+    mod = _scrape_script(tmp_path, monkeypatch)
+    results = iter([{"ok": False, "returncode": 77}, {"ok": True, "returncode": 0}])
+    out = mod.export_queue_with_retry(waits=(5, 5), sleep=lambda _s: None, export=lambda: next(results))
+    assert out["ok"] is True and out["attempts"] == 2
