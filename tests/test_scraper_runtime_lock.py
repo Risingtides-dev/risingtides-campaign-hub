@@ -483,3 +483,261 @@ def test_wrapper_reconciles_missing_fingerprint_once_without_real_scrape(
                 break
             time.sleep(0.1)
         assert not state or state.startswith("Z"), f"orphan child survived: {child_pid}"
+
+
+def _lock_fixture(tmp_path: Path, pid: str, boot: str | None = None, status: str | None = None):
+    runtime = tmp_path / "output" / "local-scraper"
+    lock = runtime / "runner.lock"
+    lock.mkdir(parents=True)
+    (lock / "pid").write_text(pid + "\n", encoding="utf-8")
+    if boot is not None:
+        (lock / "boot").write_text(boot + "\n", encoding="utf-8")
+    if status is not None:
+        (runtime / "SCRAPER_STATUS.json").write_text(status, encoding="utf-8")
+    hook_log = tmp_path / "hook.log"
+    hook = tmp_path / "hook.sh"
+    hook.write_text(f"#!/bin/sh\necho \"$1\" >> {shlex.quote(str(hook_log))}\n", encoding="utf-8")
+    hook.chmod(0o755)
+    env = os.environ | {
+        "SCRAPER_MAIN": str(tmp_path),
+        "SCRAPER_WORKTREE": str(tmp_path),
+        "SCRAPER_RECOVERY_HOOK": str(hook),
+    }
+    return runtime, lock, hook_log, env
+
+
+def _current_boot() -> str:
+    return subprocess.check_output(["sysctl", "-n", "kern.bootsessionuuid"], text=True).strip()
+
+
+@pytest.mark.parametrize(
+    ("pid", "boot", "prior", "expected_stage", "expected_ok", "handed_off"),
+    [
+        ("99999999", None, None, "lock-stale", "false", True),
+        ("not-a-pid", None, None, "lock-ambiguous", "false", True),
+        ("SELF", "CURRENT", None, "lock-busy", "null", False),
+        # A live pid recorded under an earlier boot is a reused pid, never a running scrape.
+        ("SELF", "earlier-boot-id", None, "lock-stale", "false", True),
+        (
+            "99999999",
+            None,
+            '{"ok": false, "stage": "fetch-children-unknown", "rc": 125, "at": "x"}',
+            "lock-stale-after-children-unknown",
+            "false",
+            True,
+        ),
+    ],
+)
+def test_refused_lock_writes_distinct_status_and_hands_off(
+    tmp_path: Path, pid, boot, prior, expected_stage, expected_ok, handed_off
+):
+    pid = str(os.getpid()) if pid == "SELF" else pid
+    boot = _current_boot() if boot == "CURRENT" else boot
+    runtime, lock, hook_log, env = _lock_fixture(tmp_path, pid, boot, prior)
+    result = subprocess.run(
+        ["zsh", str(SCRIPTS / "pi_scrape_hourly.sh")],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 75, result.stderr
+    status = (runtime / "SCRAPER_STATUS.json").read_text(encoding="utf-8")
+    assert f'"stage": "{expected_stage}"' in status
+    assert f'"ok": {expected_ok}' in status
+    assert f"stage={expected_stage}" in result.stderr
+    assert (hook_log.read_text().split() if hook_log.exists() else []) == (
+        [expected_stage] if handed_off else []
+    )
+    # The wrapper never removes or rewrites a lock it does not own.
+    assert (lock / "pid").read_text(encoding="utf-8") == pid + "\n"
+
+
+def test_new_lock_records_owner_boot_and_reason(tmp_path: Path):
+    runtime = tmp_path / "output" / "local-scraper"
+    seen = tmp_path / "seen"
+    env = os.environ | {
+        "SCRAPER_MAIN": str(tmp_path),
+        "SCRAPER_WORKTREE": str(tmp_path / "missing-worktree"),
+        "SCRAPER_BASE_PYTHON": "/bin/sh",
+    }
+    # Stop right after the lock is taken (missing worktree) and inspect it via the trap-free copy.
+    script = (SCRIPTS / "pi_scrape_hourly.sh").read_text(encoding="utf-8").replace(
+        'write_status null "starting" 0',
+        f'cp -R "$RUNNER_LOCK" {shlex.quote(str(seen))}\nwrite_status null "starting" 0',
+        1,
+    )
+    copy = tmp_path / "wrapper.sh"
+    copy.write_text(script, encoding="utf-8")
+    result = subprocess.run(["zsh", str(copy)], env=env, capture_output=True, text=True, timeout=15, check=False)
+    assert result.returncode == 1
+    assert '"stage": "worktree-missing"' in (runtime / "SCRAPER_STATUS.json").read_text()
+    assert (seen / "pid").read_text().strip().isdigit()
+    assert (seen / "boot").read_text().strip() == _current_boot()
+    assert (seen / "reason").read_text().startswith("running since ")
+    assert not (runtime / "runner.lock").exists()
+
+
+def test_drift_hands_off_and_releases_lock(tmp_path: Path):
+    source = tmp_path / "source"
+    scripts = source / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy2(SCRIPTS / "pi_scrape_hourly.sh", scripts / "pi_scrape_hourly.sh")
+    for name in ("check_scraper_runtime.py", "provision_scraper_runtime.sh"):
+        (scripts / name).write_text("", encoding="utf-8")
+    (source / "requirements.txt").write_text("", encoding="utf-8")
+    for args in (
+        ["init", "-q", "--initial-branch=main"],
+        ["add", "."],
+        ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "fixture"],
+    ):
+        subprocess.run(["git", *args], cwd=source, check=True, capture_output=True)
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=source, check=True)
+    subprocess.run(["git", "push", "-q", "-u", "origin", "main"], cwd=source, check=True)
+    installed = tmp_path / "output" / "local-scraper" / "run_prod_scrape.sh"
+    installed.parent.mkdir(parents=True)
+    installed.write_text((SCRIPTS / "pi_scrape_hourly.sh").read_text() + "\n# local edit\n")
+    hook_log = tmp_path / "hook.log"
+    hook = tmp_path / "hook.sh"
+    hook.write_text(f"#!/bin/sh\necho \"$1\" >> {shlex.quote(str(hook_log))}\n", encoding="utf-8")
+    hook.chmod(0o755)
+    env = os.environ | {
+        "SCRAPER_MAIN": str(tmp_path),
+        "SCRAPER_WORKTREE": str(source),
+        "SCRAPER_BASE_PYTHON": sys.executable,
+        "SCRAPER_RECOVERY_HOOK": str(hook),
+    }
+    result = subprocess.run(["zsh", str(installed)], env=env, capture_output=True, text=True, timeout=30, check=False)
+    assert result.returncode == 1, result.stderr
+    assert '"stage": "runner-drift"' in (installed.parent / "SCRAPER_STATUS.json").read_text()
+    assert hook_log.read_text().split() == ["runner-drift"]
+    assert not (installed.parent / "runner.lock").exists()
+
+
+def _rollback_fixture(tmp_path: Path):
+    source = tmp_path / "source"
+    scripts = source / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy2(SCRIPTS / "pi_scrape_hourly.sh", scripts / "pi_scrape_hourly.sh")
+    (source / "requirements.txt").write_text("", encoding="utf-8")
+    (scripts / "check_scraper_runtime.py").write_text(
+        "import sys\nprint('synthetic' if '--fingerprint' in sys.argv else '{}')\n", encoding="utf-8"
+    )
+    (scripts / "provision_scraper_runtime.sh").write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+    (scripts / "pi_active_campaigns_scrape.py").write_text(
+        "import pathlib, sys\n"
+        "sys.exit(int((pathlib.Path(__file__).parents[1] / 'scrape_rc').read_text()))\n",
+        encoding="utf-8",
+    )
+    (source / "scrape_rc").write_text("0\n", encoding="utf-8")
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    for args in (
+        ["init", "-q", "--initial-branch=main"],
+        ["remote", "add", "origin", str(origin)],
+    ):
+        subprocess.run(["git", *args], cwd=source, check=True, capture_output=True)
+
+    def commit(scrape_rc: int, extra: dict[str, str] | None = None) -> str:
+        # A developer pushes on top of main, wherever the production worktree is pinned.
+        subprocess.run(["git", "reset", "-q", "--hard", "origin/main"], cwd=source, capture_output=True)
+        (source / "scrape_rc").write_text(f"{scrape_rc}\n", encoding="utf-8")
+        for name, text in (extra or {}).items():
+            (source / name).write_text(text, encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=source, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=t@example.test", "commit", "-qm", f"rc {scrape_rc}"],
+            cwd=source, check=True,
+        )
+        subprocess.run(["git", "push", "-q", "-u", "origin", "main"], cwd=source, check=True, capture_output=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+
+    runtime = tmp_path / "output" / "local-scraper"
+    venv = runtime / "prod-venvs" / "synthetic"
+    (venv / "bin").mkdir(parents=True)
+    (venv / ".complete").touch()
+    (venv / ".scraper-runtime-freeze.txt").write_text("pip==0\n", encoding="utf-8")
+    (venv / "bin" / "python").write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = -m ] && [ \"$2\" = pip ]; then\n"
+        "  if [ \"$3\" = check ]; then exit 0; fi\n"
+        "  if [ \"$3\" = freeze ]; then printf 'pip==0\\n'; exit 0; fi\n"
+        "fi\n"
+        f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    (venv / "bin" / "python").chmod(0o755)
+    (runtime / "prod-venv").symlink_to(venv)
+    env = os.environ | {
+        "SCRAPER_MAIN": str(tmp_path),
+        "SCRAPER_WORKTREE": str(source),
+        "SCRAPER_BASE_PYTHON": sys.executable,
+    }
+
+    def run():
+        result = subprocess.run(
+            ["zsh", str(scripts / "pi_scrape_hourly.sh")], env=env, capture_output=True, text=True, timeout=30
+        )
+        status = (runtime / "SCRAPER_STATUS.json").read_text(encoding="utf-8")
+        return result, status
+
+    return commit, run, runtime
+
+
+def test_failed_main_rolls_back_to_last_good_until_main_moves(tmp_path: Path):
+    commit, run, runtime = _rollback_fixture(tmp_path)
+    good = commit(0)
+    result, status = run()
+    assert result.returncode == 0, result.stderr
+    assert f'"sha": "{good}", "pinned": false' in status
+    assert (runtime / "last-good-sha").read_text().strip() == good
+
+    bad = commit(1)
+    result, status = run()
+    assert result.returncode == 1
+    assert '"stage": "scrape-exit"' in status and f'"sha": "{bad}"' in status
+
+    # Next run: main is held back to the last good revision, and says so.
+    for _ in range(2):
+        result, status = run()
+        assert result.returncode == 0, result.stderr
+        assert f'"sha": "{good}", "pinned": true' in status
+        assert f"ROLLBACK: main {bad[:12]} failed at run time; running last good {good[:12]}" in result.stderr
+        assert (runtime / "pinned-sha").read_text().split() == [bad, good]
+
+    fixed = commit(0)
+    result, status = run()
+    assert result.returncode == 0, result.stderr
+    assert f'"sha": "{fixed}", "pinned": false' in status
+    assert "rollback ended: main moved" in result.stderr
+    assert not (runtime / "pinned-sha").exists()
+    assert (runtime / "last-good-sha").read_text().strip() == fixed
+
+
+def test_rollback_ends_when_last_good_fails_too(tmp_path: Path):
+    commit, run, runtime = _rollback_fixture(tmp_path)
+    good = commit(0)
+    assert run()[0].returncode == 0
+    commit(1)
+    assert run()[0].returncode == 1
+    result, status = run()
+    assert f'"sha": "{good}", "pinned": true' in status
+    # Now the pinned good revision fails at run time too (record it as such): the cause is not the code.
+    (runtime / "SCRAPER_STATUS.json").write_text(
+        status.replace('"ok": true, "stage": "completed", "rc": 0', '"ok": false, "stage": "scrape-exit", "rc": 1')
+    )
+    result, status = run()
+    assert "rollback ended: last good" in result.stderr
+    assert '"pinned": false' in status
+    assert not (runtime / "pinned-sha").exists()
+
+
+def test_no_rollback_when_runtime_files_differ(tmp_path: Path):
+    commit, run, runtime = _rollback_fixture(tmp_path)
+    commit(0)
+    assert run()[0].returncode == 0
+    bad = commit(1, {"requirements.txt": "# changed\n"})
+    assert run()[0].returncode == 1
+    result, status = run()
+    assert result.returncode == 1
+    assert f'"sha": "{bad}", "pinned": false' in status
+    assert not (runtime / "pinned-sha").exists()
