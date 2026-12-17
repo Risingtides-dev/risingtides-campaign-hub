@@ -39,6 +39,19 @@ def _get(db, slug="c1"):
         return c
 
 
+class Clock:
+    """A clock tests move by hand (the job's backoff reads it)."""
+
+    def __init__(self, start=None):
+        self.t = start or datetime.now()
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, **kw):
+        self.t += timedelta(**kw)
+
+
 class Recorder:
     def __init__(self, behaviour=None):
         self.calls = []
@@ -113,13 +126,16 @@ def test_definite_failure_releases_claim_and_retries_up_to_limit(db):
         raise tce.SendFailed("HTTP 500: boom")
 
     send = Recorder(fail)
+    clock = Clock()
     for _ in range(5):
-        tce.run_tracker_email_pass(cfg=_cfg(max_attempts=3), send=send)
+        tce.run_tracker_email_pass(cfg=_cfg(max_attempts=3), send=send, now=clock)
+        clock.advance(hours=3)  # past every backoff wait
     assert len(send.calls) == 3
     c = _get(db)
     assert c.tracker_email_sent_at is None
     assert c.tracker_email_attempts == 3
     assert "boom" in c.tracker_email_error
+    assert c.tracker_email_error.startswith("gave up after 3 tries")
 
 
 def test_failure_then_success_sends_exactly_once(db):
@@ -133,8 +149,10 @@ def test_failure_then_success_sends_exactly_once(db):
         return {"delivered": [m["to"]]}
 
     send = Recorder(flaky)
+    clock = Clock()
     for _ in range(4):
-        tce.run_tracker_email_pass(cfg=_cfg(), send=send)
+        tce.run_tracker_email_pass(cfg=_cfg(), send=send, now=clock)
+        clock.advance(hours=1)
     assert len(send.calls) == 2
     c = _get(db)
     assert c.tracker_email_sent_at is not None

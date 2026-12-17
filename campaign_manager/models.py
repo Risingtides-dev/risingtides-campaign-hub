@@ -69,6 +69,10 @@ class Campaign(Base):
     tracker_email_sent_at = Column(DateTime, nullable=True)
     tracker_email_attempts = Column(Integer, default=0)
     tracker_email_error = Column(Text, nullable=True)
+    # Earliest time a failed send may be tried again (backoff).
+    tracker_email_next_attempt_at = Column(DateTime, nullable=True)
+    # Once-only claim for the job's own "make the tracker" step.
+    tracker_autocreate_at = Column(DateTime, nullable=True)
 
     # Completion tracking (none -> booked -> completed, cycles)
     completion_status = Column(String(20), default="none")

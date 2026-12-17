@@ -331,6 +331,9 @@ def fetch_page_campaign_fields(notion_page_id: str) -> Optional[Dict]:
         return {
             "content_types": _parse_content_types(props),
             "internal_captions": _parse_internal_captions(notion_page_id, props),
+            # The submission form writes the client's address here; the
+            # tracker email fills client_email from it.
+            "client_email": _get_email(props.get("Key Contact Email") or {}).strip(),
         }
     except (ValueError, AttributeError):
         return None

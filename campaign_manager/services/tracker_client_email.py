@@ -29,6 +29,24 @@ Once-only guarantee:
 Backlog guard: only campaigns created at or after ``TRACKER_EMAIL_SINCE`` are
 eligible, so turning this on never emails older campaigns.
 
+Self-healing (each tick, before sending, for campaigns not yet emailed):
+  * No ``client_email``: read "Key Contact Email" from the campaign's linked
+    Notion CRM page; with no linked page, use the one CRM entry that is the
+    same release. Tried again every tick until found.
+  * No tracker after ``TRACKER_GRACE_MINUTES`` (the intake job normally makes
+    it within seconds) and a Cobrand share link is set: make it, once
+    (``tracker_autocreate_at`` claim).
+  * What is still missing is written to ``tracker_email_error`` as
+    "waiting for: ...", which the Studio watchdog turns into one alert.
+  * A send that definitely failed waits 10, 20, 40... minutes before the next
+    try (``tracker_email_next_attempt_at``), up to ``TRACKER_EMAIL_MAX_ATTEMPTS``.
+  * Every tick leaves one ``cron_log`` row (job_type ``tracker_email``) with
+    its time and counts, so the watchdog can tell a stopped job from an idle one.
+
+Second executor: ``python -m campaign_manager.services.tracker_client_email``
+runs one pass outside the web app (the Studio watchdog uses it when the
+hub's own job stops waking). The claims above make two executors safe.
+
 Transport: Cloudflare Email Service REST API
 (POST /accounts/{account_id}/email/sending/send). The ``from`` address must be
 on a domain onboarded for Email Sending in that account.
@@ -55,18 +73,22 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Callable, Optional
 
 import requests
 
 from campaign_manager import db as _db
-from campaign_manager.models import Campaign, TrackerCampaignLink
+from campaign_manager.models import Campaign, CronLog, TrackerCampaignLink
 
 log = logging.getLogger(__name__)
 
 CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4"
 _EMAIL_RE = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
+HEARTBEAT_JOB_TYPE = "tracker_email"
+TRACKER_GRACE_MINUTES = 30
+BACKOFF_BASE_MINUTES = 10
+WAITING_PREFIX = "waiting for: "
 
 
 class SendFailed(Exception):
@@ -348,7 +370,7 @@ def _never_connected(exc: requests.ConnectionError) -> bool:
     return False
 
 
-def _eligible_ids(session, cfg: EmailConfig) -> list[int]:
+def _eligible_ids(session, cfg: EmailConfig, at: datetime) -> list[int]:
     q = (
         session.query(Campaign.id)
         .filter(Campaign.tracker_email_sent_at.is_(None))
@@ -363,9 +385,201 @@ def _eligible_ids(session, cfg: EmailConfig) -> list[int]:
             )
         )
         .filter(Campaign.created_at >= cfg.since)
+        .filter(
+            Campaign.tracker_email_next_attempt_at.is_(None)
+            | (Campaign.tracker_email_next_attempt_at <= at)
+        )
         .order_by(Campaign.id)
     )
     return [row[0] for row in q.all()]
+
+
+def _pending_ids(session, cfg: EmailConfig) -> list[int]:
+    """New campaigns that have not had their email yet, whatever is missing."""
+    q = (
+        session.query(Campaign.id)
+        .filter(Campaign.tracker_email_sent_at.is_(None))
+        .filter(Campaign.dashboard_sent_at.is_(None))
+        .filter(Campaign.created_at >= cfg.since)
+        .order_by(Campaign.id)
+    )
+    return [row[0] for row in q.all()]
+
+
+def first_address(raw) -> str:
+    """The first valid address in a contact field ("a@x.com, b@y.com" -> a@x.com)."""
+    if not isinstance(raw, str):
+        return ""
+    for part in re.split(r"[\s,;]+", raw.strip()):
+        part = part.strip().strip("<>").strip()
+        if _EMAIL_RE.match(part):
+            return part
+    return ""
+
+
+def _crm_match_email(campaign: Campaign, entries: list) -> str:
+    """The address of the one CRM entry that is this release, or "" if none or unclear."""
+    from campaign_manager.services.client_campaign_autolink import same_release
+    row = {
+        "notion_page_id": campaign.notion_page_id or "",
+        "artist": campaign.artist or "",
+        "song": campaign.song or "",
+        "start_date": campaign.start_date or "",
+        "created_at": campaign.created_at.isoformat() if campaign.created_at else "",
+    }
+    found = {first_address(e.get("email")).lower() for e in entries if same_release(e, row)}
+    found.discard("")
+    return found.pop() if len(found) == 1 else ""
+
+
+def _tracker_name(c: Campaign) -> str:
+    # Same naming as the Hub's "Create tracker" button (campaigns.create_tracker).
+    artist, song = c.artist or "", c.song or ""
+    if artist and song:
+        return f"{artist} - {song}"
+    if artist:
+        return f"{artist} Campaign"
+    return c.title or c.slug
+
+
+def _create_tracker(c: Campaign) -> tuple:
+    from campaign_manager.services.tidestracker import create_tracker_campaign
+    return create_tracker_campaign(
+        name=_tracker_name(c), slug=c.slug, cobrand_share_url=c.cobrand_share_url,
+    )
+
+
+def _claim_tracker_create(session, campaign_id: int, at: datetime) -> bool:
+    updated = (
+        session.query(Campaign)
+        .filter(Campaign.id == campaign_id)
+        .filter(Campaign.tracker_autocreate_at.is_(None))
+        .filter(Campaign.tracker_campaign_id.is_(None) | (Campaign.tracker_campaign_id == ""))
+        .update({Campaign.tracker_autocreate_at: at}, synchronize_session=False)
+    )
+    session.commit()
+    return updated == 1
+
+
+def heal_missing_pieces(
+    cfg: EmailConfig,
+    now: Optional[Callable[[], datetime]] = None,
+    page_fields: Optional[Callable[[str], Optional[dict]]] = None,
+    crm_entries: Optional[Callable[[], Optional[list]]] = None,
+    make_tracker: Optional[Callable[[Campaign], tuple]] = None,
+) -> dict:
+    """Fill a new campaign's client email and tracker when they are missing.
+
+    Runs every tick for every new campaign that has not had its email, so a
+    contact added to Notion later, or a Cobrand link added later, is picked up
+    without anyone pressing anything.
+    """
+    from campaign_manager.services import client_campaign_autolink, notion
+    from campaign_manager.services.tidestracker import TidesTrackerError
+
+    now = now or datetime.now
+    page_fields = page_fields or notion.fetch_page_campaign_fields
+    crm_entries = crm_entries or client_campaign_autolink.fetch_crm_entries
+    make_tracker = make_tracker or _create_tracker
+    summary = {"email_filled": 0, "tracker_created": 0, "waiting": 0}
+    crm = None  # read at most once per tick, and only when needed
+
+    with _db.get_session() as s:
+        ids = _pending_ids(s, cfg)
+
+    for campaign_id in ids:
+        missing = []
+        with _db.get_session() as s:
+            c = s.get(Campaign, campaign_id)
+            if c is None:
+                continue
+            if not (c.client_email or "").strip():
+                if (c.notion_page_id or "").strip():
+                    fields = page_fields(c.notion_page_id.strip())
+                    if fields is None:
+                        email, why = "", "its Notion CRM page could not be read"
+                    else:
+                        email = first_address(fields.get("client_email"))
+                        why = "Key Contact Email is empty on its Notion CRM page"
+                else:
+                    if crm is None:
+                        crm = crm_entries()
+                    email = _crm_match_email(c, crm or [])
+                    why = ("no Notion CRM page is linked and the CRM could not be read" if crm is None
+                           else "no Notion CRM page is linked and no single CRM entry matches it")
+                if email:
+                    c.client_email = email
+                    summary["email_filled"] += 1
+                    log.info("tracker email: filled client email for %s from the CRM", c.slug)
+                else:
+                    missing.append(f"client email ({why})")
+            s.commit()
+
+            has_tracker = bool(tracker_link(c, s))
+            make = False
+            if not has_tracker:
+                age = now() - (c.created_at or now())
+                if not (c.cobrand_share_url or "").strip():
+                    missing.append("tracker (the campaign has no Cobrand share link)")
+                elif age < timedelta(minutes=TRACKER_GRACE_MINUTES):
+                    missing.append("tracker (giving the intake job time to make it)")
+                elif _claim_tracker_create(s, campaign_id, now()):
+                    make = True
+                else:
+                    missing.append("tracker (an earlier try to make it did not finish)")
+            snapshot = Campaign(
+                slug=c.slug, title=c.title, artist=c.artist, song=c.song,
+                cobrand_share_url=c.cobrand_share_url,
+            )
+
+        if make:
+            try:
+                tracker_id, tracker_url = make_tracker(snapshot)
+                _db.update_campaign_fields(snapshot.slug, {
+                    "tracker_campaign_id": tracker_id, "tracker_url": tracker_url,
+                })
+                summary["tracker_created"] += 1
+                log.info("tracker email: made the tracker for %s", snapshot.slug)
+            except TidesTrackerError as exc:
+                # The tracker service said no: release the claim so the next tick retries.
+                with _db.get_session() as s:
+                    s.query(Campaign).filter(Campaign.id == campaign_id).update(
+                        {Campaign.tracker_autocreate_at: None}, synchronize_session=False)
+                    s.commit()
+                missing.append(f"tracker (making it failed: {str(exc)[:200]})")
+
+        with _db.get_session() as s:
+            c = s.get(Campaign, campaign_id)
+            if c is None:
+                continue
+            current = c.tracker_email_error or ""
+            if missing:
+                note = WAITING_PREFIX + "; ".join(missing)
+                if current != note and (not current or current.startswith(WAITING_PREFIX)):
+                    c.tracker_email_error = note
+                summary["waiting"] += 1
+            elif current.startswith(WAITING_PREFIX):
+                c.tracker_email_error = None
+            s.commit()
+    return summary
+
+
+def _heartbeat(at: datetime, summary: dict) -> None:
+    """One cron_log row per job, rewritten every tick: when it last woke and what it did."""
+    try:
+        with _db.get_session() as s:
+            row = (s.query(CronLog).filter(CronLog.job_type == HEARTBEAT_JOB_TYPE)
+                   .order_by(CronLog.id.desc()).first())
+            if row is None:
+                row = CronLog(job_type=HEARTBEAT_JOB_TYPE, status="completed", started_at=at)
+                s.add(row)
+            row.status = "completed"
+            row.started_at = at
+            row.finished_at = datetime.now()
+            row.summary = summary
+            s.commit()
+    except Exception:  # never let the heartbeat stop a send; the watchdog sees a stale beat
+        log.exception("tracker email: heartbeat write failed")
 
 
 def _claim(session, campaign_id: int, now: datetime) -> bool:
@@ -385,8 +599,14 @@ def run_tracker_email_pass(
     cfg: Optional[EmailConfig] = None,
     send: Optional[Callable[[dict, EmailConfig], dict]] = None,
     now: Optional[Callable[[], datetime]] = None,
+    heal: Optional[Callable[..., dict]] = None,
 ) -> dict:
-    """One scheduler tick. Returns counts for logging/tests."""
+    """One scheduler tick. Returns counts for logging/tests.
+
+    ``heal`` fills missing client emails and trackers first. The scheduler's
+    call (no ``cfg``) always heals; a caller passing ``cfg`` heals only when it
+    passes ``heal`` too.
+    """
     summary = {"sent": 0, "failed": 0, "uncertain": 0, "skipped": 0}
     if not _db.is_active():
         return summary
@@ -394,14 +614,25 @@ def run_tracker_email_pass(
         # The SQLAlchemy jobstore can keep this job after the flag is turned
         # off; the flag is re-checked on every tick so "off" means off.
         return summary
+    if cfg is None and heal is None:
+        heal = heal_missing_pieces
     cfg = cfg or load_config()
     if cfg is None:
         return summary
     send = send or cloudflare_send
     now = now or datetime.now
+    started = now()
+
+    healed = {}
+    if heal is not None:
+        try:
+            healed = heal(cfg, now=now)
+        except Exception:  # a CRM or tracker outage must not stop ready emails going out
+            log.exception("tracker email: heal step failed; sending what is ready")
+            healed = {"error": "heal step failed"}
 
     with _db.get_session() as s:
-        ids = _eligible_ids(s, cfg)
+        ids = _eligible_ids(s, cfg, now())
 
     for campaign_id in ids:
         with _db.get_session() as s:
@@ -430,7 +661,12 @@ def run_tracker_email_pass(
             result = send(message, cfg)
         except SendFailed as exc:
             log.warning("tracker email: send failed for %s (attempt %d): %s", slug, attempts + 1, exc)
-            _record(campaign_id, attempts + 1, str(exc)[:1000], release=True)
+            # Back off 10, 20, 40... minutes so a provider outage is waited out, not hammered.
+            wait = timedelta(minutes=BACKOFF_BASE_MINUTES * 2 ** attempts)
+            error = str(exc)[:1000]
+            if attempts + 1 >= cfg.max_attempts:
+                error = f"gave up after {attempts + 1} tries: {error}"
+            _record(campaign_id, attempts + 1, error, release=True, next_attempt_at=now() + wait)
             summary["failed"] += 1
             continue
         except Exception as exc:  # SendUncertain or anything unexpected: may have gone out
@@ -449,21 +685,45 @@ def run_tracker_email_pass(
         log.info("tracker email: sent tracker link for %s", slug)
         summary["sent"] += 1
 
-    if any(summary.values()):
-        log.info("tracker email pass: %s", summary)
+    if any(summary.values()) or any(v for k, v in healed.items() if k != "waiting"):
+        log.info("tracker email pass: %s healed: %s", summary, healed)
+    _heartbeat(started, {**summary, **{f"heal_{k}": v for k, v in healed.items()}})
     return summary
 
 
 def _record(campaign_id: int, attempts: int, error: Optional[str], release: bool,
-            mark_dashboard_sent: bool = False) -> None:
+            mark_dashboard_sent: bool = False, next_attempt_at: Optional[datetime] = None) -> None:
     with _db.get_session() as s:
         c = s.get(Campaign, campaign_id)
         if c is None:
             return
         c.tracker_email_attempts = attempts
         c.tracker_email_error = error
+        c.tracker_email_next_attempt_at = next_attempt_at
         if release:
             c.tracker_email_sent_at = None
         elif mark_dashboard_sent and c.dashboard_sent_at is None:
             c.dashboard_sent_at = c.tracker_email_sent_at or datetime.now()
         s.commit()
+
+
+def main() -> int:
+    """One pass outside the web app (the Studio watchdog's second executor).
+
+    Uses the same env as the hub (``railway run``). Prints the counts as JSON.
+    Exits 0 even when the flag is off, so the caller reads the printed state.
+    """
+    import json
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    if not _db.init(reconcile_schema=False):
+        print(json.dumps({"error": "no DATABASE_URL"}))
+        return 2
+    if not is_enabled():
+        print(json.dumps({"enabled": False}))
+        return 0
+    print(json.dumps({"enabled": True, **run_tracker_email_pass()}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

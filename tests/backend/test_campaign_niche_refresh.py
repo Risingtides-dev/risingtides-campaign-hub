@@ -205,7 +205,7 @@ def test_long_captions_that_cannot_be_read_whole_are_unreadable_not_cut_short(mo
     }}
     with patch.object(notion.requests, 'get', side_effect=[page, Mock(status_code=502)]):
         result = notion.fetch_page_campaign_fields('crm-page')
-    assert result == {'content_types': ['Coffee'], 'internal_captions': None}
+    assert result == {'content_types': ['Coffee'], 'internal_captions': None, 'client_email': ''}
 
 
 def test_captions_endpoint_lists_active_read_campaigns_with_their_sound(client, db):
