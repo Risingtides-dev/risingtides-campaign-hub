@@ -8,10 +8,11 @@ maintains a local "folder" overlay (groups + assignments).
 from __future__ import annotations
 
 import logging
+import os
 from typing import Dict, List, Optional, Tuple
 
 import requests as _requests
-from flask import current_app
+from flask import current_app, has_app_context
 
 log = logging.getLogger(__name__)
 
@@ -33,10 +34,18 @@ TIDESTRACKER_PUBLIC_URL = "https://risingtides-tracker.com/"
 TIDESTRACKER_DEFAULT_API = "https://risingtides-tracker.com/api"
 
 
+def _setting(name: str) -> str:
+    # Background jobs (the scheduler thread, the Studio's second executor) run without a Flask app
+    # context; the app config reads these same environment variables (config.py).
+    if has_app_context():
+        return current_app.config.get(name, "") or ""
+    return os.environ.get(name, "")
+
+
 def _config() -> Tuple[str, str, str]:
-    api = current_app.config.get("TIDESTRACKER_API_URL", "") or TIDESTRACKER_DEFAULT_API
-    key = current_app.config.get("TIDESTRACKER_SERVICE_KEY", "")
-    base = current_app.config.get("TIDESTRACKER_BASE_URL", "") or TIDESTRACKER_PUBLIC_URL
+    api = _setting("TIDESTRACKER_API_URL") or TIDESTRACKER_DEFAULT_API
+    key = _setting("TIDESTRACKER_SERVICE_KEY")
+    base = _setting("TIDESTRACKER_BASE_URL") or TIDESTRACKER_PUBLIC_URL
     if not key:
         raise TidesTrackerError(
             "TidesTracker not configured. Set TIDESTRACKER_SERVICE_KEY.",
@@ -141,7 +150,7 @@ def create_tracker_campaign(
         raise TidesTrackerError(f"Failed to create tracker: {e}", status_code=502)
 
     tracker_campaign_id = (result.get("campaign") or {}).get("id", "") or ""
-    tracker_url = f"{base}/{tracker_campaign_id}" if base and tracker_campaign_id else ""
+    tracker_url = f"{base.rstrip('/')}/{tracker_campaign_id}" if base and tracker_campaign_id else ""
     return tracker_campaign_id, tracker_url
 
 
