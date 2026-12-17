@@ -89,6 +89,7 @@ HEARTBEAT_JOB_TYPE = "tracker_email"
 TRACKER_GRACE_MINUTES = 30
 BACKOFF_BASE_MINUTES = 10
 WAITING_PREFIX = "waiting for: "
+HEAL_WINDOW_DAYS = 30  # a campaign nobody completes in a month stops being looked up
 
 
 class SendFailed(Exception):
@@ -394,13 +395,13 @@ def _eligible_ids(session, cfg: EmailConfig, at: datetime) -> list[int]:
     return [row[0] for row in q.all()]
 
 
-def _pending_ids(session, cfg: EmailConfig) -> list[int]:
-    """New campaigns that have not had their email yet, whatever is missing."""
+def _pending_ids(session, cfg: EmailConfig, at: datetime) -> list[int]:
+    """New campaigns (last 30 days) that have not had their email yet, whatever is missing."""
     q = (
         session.query(Campaign.id)
         .filter(Campaign.tracker_email_sent_at.is_(None))
         .filter(Campaign.dashboard_sent_at.is_(None))
-        .filter(Campaign.created_at >= cfg.since)
+        .filter(Campaign.created_at >= max(cfg.since, at - timedelta(days=HEAL_WINDOW_DAYS)))
         .order_by(Campaign.id)
     )
     return [row[0] for row in q.all()]
@@ -485,7 +486,7 @@ def heal_missing_pieces(
     crm = None  # read at most once per tick, and only when needed
 
     with _db.get_session() as s:
-        ids = _pending_ids(s, cfg)
+        ids = _pending_ids(s, cfg, now())
 
     for campaign_id in ids:
         missing = []

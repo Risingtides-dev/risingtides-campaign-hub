@@ -146,6 +146,14 @@ def test_campaigns_from_before_switch_on_are_never_filled_or_emailed(db):
     assert _get(db).client_email == ""
 
 
+def test_campaigns_older_than_the_heal_window_are_no_longer_looked_up(db):
+    _add(db)
+    pages = []
+    heal = _heal(page_fields=lambda pid: pages.append(pid) or {"client_email": ""})
+    tce.run_tracker_email_pass(cfg=_cfg(), send=Sender(), heal=heal, now=Clock(NEW + timedelta(days=31)))
+    assert pages == []
+
+
 # --- tracker ----------------------------------------------------------------
 
 def test_missing_tracker_is_made_after_the_grace_period_exactly_once(db):
