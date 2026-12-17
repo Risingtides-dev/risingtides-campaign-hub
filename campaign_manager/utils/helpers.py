@@ -226,16 +226,69 @@ def round_start_date(value: object) -> date | None:
         return None
 
 
+_POST_TZ = None
+
+
+def _post_tz():
+    global _POST_TZ
+    if _POST_TZ is None:
+        from zoneinfo import ZoneInfo
+        _POST_TZ = ZoneInfo("America/New_York")
+    return _POST_TZ
+
+
+def post_datetime(value: object) -> datetime | None:
+    """The one parse boundary for post times (FAILURES #5): an aware UTC
+    datetime from a datetime (naive = this host's local time, as
+    ``datetime.fromtimestamp`` makes it), a date, epoch seconds or
+    milliseconds, an ISO string (``Z`` allowed) or ``YYYYMMDD``; else None."""
+    from datetime import timezone
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, datetime):
+        return (value.astimezone() if value.tzinfo is None else value).astimezone(timezone.utc)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, 12, tzinfo=timezone.utc)
+    if isinstance(value, (int, float)):
+        seconds = value / 1000 if value > 1e11 else value
+        try:
+            return datetime.fromtimestamp(seconds, tz=timezone.utc) if seconds > 0 else None
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"\d{8}", text):
+            try:
+                return datetime.strptime(text, "%Y%m%d").replace(hour=12, tzinfo=timezone.utc)
+            except ValueError:
+                return None
+        if re.fullmatch(r"\d{9,13}(\.\d+)?", text):
+            return post_datetime(float(text))
+        try:
+            return post_datetime(datetime.fromisoformat(text.replace("Z", "+00:00")))
+        except ValueError:
+            return None
+    return None
+
+
 def video_post_date(video: Dict) -> date | None:
-    """Read a post's calendar date from scraper metadata, if trustworthy."""
+    """A post's calendar date (US Eastern, the campaigns' calendar), if trustworthy."""
     ts = video.get("timestamp")
+    # Inputs that always parsed keep their own calendar date.
     if isinstance(ts, datetime):
         return ts.date()
+    if isinstance(ts, date):
+        return ts
     if isinstance(ts, str) and ts.strip():
         try:
             return datetime.fromisoformat(ts.strip().replace("Z", "+00:00")).date()
         except ValueError:
             pass
+    # Epoch numbers (int, float, ms, or digit strings) used to be dropped.
+    if isinstance(ts, (int, float)) or (isinstance(ts, str) and re.fullmatch(r"\d{9,13}(\.\d+)?", ts.strip())):
+        parsed = post_datetime(ts)
+        if parsed is not None:
+            return parsed.astimezone(_post_tz()).date()
     upload = video.get("upload_date")
     if isinstance(upload, str) and re.fullmatch(r"\d{8}", upload.strip()):
         try:

@@ -22,7 +22,7 @@ from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 
 from campaign_manager import db as _db
 from campaign_manager.services.apify_instagram import clean_username
-from campaign_manager.utils.helpers import build_round_end_by_slug, round_end_for_video, round_qualified_videos
+from campaign_manager.utils.helpers import build_round_end_by_slug, round_end_for_video, round_qualified_videos, video_post_date
 
 log = logging.getLogger(__name__)
 
@@ -85,6 +85,16 @@ def _save_discovered_sounds(slug: str, meta: dict, discovered_sound_ids: list[st
         if sound_id not in snapshot and sound_id not in additional:
             additional.append(sound_id)
     _db.update_campaign_fields(slug, {"additional_sounds": additional})
+
+
+def run_tiktok_freshness_check() -> dict:
+    """Scheduler entry: never raises."""
+    from campaign_manager.services.run_health import ensure_fresh_tiktok
+    try:
+        return ensure_fresh_tiktok()
+    except Exception as exc:
+        log.exception("TikTok freshness check failed")
+        return {"action": "error", "error": type(exc).__name__}
 
 
 def _sound_owners(all_campaigns: list) -> dict:
@@ -526,6 +536,16 @@ def init_scheduler(
             misfire_grace_time=300,
         )
 
+    # FAILURES #4/#11: a host that cannot read TikTok (Railway) checks every
+    # 30 minutes that the scrape node's last good TikTok read is fresh, and
+    # asks the node for a catch-up run when it is not.
+    if not _tiktok_fetch_enabled():
+        _scheduler.add_job(
+            run_tiktok_freshness_check, "interval", minutes=30,
+            id="tiktok_freshness", replace_existing=True,
+            coalesce=True, max_instances=1, misfire_grace_time=600,
+        )
+
     # Cron-log janitor: reaps cron_log rows stuck in 'running' beyond
     # CRON_REAP_THRESHOLD_MINUTES (default 30). Daemon threads spawned
     # from /api/cron/trigger die on worker recycle and leave their rows
@@ -795,6 +815,8 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
     total_videos_checked = 0
     discovered_sound_ids = []
     sound_repairs: list = []
+    total_fetched_videos = 0
+    total_undated_videos = 0
     sound_candidates: list = []
     errors = []
     per_campaign = {}
@@ -928,6 +950,8 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
                     round_end=round_ends.get(slug), sound_owners=sound_owners,
                 )
                 sound_candidates.extend(result.get("sound_candidates", []))
+                total_fetched_videos += result.get("fetched_videos", 0)
+                total_undated_videos += result.get("undated_videos", 0)
                 campaigns_refreshed += 1
                 total_new_matches += result.get("new_matches", 0)
                 total_videos_checked += result.get("videos_checked", 0)
@@ -1004,7 +1028,13 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             if total_creators_scraped > 0
             else 0.0
         )
-        is_degraded = _scrape_run_is_degraded(
+        # FAILURES #5: a date-format change upstream makes every post
+        # "undated", which drops it silently. Most posts undated = alarm.
+        date_parse_failure = total_fetched_videos > 20 and total_undated_videos > total_fetched_videos / 2
+        if date_parse_failure:
+            errors.append(f"date parse: {total_undated_videos} of {total_fetched_videos} fetched posts "
+                          "have no readable post date and were dropped")
+        is_degraded = date_parse_failure or _scrape_run_is_degraded(
             outcome_counts,
             total_creators=total_creators_scraped,
             # With TikTok skipped by design, few or no new videos is
@@ -1046,7 +1076,11 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             "self_heal_errors": self_heal["self_heal_errors"],
             "phone_tier_handles": self_heal["phone_tier_handles"],
             "tiktok_fetch": "enabled" if tiktok_enabled else "skipped_on_this_host",
+            "fetched_videos": total_fetched_videos,
+            "undated_videos": total_undated_videos,
         }
+        from campaign_manager.services.run_health import run_state
+        summary["run_state"], summary["run_state_reason"] = run_state("completed", summary)
 
         lease.assert_held()
         _db.finish_cron_log(log_id, "completed", summary)
@@ -1066,7 +1100,8 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
         }
 
     except Exception as e:
-        failure_summary = {"error": str(e), "errors": errors[:10]}
+        failure_summary = {"error": str(e), "errors": errors[:10],
+                           "run_state": "failed", "run_state_reason": str(e)[:200]}
         _db.finish_cron_log(log_id, "failed", failure_summary)
         _post_failure_slack("campaign_refresh", str(e))
         log.error("CRON: campaign_refresh failed: %s", e)
@@ -1280,6 +1315,8 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
 
     # Scope candidates before matching; malformed dates cannot prove round
     # membership. No-start campaigns retain the full legacy candidate set.
+    fetched_videos = len(all_videos)
+    undated_videos = sum(1 for v in all_videos if video_post_date(v) is None)
     all_videos = round_qualified_videos(all_videos, meta.get("start_date"), end_date=round_end)
 
     # Step 3: Match using strategy specified by the campaign.
@@ -1444,6 +1481,8 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
         "videos_checked": len(all_videos),
         "discovered_sound_ids": discovered_sound_ids,
         "sound_candidates": sound_candidates,
+        "fetched_videos": fetched_videos,
+        "undated_videos": undated_videos,
         "strategy_breakdown": strategy_breakdown,
         "new_match_links": new_match_links,
     }
