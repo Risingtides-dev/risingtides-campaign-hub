@@ -1047,7 +1047,8 @@ def _self_heal_accounts(scrape_outcomes, shared_videos, ig_usernames, ig_outcome
             reads.update({f"tiktok:{h}": r for h, r in tt.reads.items()})
             renamed = tt.renamed
             errors.extend(tt.errors)
-            apify = {"accounts_sent": tt.apify_used, "skipped_over_cap": tt.apify_skipped_cap}
+            apify = {"accounts_sent": tt.apify_used, "skipped_over_cap": tt.apify_skipped_cap,
+                     "heal_budget_skipped": tt.budget_skipped}
         except Exception as e:
             errors.append(f"tiktok heal: {type(e).__name__}")
             log.error("CRON: TikTok self-heal failed: %s", type(e).__name__)

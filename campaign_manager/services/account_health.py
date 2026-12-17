@@ -38,11 +38,16 @@ log = logging.getLogger(__name__)
 STALE_AFTER = timedelta(hours=24)
 DEFAULT_APIFY_CAP = 25
 PROBE_TIMEOUT_SECS = 15
-BOOKING_PROBE_TIMEOUT_SECS = 6
+BOOKING_PROBE_TIMEOUT_SECS = 4
 POSTS_TO_RESOLVE = 3
+# A mass outage must not turn the heal pass into an hours-long serial crawl:
+# after this many web probes, or this much wall time, the remaining failed
+# accounts go straight to Apify (capped) and the phone tier.
+HEAL_MAX_PROBES = 20
+HEAL_BUDGET_SECS = 15 * 60
 
 # Labels a person must act on at once: confirmed by more than one vantage.
-TERMINAL_LABELS = {"deleted"}
+TERMINAL_LABELS = {"deleted", "handle_reused"}
 
 
 def _now() -> datetime:
@@ -76,6 +81,9 @@ def next_step(label: str, handle: str, current_handle: str = "", platform: str =
         return "None yet. The next scrape checks this account."
     if label == "phone_down":
         return "Get the phone fallback running again on the Studio; it is how this account gets read."
+    if label == "handle_reused":
+        return (f"Ask the creator for their new handle; @{handle} now belongs to a different "
+                "TikTok account and none of our reads lead to theirs.")
     if not stale:
         if label == "unconfirmed_not_found":
             return (f"None yet. {site}'s public page cannot find @{handle}; the scraper "
@@ -179,7 +187,8 @@ def probe_profile(handle: str, timeout: float = PROBE_TIMEOUT_SECS) -> Probe:
     renamed), 10222 = private.
     """
     try:
-        status, text = _http_get(f"https://www.tiktok.com/@{_norm(handle)}", timeout)
+        from urllib.parse import quote
+        status, text = _http_get(f"https://www.tiktok.com/@{quote(_norm(handle), safe='._')}", timeout)
     except Exception as exc:  # transport failure, never a verdict on the account
         return Probe(label=_transport_label(exc), detail="profile fetch failed")
     http_label = _http_label(status)
@@ -212,11 +221,13 @@ def resolve_from_posts(urls: Iterable[str], timeout: float = PROBE_TIMEOUT_SECS)
     a disagreement returns None rather than guessing.
     """
     found: List[Probe] = []
-    tried = 0
+    attempts = 0
     for url in urls:
-        if tried >= POSTS_TO_RESOLVE:
+        # Deleted posts must not use up the budget: stop after enough posts
+        # answered, or after twice that many attempts.
+        if len(found) >= POSTS_TO_RESOLVE or attempts >= 2 * POSTS_TO_RESOLVE:
             break
-        tried += 1
+        attempts += 1
         try:
             status, text = _http_get(url, timeout)
         except Exception:
@@ -427,6 +438,7 @@ class HealResult:
     renamed: List[dict] = field(default_factory=list)
     apify_used: int = 0
     apify_skipped_cap: int = 0
+    budget_skipped: int = 0
     errors: List[str] = field(default_factory=list)
 
 
@@ -518,22 +530,39 @@ def heal_tiktok(
         else:
             failed.append(handle)
 
+    import time
+
     apify_queue: List[tuple] = []
     pending: Dict[str, dict] = {}
+    deadline = time.monotonic() + HEAL_BUDGET_SECS
+    probes = 0
     for handle in failed:
         h = _norm(handle)
+        in_budget = time.monotonic() < deadline
         outcome = outcomes[handle]
         first_error = outcome.get("error")
         label = _reason_of(outcome)
         ident = dict(stored.get(h) or {})
         detail = f"yt-dlp: {label}"
 
-        if label == "handle_reused":
-            label = "unknown"
-        elif label == "not_found":
+        if label == "not_found":
             label = "unconfirmed_not_found"
-        if not ident.get("sec_uid") and label != "handle_reused":
+        if label == "handle_reused" and not ident.get("sec_uid"):
+            # The handle (and Apify, and a phone opening it) now reach someone
+            # else. Only a held post whose author has the stored id can lead
+            # to the booked account.
+            urls = _safe(result, "held posts", held_post_urls, h) or []
+            owner = resolve_from_posts(urls) if urls and in_budget else None
+            if owner is not None and owner.user_id and owner.user_id == ident.get("user_id"):
+                ident.update(sec_uid=owner.sec_uid, current_handle=owner.current_handle)
+        elif label == "handle_reused":
+            pass
+        elif not in_budget or (not ident.get("sec_uid") and probes >= HEAL_MAX_PROBES):
+            result.budget_skipped += 1
+            detail += "; heal budget spent this run"
+        elif not ident.get("sec_uid"):
             # yt-dlp cannot tell deleted, renamed, private and hidden apart.
+            probes += 1
             probe = probe_profile(h)
             detail += f"; {probe.detail}"
             if probe.label in ("ok", "private") and probe.sec_uid:
@@ -557,7 +586,7 @@ def heal_tiktok(
                 label = probe.label
 
         # 1. yt-dlp by permanent id.
-        if ident.get("sec_uid") and label != "private":
+        if in_budget and ident.get("sec_uid") and label != "private":
             sink: dict = {}
             try:
                 videos = scrape_fn(
@@ -589,8 +618,9 @@ def heal_tiktok(
                 continue
 
         pending[h] = {"label": label, "detail": detail, "ident": ident, "handle": handle}
-        # Apify cannot read a private account either.
-        if label != "private":
+        # Apify cannot read a private account either, and for a reused handle
+        # it would read the wrong person.
+        if label not in ("private", "handle_reused"):
             apify_queue.append((h, ident.get("current_handle") or h))
 
     # 2. Apify for the accounts still missing (only those, capped per run).
@@ -601,17 +631,19 @@ def heal_tiktok(
         fn = apify_fn
         if fn is None:
             from campaign_manager.services.apify_scraper import scrape_profiles_by_account as fn
+        apify_down = ""
         try:
             by_handle = fn([read_as for _, read_as in batch])
             result.apify_used = len(batch)
         except Exception as exc:
             by_handle = {}
-            code = str(exc) if type(exc).__name__ == "ApifyTikTokError" else type(exc).__name__
-            result.errors.append(f"apify tier: {code}")
+            apify_down = str(exc) if type(exc).__name__ == "ApifyTikTokError" else type(exc).__name__
+            result.errors.append(f"apify tier: {apify_down}")
         for h, read_as in batch:
             videos = by_handle.get(read_as) or []
             if not videos:
-                pending[h]["detail"] += "; apify: no posts"
+                pending[h]["detail"] += (f"; apify unavailable: {apify_down}" if apify_down
+                                         else "; apify: no posts")
                 continue
             _store(shared_videos, h, videos)
             outcome = outcomes[pending[h]["handle"]]
@@ -632,7 +664,11 @@ def heal_tiktok(
               user_id=ident.get("user_id", ""), sec_uid=ident.get("sec_uid", ""),
               current_handle=ident.get("current_handle", ""), now=now)
         status = "failed" if label in TERMINAL_LABELS else "pending_phone"
-        outcomes[info["handle"]]["error"] = f"source_fetch_failed:{label}"
+        # The phone tier picks up "source_fetch_failed:<label>" lines. A reused
+        # handle must not reach it: opening @handle would read a stranger.
+        outcomes[info["handle"]]["error"] = (
+            "handle_reused_needs_new_handle" if label == "handle_reused"
+            else f"source_fetch_failed:{label}")
         result.reads[h] = {"platform": "tiktok", "status": status, "tier": None, "label": label,
                            "next_step": next_step(label, h, ident.get("current_handle", "")),
                            "video_count": outcomes[info["handle"]].get("video_count", 0)}
@@ -694,9 +730,17 @@ def watchdog(booked: Dict[str, Iterable[str]], campaigns_by_account: Optional[Di
                 AccountIdentity.platform == platform, AccountIdentity.handle.in_(names),
             ).all()
             for row in rows:
-                if row.last_ok_at and now - row.last_ok_at <= STALE_AFTER:
-                    continue
                 label = row.label or "unknown"
+                # A confirmed dead end escalates now, however recent the last
+                # good read was; anything else gets 24 hours of automatic tries.
+                if (label not in TERMINAL_LABELS and row.last_ok_at
+                        and now - row.last_ok_at <= STALE_AFTER):
+                    continue
+                if label in ("ok", "renamed"):
+                    # Its last read was fine; it simply was not on this run's
+                    # roster (or the run itself is late, which the runner's
+                    # own status reports).
+                    continue
                 old_enough = row.first_seen_at is None or now - row.first_seen_at > STALE_AFTER
                 if label not in TERMINAL_LABELS and not old_enough:
                     waiting += 1
@@ -756,7 +800,11 @@ def check_booking(platform: str, handle: str) -> dict:
             if out["label"] != "unchecked":
                 if probe is not None and out["label"] in ("ok", "private"):
                     _apply_ids(row, probe.user_id, probe.sec_uid, probe.current_handle)
-                if row.label in ("unchecked", "", None) or out["label"] != "ok":
+                # A logged-out probe never overrides what reads already proved
+                # (a followed rename, a recent good read).
+                known = row.label == "renamed" or (
+                    row.last_ok_at is not None and now - row.last_ok_at <= STALE_AFTER)
+                if not known:
                     row.label = out["label"]
                 row.last_checked_at = now
             row.updated_at = now

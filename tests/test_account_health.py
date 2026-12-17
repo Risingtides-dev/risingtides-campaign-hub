@@ -518,3 +518,81 @@ def test_account_alert_names_account_reason_and_next_step(monkeypatch):
     }]}, [])
     assert ok is True
     assert "@gone (TT, deleted): Replace this creator." in sent[0] and "Campaigns: live" in sent[0]
+
+
+def test_mass_outage_probes_are_bounded(monkeypatch, store):
+    monkeypatch.setattr(ah, "HEAL_MAX_PROBES", 2)
+    calls = fake_web(monkeypatch, {f"https://www.tiktok.com/@u{n}": (403, "") for n in range(5)})
+    result = ah.heal_tiktok({f"u{n}": _failed("blocked") for n in range(5)}, {},
+                            scrape_fn=no_apify, apify_fn=lambda _h: {}, phone=NO_PHONE_VERDICT)
+    assert len(calls) == 2 and result.budget_skipped == 3
+    assert {r["status"] for r in result.reads.values()} == {"pending_phone"}
+
+
+def test_dead_newest_posts_do_not_hide_an_older_answer(monkeypatch):
+    urls = [f"https://www.tiktok.com/@old/video/{n}" for n in range(5)]
+    pages = {u: (404, "") for u in urls[:3]}
+    pages[urls[3]] = post_page("new", "9", SEC_OLD)
+    fake_web(monkeypatch, pages)
+    assert ah.resolve_from_posts(urls).current_handle == "new"
+
+
+def test_reused_handle_without_sec_uid_follows_only_a_post_by_the_same_id(monkeypatch, store):
+    ah.record_read_ok("tiktok", "swap", "ytdlp", user_id="111", current_handle="swap")
+    post = _hold_post(store, "swap", 42)
+    outcomes = {"swap": {"status": "ok", "video_count": 1, "error": None,
+                         "identity": {"user_id": "222", "sec_uid": "MS4wStranger"}}}
+    fake_web(monkeypatch, {post: post_page("swap_new", "111", "MS4wOriginal")})
+    used = []
+
+    def scrape(account, **kwargs):
+        used.append(kwargs["source"])
+        kwargs["identity"].update(current_handle="swap_new")
+        return []
+
+    ah.heal_tiktok(outcomes, {}, scrape_fn=scrape, apify_fn=no_apify, phone=NO_PHONE_VERDICT)
+    assert used == ["tiktokuser:MS4wOriginal"]
+
+
+def test_reused_handle_with_no_way_back_never_reads_the_stranger(monkeypatch, store):
+    ah.record_read_ok("tiktok", "swap", "ytdlp", user_id="111", current_handle="swap")
+    outcomes = {"swap": {"status": "ok", "video_count": 1, "error": None,
+                         "identity": {"user_id": "222", "sec_uid": "MS4wStranger"}}}
+    shared = {"swap": [{"url": "https://www.tiktok.com/@swap/video/9"}]}
+    fake_web(monkeypatch, {})
+    result = ah.heal_tiktok(outcomes, shared, scrape_fn=no_apify, apify_fn=no_apify, phone=NO_PHONE_VERDICT)
+    assert "swap" not in shared
+    assert result.reads["swap"]["label"] == "handle_reused"
+    assert result.reads["swap"]["status"] == "failed"
+    # Not in the "source_fetch_failed:" form the phone tier opens by handle.
+    assert outcomes["swap"]["error"] == "handle_reused_needs_new_handle"
+    [alert] = ah.watchdog({"tiktok": ["swap"]}, phone=NO_PHONE_VERDICT)["new_alerts"]
+    assert "new handle" in alert["next_step"]
+
+
+def test_apify_outage_is_not_recorded_as_no_posts(monkeypatch, store):
+    from campaign_manager.services.apify_scraper import ApifyTikTokError
+
+    def down(_handles):
+        raise ApifyTikTokError("apify_token_missing")
+
+    fake_web(monkeypatch, {"https://www.tiktok.com/@a": (403, "")})
+    result = ah.heal_tiktok({"a": _failed("blocked")}, {}, scrape_fn=no_apify, apify_fn=down,
+                            phone=NO_PHONE_VERDICT)
+    assert result.errors == ["apify tier: apify_token_missing"]
+    with db.get_session() as s:
+        detail = s.query(AccountIdentity).filter_by(handle="a").one().label_detail
+    assert "apify unavailable: apify_token_missing" in detail and "no posts" not in detail
+
+
+def test_watchdog_ignores_accounts_whose_last_read_was_fine(store):
+    ah.record_read_ok("tiktok", "quiet", "ytdlp", now=ah._now() - timedelta(hours=30))
+    assert ah.watchdog({"tiktok": ["quiet"]}, phone=NO_PHONE_VERDICT)["open_alerts"] == []
+
+
+def test_booking_probe_never_downgrades_what_reads_proved(monkeypatch, store):
+    ah.record_read_ok("tiktok", "su4vi3d", "ytdlp_id", user_id="7", sec_uid="MS4wX",
+                      current_handle="rawdinii")
+    fake_web(monkeypatch, {"https://www.tiktok.com/@su4vi3d": profile_page(10221)})
+    ah.check_booking("tiktok", "su4vi3d")
+    assert _identity("su4vi3d")["label"] == "renamed"

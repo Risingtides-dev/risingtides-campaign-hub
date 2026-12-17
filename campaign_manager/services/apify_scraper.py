@@ -199,7 +199,7 @@ class ApifyTikTokError(RuntimeError):
 
 def scrape_profiles_by_account(
     usernames: List[str],
-    results_per_page: int = 30,
+    results_per_page: int = 50,
 ) -> dict:
     """Read a few TikTok profiles through Apify and group posts per handle.
 

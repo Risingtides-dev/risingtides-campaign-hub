@@ -1740,8 +1740,9 @@ def add_creator(slug: str):
     if paypal:
         remember_paypal(username, paypal)
 
-    # Booking-time check: does the account exist and is it public? The answer
-    # is stored and shown on the campaign; the booking itself never waits on it.
+    # Booking-time check: does the account exist and is it public? The
+    # booking is already saved; this waits at most a few seconds for one
+    # TikTok page, and its answer is stored and shown on the campaign.
     account_check = None
     if _db.is_active():
         try:
