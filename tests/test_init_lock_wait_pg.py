@@ -95,3 +95,27 @@ def test_scrape_start_never_waits_on_schema_locks(pg_url):
         holder.close()
     assert took is not None and took < 10
     assert out["ok"] == {}
+
+
+
+def test_a_killed_lock_session_is_re_taken_and_still_exclusive(pg_url):
+    import psycopg2
+    from campaign_manager import db
+    db.init(pg_url)
+    admin = psycopg2.connect(pg_url)
+    admin.autocommit = True
+    cur = admin.cursor()
+    try:
+        with db.scrape_job_lease("campaign_refresh") as lease:
+            first = lease.backend_pid
+            cur.execute("SELECT pg_terminate_backend(%s)", (first,))  # the 13:28 loss
+            time.sleep(0.5)
+            lease.assert_held()
+            assert lease.backend_pid != first and lease.reacquired == 1
+            # Still exclusive: nobody else can take the job lock meanwhile.
+            with db.scrape_job_lease("campaign_refresh") as other:
+                assert other is None
+        cur.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'")
+        assert cur.fetchone()[0] == 0  # released on the new session too
+    finally:
+        admin.close()

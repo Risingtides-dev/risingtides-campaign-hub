@@ -1043,14 +1043,29 @@ LEASE_HEARTBEAT_SECS = 60
 LEASE_STOP_WAIT_SECS = 100
 
 
+class ScrapeJobConnectionLost(ScrapeJobLockLost):
+    """The lock's session died (network, proxy, server restart)."""
+
+
+# A session that dies takes its lock with it. The lease then tries to take the
+# lock again on a new session; it succeeds only when no other run holds it, so
+# a second scrape still never runs alongside this one. Writes are upserts, so
+# carrying on is safe. Bounded so a flapping network still ends the run.
+LEASE_MAX_REACQUIRES = 3
+
+
 class _ScrapeJobLease:
     def __init__(self, connection=None, backend_pid=None, file_fd=None, key=None,
-                 backend_start=None, heartbeat_secs: float | None = None):
+                 backend_start=None, heartbeat_secs: float | None = None, engine=None):
         self.connection = connection
         self.backend_pid = backend_pid
         self.backend_start = backend_start
         self.file_fd = file_fd
         self.key = key
+        self.engine = engine
+        self.reacquired = 0
+        self.lost_causes: list = []
+        self.bound_log = None  # (cron log id, job type) whose owner follows the lock
         self._mutex = threading.Lock()
         self._stop = threading.Event()
         self._beat_error: BaseException | None = None
@@ -1089,7 +1104,11 @@ class _ScrapeJobLease:
         """Detect lock loss after a long external scrape, before writes."""
         if self.connection is not None:
             with self._mutex:
-                self._assert_connection_held()
+                try:
+                    self._assert_connection_held()
+                except ScrapeJobConnectionLost as exc:
+                    if not self._reacquire(exc):
+                        raise
         elif self.file_fd is not None:
             try:
                 os.fstat(self.file_fd)
@@ -1108,9 +1127,54 @@ class _ScrapeJobLease:
         except ScrapeJobLockLost:
             raise
         except Exception as exc:
-            raise ScrapeJobLockLost("scrape job lock connection lost") from exc
+            raise ScrapeJobConnectionLost("scrape job lock connection lost") from exc
         if not held:
             raise ScrapeJobLockLost("scrape job lock no longer held")
+
+    def _reacquire(self, exc: BaseException) -> bool:
+        """Called with the mutex held. True when the lock is ours again."""
+        cause = type(exc.__cause__ or exc).__name__
+        self.lost_causes.append(cause)
+        if self.engine is None or self.key is None or self.reacquired >= LEASE_MAX_REACQUIRES:
+            return False
+        new = None
+        try:
+            new = self.engine.connect()
+            pid = new.execute(text("SELECT pg_backend_pid()")).scalar_one()
+            got = bool(new.execute(text("SELECT pg_try_advisory_lock(:key)"), {"key": self.key}).scalar_one())
+            start = None
+            if got:
+                start = new.execute(text(
+                    "SELECT EXTRACT(EPOCH FROM backend_start)::text FROM pg_stat_activity "
+                    "WHERE pid = pg_backend_pid()")).scalar_one()
+            new.commit()
+        except Exception as again:
+            __import__("logging").getLogger(__name__).warning("scrape lease: lost (%s); re-taking it failed (%s)", cause, type(again).__name__)
+            if new is not None:
+                try:
+                    new.invalidate()
+                    new.close()
+                except Exception:
+                    pass
+            return False
+        if not got:
+            __import__("logging").getLogger(__name__).warning("scrape lease: lost (%s); another run holds the lock now", cause)
+            new.close()
+            return False
+        old, old_owner = self.connection, {"pid": self.backend_pid, "backend_start": self.backend_start}
+        self.connection, self.backend_pid, self.backend_start = new, pid, start
+        self.reacquired += 1
+        try:
+            old.invalidate()
+            old.close()
+        except Exception:
+            pass
+        __import__("logging").getLogger(__name__).warning("scrape lease: session lost (%s); lock re-taken on a new session (%d)",
+                       cause, self.reacquired)
+        if self.bound_log is not None:
+            _rebind_cron_log_owner(*self.bound_log, old_owner,
+                                   {"pid": pid, "backend_start": start})
+        return True
 
 
 def _postgres_advisory_lock_held(connection, backend_pid: int | None, key: int) -> bool:
@@ -1180,9 +1244,12 @@ def scrape_job_lease(job_type: str):
                 )).scalar_one()
             connection.commit()
             lease = _ScrapeJobLease(connection, backend_pid, key=key,
-                                    backend_start=backend_start) if acquired else None
+                                    backend_start=backend_start, engine=_engine) if acquired else None
             yield lease
         finally:
+            if lease is not None:
+                # The lease may have moved to a new session after a loss.
+                connection, backend_pid = lease.connection, lease.backend_pid
             if lease is not None and not lease.stop():
                 # A heartbeat is stuck on a dead socket: never share the
                 # connection with it. Dropping it frees the lock server-side.
@@ -2394,7 +2461,21 @@ def bind_cron_log_to_scrape_lease(log_id: int, job_type: str,
         if owner is not None:
             row.summary = {**(row.summary or {}), "_scrape_lock_owner": owner}
         s.commit()
-        return True
+    lease.bound_log = (log_id, job_type)
+    return True
+
+
+def _rebind_cron_log_owner(log_id: int, job_type: str, old: dict, new: dict) -> None:
+    """After the lease moves sessions, its receipt names the new owner, so the
+    orphan reaper keeps treating the run as live. Best effort."""
+    try:
+        with get_session() as s:
+            row = s.query(CronLog).filter_by(id=log_id, job_type=job_type).first()
+            if row is not None and (row.summary or {}).get("_scrape_lock_owner") == old:
+                row.summary = {**(row.summary or {}), "_scrape_lock_owner": new}
+                s.commit()
+    except Exception as exc:
+        __import__("logging").getLogger(__name__).warning("scrape lease: receipt owner not moved (%s)", type(exc).__name__)
 
 
 def active_cron_log_id(job_type: str) -> Optional[int]:

@@ -661,3 +661,19 @@ class TestListCampaignsWithCreatorsCompletionFilter:
             with_matched_videos=True, completion="active")
         assert sum(len(c) for _m, c, _mv in rows) == 1     # not 2
         assert sum(len(mv) for _m, _c, mv in rows) == 1    # not 3
+
+
+
+def test_receipt_owner_moves_only_from_the_old_session(db):
+    from campaign_manager.models import CronLog
+    log_id = db.create_cron_log("campaign_refresh", status="running")
+    old, new = {"pid": 1, "backend_start": "a"}, {"pid": 2, "backend_start": "b"}
+    with db.get_session() as s:
+        s.query(CronLog).filter_by(id=log_id).update({"summary": {"_scrape_lock_owner": old}})
+        s.commit()
+    db._rebind_cron_log_owner(log_id, "campaign_refresh", {"pid": 9, "backend_start": "z"}, new)
+    with db.get_session() as s:
+        assert s.get(CronLog, log_id).summary["_scrape_lock_owner"] == old  # not ours: untouched
+    db._rebind_cron_log_owner(log_id, "campaign_refresh", old, new)
+    with db.get_session() as s:
+        assert s.get(CronLog, log_id).summary["_scrape_lock_owner"] == new

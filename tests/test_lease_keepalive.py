@@ -122,3 +122,100 @@ def test_postgres_engine_turns_on_tcp_keepalives(monkeypatch):
         db.init("postgresql://u:p@host:5432/x", reconcile_schema=False)
     assert seen["connect_args"]["keepalives"] == 1
     assert seen["connect_args"]["keepalives_idle"] <= 60
+
+
+
+class _Fresh:
+    """A new session from the engine; `free` says whether the lock is free."""
+
+    def __init__(self, pid, free):
+        self.pid, self.free, self.closed = pid, free, False
+
+    def execute(self, statement, params=None):
+        sql = str(statement)
+        if "backend_start" in sql:
+            return _Result("1765990000.5")
+        if "pg_backend_pid" in sql:
+            return _Result(self.pid)
+        if "pg_try_advisory_lock" in sql:
+            return _Result(self.free)
+        return _Result(True)
+
+    def commit(self):
+        pass
+
+    def invalidate(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class _Engine:
+    def __init__(self, *sessions):
+        self.sessions = list(sessions)
+
+    def connect(self):
+        return self.sessions.pop(0)
+
+
+class _Dead(_IdleDroppingConnection):
+    def __init__(self):
+        super().__init__(idle=60)
+        self.dead = True
+
+    def invalidate(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def test_a_dead_session_is_replaced_when_the_lock_is_free():
+    fresh = _Fresh(pid=99, free=True)
+    lease = db._ScrapeJobLease(_Dead(), 42, key=7, heartbeat_secs=3600, engine=_Engine(fresh))
+    try:
+        lease.assert_held()  # 12-17 13:28: this raised and the whole run failed
+        assert lease.connection is fresh and lease.backend_pid == 99 and lease.reacquired == 1
+        assert lease.lost_causes == ["ConnectionError"]
+    finally:
+        lease.stop()
+
+
+def test_a_lock_another_run_took_is_never_taken_over():
+    other = _Fresh(pid=99, free=False)
+    lease = db._ScrapeJobLease(_Dead(), 42, key=7, heartbeat_secs=3600, engine=_Engine(other))
+    try:
+        with pytest.raises(db.ScrapeJobLockLost, match="connection lost"):
+            lease.assert_held()
+        assert other.closed and lease.reacquired == 0
+    finally:
+        lease.stop()
+
+
+def test_re_taking_the_lock_is_bounded():
+    engine = _Engine(*[_Fresh(pid=100 + i, free=True) for i in range(5)])
+    lease = db._ScrapeJobLease(_Dead(), 42, key=7, heartbeat_secs=3600, engine=engine)
+    try:
+        for _ in range(db.LEASE_MAX_REACQUIRES):
+            lease.connection = _Dead()
+            lease.assert_held()
+        lease.connection = _Dead()
+        with pytest.raises(db.ScrapeJobLockLost):
+            lease.assert_held()
+    finally:
+        lease.stop()
+
+
+def test_the_receipt_follows_the_lock_to_its_new_session(monkeypatch):
+    moved = []
+    monkeypatch.setattr(db, "_rebind_cron_log_owner", lambda *a: moved.append(a))
+    lease = db._ScrapeJobLease(_Dead(), 42, key=7, backend_start="1.0", heartbeat_secs=3600,
+                               engine=_Engine(_Fresh(pid=99, free=True)))
+    lease.bound_log = (1577, "campaign_refresh")
+    try:
+        lease.assert_held()
+    finally:
+        lease.stop()
+    assert moved == [(1577, "campaign_refresh", {"pid": 42, "backend_start": "1.0"},
+                      {"pid": 99, "backend_start": "1765990000.5"})]
