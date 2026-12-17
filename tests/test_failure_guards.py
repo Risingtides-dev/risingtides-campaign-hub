@@ -176,7 +176,7 @@ def test_environment_failures_use_their_own_exit_code(tmp_path, monkeypatch):
     assert rc == 78
     monkeypatch.setattr(db, "init", lambda *a, **k: True)
     monkeypatch.setattr(db, "schema_drift", lambda: {"campaigns": ["completion_status"]})
-    rc = _main_with(tmp_path, monkeypatch,
+    rc = _main_with(tmp_path, monkeypatch, DRIFT_RETRY_WAITS=(0, 0),
                     wait_for_database=lambda *_a, **_k: {"ok": True, "attempts": 1, "errors": []})
     assert rc == 78
 
@@ -228,3 +228,21 @@ def test_a_lock_replaced_while_judged_is_left_alone(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "pid_is_running", gone)
     assert mod.clear_stale_lock() is False
     assert mod.LOCK_PATH.read_text() == "4242 boot-now"
+
+
+def test_waits_leave_the_scrape_at_least_55_minutes(tmp_path, monkeypatch):
+    mod = _scrape_script(tmp_path, monkeypatch)
+    assert mod.worst_case_wait_seconds() <= mod.START_BUDGET_SECONDS <= (90 - 55) * 60
+
+
+def test_a_column_added_on_retry_keeps_the_slot(tmp_path, monkeypatch):
+    from campaign_manager.services import scheduler
+    inits, drifts = [], iter([{"campaigns": ["completion_status"]}, {}])
+    monkeypatch.setattr(db, "init", lambda *a, **k: inits.append(1) or True)
+    monkeypatch.setattr(db, "schema_drift", lambda: next(drifts))
+    monkeypatch.setattr(db, "list_campaigns", lambda **_k: [])
+    monkeypatch.setattr(scheduler, "run_campaign_refresh",
+                        lambda: {"status": "skipped", "summary": {"reason": "already_running"}})
+    rc = _main_with(tmp_path, monkeypatch, DRIFT_RETRY_WAITS=(0,),
+                    wait_for_database=lambda *_a, **_k: {"ok": True, "attempts": 1, "errors": []})
+    assert rc == 76 and len(inits) == 2  # past the schema check, not exit 78
