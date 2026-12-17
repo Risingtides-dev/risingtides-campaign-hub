@@ -624,8 +624,9 @@ def _rollback_fixture(tmp_path: Path):
     )
     (scripts / "provision_scraper_runtime.sh").write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
     (scripts / "pi_active_campaigns_scrape.py").write_text(
-        "import pathlib, sys\n"
-        "sys.exit(int((pathlib.Path(__file__).parents[1] / 'scrape_rc').read_text()))\n",
+        "import os, pathlib, sys\n"
+        "forced = os.environ.get('SCRAPER_TEST_FORCE_RC')\n"
+        "sys.exit(int(forced) if forced else int((pathlib.Path(__file__).parents[1] / 'scrape_rc').read_text()))\n",
         encoding="utf-8",
     )
     (source / "scrape_rc").write_text("0\n", encoding="utf-8")
@@ -673,9 +674,9 @@ def _rollback_fixture(tmp_path: Path):
         "SCRAPER_BASE_PYTHON": sys.executable,
     }
 
-    def run():
+    def run(**extra_env: str):
         result = subprocess.run(
-            ["zsh", str(scripts / "pi_scrape_hourly.sh")], env=env, capture_output=True, text=True, timeout=30
+            ["zsh", str(scripts / "pi_scrape_hourly.sh")], env=env | extra_env, capture_output=True, text=True, timeout=30
         )
         status = (runtime / "SCRAPER_STATUS.json").read_text(encoding="utf-8")
         return result, status
@@ -719,12 +720,10 @@ def test_rollback_ends_when_last_good_fails_too(tmp_path: Path):
     assert run()[0].returncode == 0
     commit(1)
     assert run()[0].returncode == 1
-    result, status = run()
-    assert f'"sha": "{good}", "pinned": true' in status
-    # Now the pinned good revision fails at run time too (record it as such): the cause is not the code.
-    (runtime / "SCRAPER_STATUS.json").write_text(
-        status.replace('"ok": true, "stage": "completed", "rc": 0', '"ok": false, "stage": "scrape-exit", "rc": 1')
-    )
+    # The environment now breaks every revision: the pinned good revision fails as well.
+    result, status = run(SCRAPER_TEST_FORCE_RC="1")
+    assert result.returncode == 1
+    assert f'"sha": "{good}", "pinned": true' in status and '"stage": "scrape-exit"' in status
     result, status = run()
     assert "rollback ended: last good" in result.stderr
     assert '"pinned": false' in status
