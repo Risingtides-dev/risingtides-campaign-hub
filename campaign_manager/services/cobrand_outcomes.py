@@ -128,6 +128,11 @@ def _fetch_submissions_uncached(share_url: str, max_pages: int = 20) -> List[Dic
         except (requests.RequestException, ValueError) as e:
             logger.warning("Cobrand submissions fetch failed: %s", e)
             break
+        from campaign_manager.services import contracts
+        try:
+            contracts.check("cobrand_submissions", contracts.cobrand_submissions_page(data))
+        except contracts.ContractBroken:
+            return []  # a partial list would under-count; report unknown instead
 
         for item in data.get("items", []):
             content = item.get("social_content")

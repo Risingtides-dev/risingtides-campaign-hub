@@ -91,16 +91,31 @@ def _sync_columns():
                 pass
 
 
-def schema_drift() -> Dict[str, List[str]]:
+# Tables the campaign refresh reads or writes. tests/test_contracts.py derives
+# this set from the scrape modules' db calls and fails CI when it falls behind.
+SCRAPE_TABLES = frozenset({
+    "account_identities", "campaigns", "creators", "cron_log",
+    "internal_creator_group_members", "internal_creators", "internal_scrape_results",
+    "internal_video_cache", "internal_video_group_attribution", "matched_videos",
+    "scrape_logs", "tracker_archives", "tracker_campaign_links",
+})
+
+
+def schema_drift(tables=None) -> Dict[str, List[str]]:
     """FAILURES #23: tables/columns the code needs that the database lacks
-    (after the boot self-heal has tried to add them). Read-only."""
+    (after the boot self-heal has tried to add them). Read-only. `tables`
+    limits the check (the scrape passes SCRAPE_TABLES, so a website-only
+    column never stops a scrape)."""
     from sqlalchemy import inspect
     if _engine is None:
         return {}
+    wanted = None if tables is None else set(tables)
     insp = inspect(_engine)
     tables = set(insp.get_table_names())
     missing: Dict[str, List[str]] = {}
     for table in Base.metadata.sorted_tables:
+        if wanted is not None and table.name not in wanted:
+            continue
         if table.name not in tables:
             missing[table.name] = ["<table>"]
             continue

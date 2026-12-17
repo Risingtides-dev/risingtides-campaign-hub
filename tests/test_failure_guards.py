@@ -175,7 +175,7 @@ def test_environment_failures_use_their_own_exit_code(tmp_path, monkeypatch):
                     wait_for_database=lambda *_a, **_k: {"ok": False, "attempts": 10, "errors": []})
     assert rc == 78
     monkeypatch.setattr(db, "init", lambda *a, **k: True)
-    monkeypatch.setattr(db, "schema_drift", lambda: {"campaigns": ["completion_status"]})
+    monkeypatch.setattr(db, "schema_drift", lambda *_a: {"campaigns": ["completion_status"]})
     rc = _main_with(tmp_path, monkeypatch, DRIFT_RETRY_WAITS=(0, 0),
                     wait_for_database=lambda *_a, **_k: {"ok": True, "attempts": 1, "errors": []})
     assert rc == 78
@@ -239,7 +239,7 @@ def test_a_column_added_on_retry_keeps_the_slot(tmp_path, monkeypatch):
     from campaign_manager.services import scheduler
     inits, drifts = [], iter([{"campaigns": ["completion_status"]}, {}])
     monkeypatch.setattr(db, "init", lambda *a, **k: inits.append(1) or True)
-    monkeypatch.setattr(db, "schema_drift", lambda: next(drifts))
+    monkeypatch.setattr(db, "schema_drift", lambda *_a: next(drifts))
     monkeypatch.setattr(db, "list_campaigns", lambda **_k: [])
     monkeypatch.setattr(scheduler, "run_campaign_refresh",
                         lambda: {"status": "skipped", "summary": {"reason": "already_running"}})

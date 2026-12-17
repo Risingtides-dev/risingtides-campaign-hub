@@ -1,0 +1,62 @@
+{
+ "items": [
+  {
+   "id": "sub3",
+   "status": "live",
+   "is_draft": false,
+   "collaboration_id": "col3",
+   "collaboration": {
+    "id": "col3",
+    "activation": {},
+    "creator": {},
+    "creator_v2": {}
+   },
+   "cover_url": "",
+   "content_url": "",
+   "has_content_rights": false,
+   "content_rights_expires_at": null,
+   "feedback": [],
+   "tiktok_video": {
+    "spark_authorizations": []
+   },
+   "created_at": "2026-12-10T00:00:00Z",
+   "social_content": {
+    "id": "sc3",
+    "id_platform": "7500000000000000003",
+    "platform": "tiktok",
+    "play_url": "",
+    "cover_url": "",
+    "play_count": 6000,
+    "like_count": 60,
+    "comment_count": 6,
+    "share_count": 3,
+    "description": "",
+    "published_at": "2026-12-10T15:00:00Z",
+    "country_code": "US",
+    "sound": {},
+    "carousel_assets": null,
+    "engagement_rate": 1.5,
+    "url": "https://www.tiktok.com/@creator3/video/7500000000000000003",
+    "author": {
+     "username": "creator3",
+     "follower_count": 5000,
+     "avatar_url": "",
+     "id": "a3",
+     "id_platform": "",
+     "platform": "tiktok",
+     "url": "",
+     "full_name": "",
+     "bio": "",
+     "is_private": false,
+     "is_verified": false
+    }
+   }
+  }
+ ],
+ "links": {
+  "next": "",
+  "previous": "cur1",
+  "has_next": false,
+  "has_previous": true
+ }
+}

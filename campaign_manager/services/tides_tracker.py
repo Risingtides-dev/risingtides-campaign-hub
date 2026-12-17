@@ -306,6 +306,15 @@ def fetch_campaign_submissions(
         if isinstance(page, TidesTrackerFetchResult):
             return page
         payload, status_code = page
+        from campaign_manager.services import contracts
+        try:
+            contracts.check("tidestracker_public", contracts.tracker_page(
+                payload, url_keys=("video_url", "videoUrl", "url")))  # the aliases _parse_submission reads
+        except contracts.ContractBroken as exc:
+            return TidesTrackerFetchResult(
+                ok=False, tracker_id=tid, error_kind="contract",
+                detail=str(exc)[:300], status_code=status_code,
+            )
         if not first_payload:
             first_payload = payload
         submissions.extend(

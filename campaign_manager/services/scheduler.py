@@ -87,6 +87,11 @@ def _save_discovered_sounds(slug: str, meta: dict, discovered_sound_ids: list[st
     _db.update_campaign_fields(slug, {"additional_sounds": additional})
 
 
+def _contract_problems() -> dict:
+    from campaign_manager.services import contracts
+    return contracts.take()
+
+
 def run_tiktok_freshness_check() -> dict:
     """Scheduler entry: never raises."""
     from campaign_manager.services.run_health import ensure_fresh_tiktok
@@ -1076,6 +1081,7 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             "discovered_sound_ids": discovered_sound_ids,
             "sound_repairs": sound_repairs,
             "sound_candidates": sound_candidates,
+            "contract_problems": _contract_problems(),
             "errors": errors[:10],
             "per_campaign": per_campaign,
             # New observability fields

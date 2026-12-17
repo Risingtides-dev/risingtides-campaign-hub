@@ -1,0 +1,36 @@
+{
+ "success": true,
+ "type": "campaign",
+ "campaign_id": "trk_fake",
+ "campaign_name": "Fake",
+ "campaign_created_at": "2026-12-01T00:00:00Z",
+ "campaign_status": "active",
+ "count": 3,
+ "totals": {
+  "video_count": 3,
+  "views": 6000,
+  "likes": 60,
+  "comments": 6,
+  "shares": 6,
+  "as_of": "2026-12-17T12:00:00Z"
+ },
+ "fetched_at": "2026-12-17T12:00:00Z",
+ "videos": [
+  {
+   "platform": "tiktok",
+   "video_url": "https://www.tiktok.com/@creator3/video/7500000000000000003",
+   "description": "",
+   "views": 3000,
+   "likes": 30,
+   "comments": 3,
+   "shares": 3,
+   "sound_title": "original sound",
+   "published_at": "2026-12-10T15:00:00Z",
+   "engagement_rate": 1.2,
+   "author_followers": 5000,
+   "cover_url": "",
+   "play_url": ""
+  }
+ ],
+ "next_cursor": null
+}

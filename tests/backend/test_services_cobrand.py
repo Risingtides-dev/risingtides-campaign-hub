@@ -47,6 +47,7 @@ class TestParseNextData:
             "draft_submission_count": 8,
             "comment_count": 100,
             "activation_count": 1,
+            "activations": [],
         }
         result = parse_next_data(_build_next_data_html(promotion))
         assert result["promotion_id"] == "promo-1"
@@ -132,7 +133,11 @@ class TestFetchCobrandStats:
     def test_parses_response_html(self):
         html = _build_next_data_html({
             "id": "p9",
+            "name": "P9",
+            "status": "live",
             "live_submission_count": 7,
+            "draft_submission_count": 0,
+            "activations": [],
         })
         resp = MagicMock(status_code=200, text=html)
         with patch("campaign_manager.services.cobrand.requests.get", return_value=resp):
