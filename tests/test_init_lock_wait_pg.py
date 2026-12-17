@@ -119,3 +119,67 @@ def test_a_killed_lock_session_is_re_taken_and_still_exclusive(pg_url):
         assert cur.fetchone()[0] == 0  # released on the new session too
     finally:
         admin.close()
+
+
+
+class _CutOff:
+    """The client side of a half-open connection: every call fails, while the
+    server still keeps the session (and its lock)."""
+
+    def execute(self, *_a, **_k):
+        raise ConnectionError("connection reset by peer")
+
+    def commit(self):
+        raise ConnectionError("connection reset by peer")
+
+    def invalidate(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def test_our_own_half_open_session_is_ended_and_the_lock_re_taken(pg_url):
+    import psycopg2
+    from campaign_manager import db
+    db.init(pg_url)
+    admin = psycopg2.connect(pg_url)
+    admin.autocommit = True
+    cur = admin.cursor()
+    try:
+        with db.scrape_job_lease("campaign_refresh") as lease:
+            first, real = lease.backend_pid, lease.connection
+            with lease._mutex:
+                lease.connection = _CutOff()  # server still has `first` holding the lock
+            lease.assert_held()
+            assert lease.backend_pid != first and lease.reacquired == 1
+            cur.execute("SELECT count(*) FROM pg_stat_activity WHERE pid = %s", (first,))
+            assert cur.fetchone()[0] == 0
+            real.invalidate()
+        cur.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'")
+        assert cur.fetchone()[0] == 0
+    finally:
+        admin.close()
+
+
+def test_a_session_that_is_not_ours_is_never_ended(pg_url):
+    import psycopg2
+    from campaign_manager import db
+    db.init(pg_url)
+    key = db._SCRAPE_JOB_LOCK_KEYS["campaign_refresh"]
+    other = psycopg2.connect(pg_url)
+    other.autocommit = True
+    other.cursor().execute("SELECT pg_advisory_lock(%s)", (key,))
+    try:
+        lease = db._ScrapeJobLease(_CutOff(), 4242, key=key, backend_start="1.0",
+                                   heartbeat_secs=3600, engine=db._engine)
+        try:
+            with pytest.raises(db.ScrapeJobLockLost):
+                lease.assert_held()
+        finally:
+            lease.stop()
+        c = other.cursor()
+        c.execute("SELECT 1")  # the other run's session is still alive
+        assert c.fetchone() == (1,)
+    finally:
+        other.close()

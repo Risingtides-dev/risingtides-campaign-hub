@@ -1131,6 +1131,31 @@ class _ScrapeJobLease:
         if not held:
             raise ScrapeJobLockLost("scrape job lock no longer held")
 
+    def _take_from_own_dead_session(self, new) -> bool:
+        """After a half-open drop the server may still keep our old session,
+        and with it the lock. End it only when the lock holder is exactly
+        that session (same pid and start time), then take the lock on `new`.
+        True when `new` now holds the lock (taken exactly once)."""
+        if self.backend_pid is None or not self.backend_start:
+            return False
+        high, low = self.key >> 32, self.key & 0xFFFFFFFF
+        ours = new.execute(text(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
+            "WHERE l.locktype = 'advisory' AND l.granted AND l.pid = :pid "
+            "AND CAST(l.classid AS bigint) = :high AND CAST(l.objid AS bigint) = :low AND l.objsubid = 1 "
+            "AND EXTRACT(EPOCH FROM a.backend_start)::text = :start)"),
+            {"pid": self.backend_pid, "high": high, "low": low, "start": self.backend_start}).scalar_one()
+        if not ours:
+            return False
+        new.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": self.backend_pid})
+        new.commit()
+        for _ in range(50):  # the server frees the lock as the session exits
+            if new.execute(text("SELECT pg_try_advisory_lock(:key)"), {"key": self.key}).scalar_one():
+                return True
+            new.commit()
+            time.sleep(0.1)
+        return False
+
     def _reacquire(self, exc: BaseException) -> bool:
         """Called with the mutex held. True when the lock is ours again."""
         cause = type(exc.__cause__ or exc).__name__
@@ -1142,6 +1167,8 @@ class _ScrapeJobLease:
             new = self.engine.connect()
             pid = new.execute(text("SELECT pg_backend_pid()")).scalar_one()
             got = bool(new.execute(text("SELECT pg_try_advisory_lock(:key)"), {"key": self.key}).scalar_one())
+            if not got:
+                got = self._take_from_own_dead_session(new)
             start = None
             if got:
                 start = new.execute(text(
