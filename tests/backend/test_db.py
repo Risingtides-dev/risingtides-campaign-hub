@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from types import SimpleNamespace
 
 
 # Helper used by several tests.
@@ -115,7 +116,10 @@ class TestCampaignCrud:
         class Session:
             def __enter__(self): return self
             def __exit__(self, *_): pass
-            def execute(self, statement): executed.append(str(statement))
+            def execute(self, statement, params=None):
+                # An empty catalog: every column, default and index is missing.
+                executed.append(str(statement))
+                return SimpleNamespace(first=lambda: None, scalar=lambda: None)
             def commit(self): pass
         monkeypatch.setattr(db_module, "_SessionLocal", lambda: Session())
         db_module._self_heal_chartmetric_columns()

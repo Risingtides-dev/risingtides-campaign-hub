@@ -119,11 +119,52 @@ def _sql_greatest(current, incoming):
     return fn(func.coalesce(current, 0), func.coalesce(incoming, 0))
 
 
+_ADD_COLUMN = re.compile(r"ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS \"?(\w+)\"?", re.IGNORECASE)
+_SET_DEFAULT = re.compile(r"ALTER TABLE (\w+) ALTER COLUMN (\w+) SET DEFAULT (.+)$", re.IGNORECASE)
+_CREATE_INDEX = re.compile(r"CREATE (?:UNIQUE )?INDEX IF NOT EXISTS (\w+)", re.IGNORECASE)
+
+
+def _ddl_still_needed(session, statement: str) -> bool:
+    """FAILURES #24: schema DDL takes a table lock even when it changes
+    nothing, so a boot behind a long query waited (or timed out). Read the
+    catalog first; only run DDL that would change something."""
+    sa = __import__("sqlalchemy")
+    m = _ADD_COLUMN.match(statement)
+    if m:
+        return session.execute(sa.text(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+            "AND table_name = :t AND column_name = :c"), {"t": m.group(1), "c": m.group(2)}).first() is None
+    m = _SET_DEFAULT.match(statement)
+    if m:
+        current = session.execute(sa.text(
+            "SELECT column_default FROM information_schema.columns WHERE table_schema = current_schema() "
+            "AND table_name = :t AND column_name = :c"), {"t": m.group(1), "c": m.group(2)}).scalar()
+        wanted = m.group(3).split("::")[0].strip().lower()
+        return not (current or "").lower().startswith(wanted)
+    m = _CREATE_INDEX.match(statement)
+    if m:
+        return session.execute(sa.text(
+            "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = :i"),
+            {"i": m.group(1)}).first() is None
+    return True
+
+
+def _run_schema_statements(session, statements) -> int:
+    """Run only the statements still needed, each waiting at most 5 s for a lock."""
+    sa = __import__("sqlalchemy")
+    session.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+    ran = 0
+    for statement in statements:
+        if _ddl_still_needed(session, statement):
+            session.execute(sa.text(statement))
+            ran += 1
+    return ran
+
+
 def _self_heal_chartmetric_columns():
     """Add and normalize the additive Chartmetric campaign columns."""
     try:
         with _SessionLocal() as s:
-            sa = __import__("sqlalchemy")
             statements = (
                 "ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS chartmetric_track_id BIGINT NULL",
                 "ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS chartmetric_link TEXT DEFAULT ''",
@@ -140,8 +181,7 @@ def _self_heal_chartmetric_columns():
                 "UPDATE campaigns SET end_date_auto = FALSE WHERE end_date_auto IS NULL",
                 "ALTER TABLE campaigns ALTER COLUMN end_date_auto SET DEFAULT FALSE",
             )
-            for statement in statements:
-                s.execute(sa.text(statement))
+            _run_schema_statements(s, statements)
             s.commit()
     except Exception:
         pass
@@ -174,13 +214,32 @@ def _self_heal_payout_columns():
     )
     try:
         with _SessionLocal() as s:
-            for statement in statements:
-                s.execute(sa.text(statement))
+            _run_schema_statements(s, statements)
             s.commit()
     except Exception as exc:
         # A concurrent worker may win the CREATE INDEX race; anything else
         # is worth seeing in the logs but must not block boot.
         log.warning("payout column self-heal failed: %s", exc)
+
+
+def _completion_status_schema_verified(version: str) -> bool:
+    """Read-only: is the completion_status migration recorded and intact?"""
+    from sqlalchemy import text
+    try:
+        with _SessionLocal() as s:
+            applied = s.execute(text(
+                "SELECT 1 FROM campaign_schema_migrations WHERE version = :v"), {"v": version}).first()
+            schema = s.execute(text(
+                "SELECT column_default, is_nullable FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = 'campaigns' "
+                "AND column_name = 'completion_status'")).mappings().one_or_none()
+            nulls = s.execute(text(
+                "SELECT COUNT(*) FROM campaigns WHERE completion_status IS NULL")).scalar_one() if schema else 1
+            s.rollback()
+    except Exception:
+        return False
+    return bool(applied and schema and "'none'" in (schema["column_default"] or "")
+                and schema["is_nullable"] == "YES" and not nulls)
 
 
 def _self_heal_completion_status() -> bool:
@@ -209,6 +268,13 @@ def _self_heal_completion_status() -> bool:
     version = "2026_10_04_campaign_completion_status_v1"
     acquired = False
     last_error = None
+    if _completion_status_schema_verified(version):
+        # Already migrated and intact: no DDL, so no table lock at boot.
+        _completion_status_repair_ok = True
+        _completion_status_retry_count = 0
+        _completion_status_retry_after = 0.0
+        _completion_status_verify_after = time.monotonic() + _COMPLETION_STATUS_VERIFY_INTERVAL_SECONDS
+        return True
     try:
         # PostgreSQL's transaction advisory lock has no timeout setting. Poll
         # try-lock instead, with a hard five-second budget, so a wedged boot
