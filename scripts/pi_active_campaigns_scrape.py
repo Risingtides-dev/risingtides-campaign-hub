@@ -107,7 +107,8 @@ def clear_stale_lock() -> bool:
     """
     if not LOCK_PATH.exists():
         return False
-    parts = LOCK_PATH.read_text(encoding="utf-8", errors="ignore").split()
+    judged = LOCK_PATH.read_text(encoding="utf-8", errors="ignore")
+    parts = judged.split()
     pid = int(parts[0]) if parts and parts[0].isdigit() else 0
     owner_boot = parts[1] if len(parts) > 1 else ""
     this_boot = boot_id()
@@ -118,7 +119,12 @@ def clear_stale_lock() -> bool:
         or not pid_is_this_scraper(pid)
     )
     if stale:
-        LOCK_PATH.unlink(missing_ok=True)  # another run may have cleared it first
+        try:
+            if LOCK_PATH.read_text(encoding="utf-8", errors="ignore") != judged:
+                return False  # another run replaced it; that one is live
+        except FileNotFoundError:
+            return True  # another run cleared it first
+        LOCK_PATH.unlink(missing_ok=True)
         return True
     return False
 

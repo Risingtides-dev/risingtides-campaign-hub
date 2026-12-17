@@ -115,10 +115,11 @@ def ensure_fresh_tiktok(now: Optional[datetime] = None, *, db=None, agent=None) 
               and (_when(r.get("started_at")) or datetime.min) > now - DISPATCH_COOLDOWN]
     if recent:
         return {**state, "action": "waiting_on_catchup", "catchup_log_id": recent[0].get("id")}
-    if not agent.is_configured():
-        return {**state, "action": "needs_person",
-                "next_step": "Set LOCAL_AGENT_URL and LOCAL_AGENT_TOKEN on the hub so it can start the Studio scrape."}
     log_id = db.create_cron_log(CATCHUP_JOB, status="queued")
+    if not agent.is_configured():
+        step = "Set LOCAL_AGENT_URL and LOCAL_AGENT_TOKEN on the hub so it can start the Studio scrape."
+        db.transition_cron_log(log_id, "queued", "failed", {"freshness": state, "next_step": step})
+        return {**state, "action": "needs_person", "catchup_log_id": log_id, "next_step": step}
     if not db.transition_cron_log(log_id, "queued", "dispatching"):
         return {**state, "action": "receipt_closed", "catchup_log_id": log_id}
     result = agent.dispatch_scrape(None)

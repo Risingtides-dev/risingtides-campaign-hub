@@ -91,10 +91,32 @@ def run_tiktok_freshness_check() -> dict:
     """Scheduler entry: never raises."""
     from campaign_manager.services.run_health import ensure_fresh_tiktok
     try:
-        return ensure_fresh_tiktok()
+        result = ensure_fresh_tiktok()
     except Exception as exc:
         log.exception("TikTok freshness check failed")
         return {"action": "error", "error": type(exc).__name__}
+    if result.get("action") == "needs_person":
+        # One post per receipt row; the row's 3 h cooldown bounds repeats.
+        result["slack_delivered"] = _post_tiktok_stale_slack(result)
+    return result
+
+
+def _post_tiktok_stale_slack(result: dict) -> bool:
+    client = _get_slack_client() or _token_slack_client()
+    channel = _get_cron_channel()
+    if not client or not channel:
+        return False
+    age = result.get("age_hours")
+    text = (":rotating_light: *TikTok has not been read for "
+            + (f"{age} hours" if age is not None else "a long time")
+            + "* and the hub could not start a catch-up scrape.\nNext step: "
+            + str(result.get("next_step") or "check the Studio scrape node."))
+    try:
+        client.chat_postMessage(channel=channel, text=text)
+        return True
+    except Exception as e:
+        log.error("CRON: TikTok stale Slack post failed: %s", type(e).__name__)
+        return False
 
 
 def _sound_owners(all_campaigns: list) -> dict:

@@ -104,8 +104,10 @@ def test_fresh_read_does_nothing_and_dead_ends_name_one_step():
     calls, agent = _agent()
     assert rh.ensure_fresh_tiktok(NOW, db=_DB([_run(3)]), agent=agent)["action"] == "none" and calls == []
     _, unconfigured = _agent(configured=False)
-    out = rh.ensure_fresh_tiktok(NOW, db=_DB([_run(30)]), agent=unconfigured)
+    unset = _DB([_run(30)])
+    out = rh.ensure_fresh_tiktok(NOW, db=unset, agent=unconfigured)
     assert out["action"] == "needs_person" and "LOCAL_AGENT_URL" in out["next_step"]
+    assert unset.moves == [("queued", "failed")]  # a receipt, so the cooldown applies
     _, refusing = _agent(started=None)
     out = rh.ensure_fresh_tiktok(NOW, db=_DB([_run(30)]), agent=refusing)
     assert out["action"] == "needs_person" and out["dispatch"] == "failed"
@@ -121,3 +123,17 @@ def test_health_view_reports_run_state_and_freshness(app, monkeypatch):
     assert body["history"][0]["run_state"] == "ok"
     assert body["history"][0]["tiktok_fetch"] == "skipped_on_this_host"
     assert body["tiktok_freshness"]["last_good_tiktok_run_id"] == 4
+
+
+def test_a_catchup_that_cannot_start_reaches_a_person(monkeypatch):
+    from campaign_manager.services import run_health, scheduler
+    posted = []
+    client = SimpleNamespace(chat_postMessage=lambda **kw: posted.append(kw["text"]))
+    monkeypatch.setattr(scheduler, "_get_slack_client", lambda: client)
+    monkeypatch.setattr(scheduler, "_get_cron_channel", lambda: "#cron")
+    monkeypatch.setattr(run_health, "ensure_fresh_tiktok", lambda: {
+        "action": "needs_person", "age_hours": 19.5, "next_step": "Set LOCAL_AGENT_URL."})
+    out = scheduler.run_tiktok_freshness_check()
+    assert out["slack_delivered"] is True and "19.5 hours" in posted[0] and "LOCAL_AGENT_URL" in posted[0]
+    monkeypatch.setattr(run_health, "ensure_fresh_tiktok", lambda: {"action": "none"})
+    assert "slack_delivered" not in scheduler.run_tiktok_freshness_check() and len(posted) == 1

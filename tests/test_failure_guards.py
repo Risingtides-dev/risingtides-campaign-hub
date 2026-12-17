@@ -216,3 +216,15 @@ def test_probe_connects_with_a_libpq_url(tmp_path, monkeypatch):
     monkeypatch.setattr(psycopg2, "connect", lambda url, **_k: used.append(url) or SimpleNamespace(close=lambda: None))
     out = mod.wait_for_database("postgresql+psycopg2://u@h:5432/hub", waits=())
     assert out["ok"] is True and used == ["postgresql://u@h:5432/hub"]
+
+
+def test_a_lock_replaced_while_judged_is_left_alone(tmp_path, monkeypatch):
+    mod = _scrape_script(tmp_path, monkeypatch)
+    mod.LOCK_PATH.write_text("999999 boot-old")
+
+    def gone(_pid):  # meanwhile another run clears the stale lock and takes its own
+        mod.LOCK_PATH.write_text("4242 boot-now")
+        return False
+    monkeypatch.setattr(mod, "pid_is_running", gone)
+    assert mod.clear_stale_lock() is False
+    assert mod.LOCK_PATH.read_text() == "4242 boot-now"
