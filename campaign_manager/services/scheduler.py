@@ -99,6 +99,12 @@ def _contract_problems() -> dict:
         pull = [f"could not read the stats pull log, so its format check is unknown: {exc}"[:200]]
     if pull:
         problems["tidestracker_stats_pull"] = pull
+    try:
+        stale = _db.stats_pull_staleness()
+    except Exception as exc:  # noqa: BLE001 - the run summary must still be written
+        stale = f"could not read the stats pull log, so its freshness is unknown: {exc}"
+    if stale:
+        problems["tidestracker_stats_pull_stale"] = [stale[:200]]
     return problems
 
 

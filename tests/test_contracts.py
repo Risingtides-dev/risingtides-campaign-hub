@@ -306,6 +306,7 @@ def test_the_stats_pull_keeps_its_url_aliases(monkeypatch):
 
 def test_a_stats_pull_format_change_reaches_the_alert_route_and_clears(monkeypatch):
     from campaign_manager.services import scheduler
+    monkeypatch.setattr(scheduler._db, "stats_pull_staleness", lambda: None)
     monkeypatch.setattr(scheduler._db, "stats_pull_contract_problems",
                         lambda: ["contract: tidestracker_public changed shape: full tracker page has no 'next_cursor'"])
     summary = {"contract_problems": scheduler._contract_problems()}
@@ -345,3 +346,46 @@ def test_stats_pull_problems_come_from_the_newest_pull_row(monkeypatch):
     s.commit()
     s.close()
     assert db.stats_pull_contract_problems() == []  # the first clean pull closes it
+
+
+def _pull_log(monkeypatch, minutes_ago):
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from campaign_manager import db
+    from campaign_manager.models import TidesTrackerSyncLog
+    engine = create_engine("sqlite://")
+    db.Base.metadata.create_all(engine)
+    monkeypatch.setattr(db, "_SessionLocal", sessionmaker(bind=engine))
+    now = datetime.now(timezone.utc)
+    s = db.get_session()
+    for m in sorted(minutes_ago, reverse=True):  # oldest first, so the newest has the highest id
+        s.add(TidesTrackerSyncLog(started_at=now - timedelta(minutes=m), sync_type="pull", errors=[]))
+    s.commit()
+    s.close()
+    return db, now
+
+
+def test_a_stopped_stats_pull_is_stale(monkeypatch):
+    db, now = _pull_log(monkeypatch, [300, 345, 380, 420, 450])  # pulls every ~35 min, then none for 5 h
+    assert "300 min old" in db.stats_pull_staleness(now)
+
+
+def test_an_on_time_stats_pull_is_not_stale(monkeypatch):
+    db, now = _pull_log(monkeypatch, [50, 120, 160, 190])  # one slow gap (70 min) is normal jitter
+    assert db.stats_pull_staleness(now) is None
+
+
+def test_no_stats_pull_at_all_is_stale(monkeypatch):
+    db, now = _pull_log(monkeypatch, [])
+    assert db.stats_pull_staleness(now) == "no tracker stats pull has been logged"
+
+
+def test_a_stale_stats_pull_alerts_and_clears_on_the_next_fresh_pull(monkeypatch):
+    from campaign_manager.services import scheduler
+    monkeypatch.setattr(scheduler._db, "stats_pull_contract_problems", lambda: [])
+    monkeypatch.setattr(scheduler._db, "stats_pull_staleness", lambda: "newest tracker stats pull is 300 min old")
+    (key, text), = alert_route.collect({"contract_problems": scheduler._contract_problems()}).items()
+    assert key == "hub-contract-tidestracker_stats_pull_stale" and "300 min old" in text and "Next step" in text
+    monkeypatch.setattr(scheduler._db, "stats_pull_staleness", lambda: None)
+    assert alert_route.collect({"contract_problems": scheduler._contract_problems()}) == {}

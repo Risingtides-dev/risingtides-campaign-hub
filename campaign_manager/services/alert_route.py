@@ -38,6 +38,12 @@ def collect(summary: dict) -> Dict[str, str]:
     for c in summary.get("sound_candidates") or []:
         out[_key("sound", c.get("slug", ""), c.get("reason", ""), c.get("sound_id", ""))] = c.get("action", "")
     for dep, problems in (summary.get("contract_problems") or {}).items():
+        if dep.endswith("_stale"):
+            out[_key("contract", dep)] = (
+                f"The tracker stats pull has stopped logging runs ({'; '.join(problems[:3])}). "
+                "Next step: check the web app is up and its tides_tracker_pull job is scheduled. "
+                "This clears on the next fresh pull.")
+            continue
         out[_key("contract", dep)] = (
             f"Upstream {dep} changed shape ({'; '.join(problems[:3])}). The hub refuses its data "
             "until fixed. Next step: update campaign_manager/services/contracts.py, the parser "

@@ -1359,6 +1359,38 @@ def stats_pull_contract_problems() -> List[str]:
     return sorted(details)[:3]
 
 
+STATS_PULL_FALLBACK_GAP_MINUTES = 30
+
+
+def stats_pull_staleness(now: Optional[datetime] = None) -> Optional[str]:
+    """Why the tracker stats pull looks stopped, or None when it is on time.
+
+    The pull's interval is set in the web app's environment, which the Studio
+    cannot see, so the normal gap is learned from the newest pull rows
+    (median of up to 8 gaps; 30 min until there are 3). Stale means the
+    newest row is older than 3x that gap plus 30 min."""
+    from datetime import timezone as _tz
+    s = get_session()
+    try:
+        starts = [r[0] for r in s.query(TidesTrackerSyncLog.started_at)
+                  .filter(TidesTrackerSyncLog.sync_type == "pull")
+                  .order_by(TidesTrackerSyncLog.id.desc())
+                  .limit(9)]
+    finally:
+        s.close()
+    starts = [t if t.tzinfo else t.replace(tzinfo=_tz.utc) for t in starts if t is not None]
+    if not starts:
+        return "no tracker stats pull has been logged"
+    gaps = sorted((a - b).total_seconds() / 60 for a, b in zip(starts, starts[1:]) if a > b)
+    typical = gaps[len(gaps) // 2] if len(gaps) >= 3 else STATS_PULL_FALLBACK_GAP_MINUTES
+    limit = 3 * typical + 30
+    age = ((now or datetime.now(_tz.utc)) - starts[0]).total_seconds() / 60
+    if age <= limit:
+        return None
+    return (f"newest tracker stats pull is {age:.0f} min old; it normally runs every "
+            f"{typical:.0f} min (stale after {limit:.0f})")
+
+
 # ── Campaign CRUD ─────────────────────────────────────────────────────
 
 def _canonical_sound_url(value: str) -> Optional[str]:
