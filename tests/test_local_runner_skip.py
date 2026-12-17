@@ -60,6 +60,7 @@ def test_hourly_wrapper_maps_only_noop_to_neutral_status(tmp_path):
         (76, 0, "STATUS:null skipped 0"),
         (1, 1, "STATUS:false scrape-exit 1"),
         (77, 77, "STATUS:false export-exit 77"),
+        (78, 78, "STATUS:false env-unavailable 78"),
         (0, 0, "STATUS:true completed 0"),
         (124, 124, "STATUS:false scrape-timeout 124"),
         (125, 125, "STATUS:false scrape-children-unknown 125"),

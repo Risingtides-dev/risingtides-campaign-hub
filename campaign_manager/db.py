@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
@@ -167,6 +168,22 @@ def _ddl_still_needed(session, statement: str) -> bool:
             "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = :i"),
             {"i": m.group(1)}).first() is None
     return True
+
+
+class _RepairSession(Session):
+    """Session for boot schema repair: DDL the catalog shows is already in
+    place is skipped, because Postgres takes the table lock even for
+    `ADD COLUMN IF NOT EXISTS` that changes nothing."""
+
+    def execute(self, statement, params=None, **kw):
+        sql = getattr(statement, "text", None)
+        if isinstance(sql, str) and not _ddl_still_needed(self, sql.strip()):
+            return _SKIPPED_DDL
+        return super().execute(statement, params, **kw)
+
+
+_SKIPPED_DDL = SimpleNamespace(rowcount=0, first=lambda: None, scalar=lambda: None,
+                               fetchall=lambda: [], all=lambda: [])
 
 
 def _run_schema_statements(session, statements) -> int:
@@ -485,6 +502,28 @@ def init(database_url: Optional[str] = None, *, reconcile_schema: bool = True):
 
     if not reconcile_schema:
         return True
+
+    # FAILURES #24: schema repair runs on its own short-lived pool whose
+    # sessions give up on a table lock after 5 s. A busy table then skips that
+    # step (each block below already tolerates failure) instead of blocking
+    # boot, and the queued lock no longer stalls every reader behind it.
+    if getattr(getattr(_engine, "dialect", None), "name", "") == "postgresql":
+        main_engine, main_sessions = _engine, _SessionLocal
+        repair_args = dict(connect_args, options="-c lock_timeout=5000")
+        repair = create_engine(url, pool_size=2, max_overflow=2, hide_parameters=True,
+                               connect_args=repair_args)
+        _engine, _SessionLocal = repair, sessionmaker(bind=repair, class_=_RepairSession)
+        try:
+            return _reconcile_schema()
+        finally:
+            repair.dispose()
+            _engine, _SessionLocal = main_engine, main_sessions
+    return _reconcile_schema()
+
+
+def _reconcile_schema() -> bool:
+    """Create missing tables and run the additive repairs (see init)."""
+    global _engine, _SessionLocal
 
     # Create all tables.
     #

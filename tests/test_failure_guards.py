@@ -121,7 +121,7 @@ def test_a_briefly_refused_database_is_waited_out(tmp_path, monkeypatch):
     mod = _scrape_script(tmp_path, monkeypatch)
     tries, naps = [], []
 
-    def connect():
+    def connect(_url):
         tries.append(1)
         if len(tries) < 3:
             raise OSError("Connection refused")
@@ -129,8 +129,62 @@ def test_a_briefly_refused_database_is_waited_out(tmp_path, monkeypatch):
     out = mod.wait_for_database("postgresql://x", waits=(1, 2, 3), sleep=naps.append, connect=connect)
     assert out == {"ok": True, "attempts": 3, "errors": ["OSError", "OSError"]} and naps == [1, 2]
     down = mod.wait_for_database("postgresql://x", waits=(1,), sleep=naps.append,
-                                 connect=lambda: (_ for _ in ()).throw(OSError("down")))
+                                 connect=lambda _u: (_ for _ in ()).throw(OSError("down")))
     assert down["ok"] is False and down["attempts"] == 2
+
+
+def test_probe_rides_out_a_real_outage_and_rereads_the_url(tmp_path, monkeypatch):
+    mod = _scrape_script(tmp_path, monkeypatch)
+    # Long enough for a real Railway blip, short enough for the 90-minute bound.
+    assert 20 * 60 <= sum(mod.DB_PROBE_WAITS) <= 45 * 60
+    monkeypatch.setattr(mod, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://old-host/hub")
+    env_file = tmp_path / ".env"
+    env_file.write_text("DATABASE_URL=postgresql://old-host/hub\n")
+    seen = []
+
+    def connect(url):
+        seen.append(url)
+        if len(seen) == 2:  # the proxy moved while we waited
+            env_file.write_text("DATABASE_URL=postgresql://new-host:6543/hub\n")
+        if "new-host" not in url:
+            raise OSError("Connection refused")
+
+    out = mod.wait_for_database(mod.probe_url_source(), waits=(1, 1, 1, 1), sleep=lambda _s: None,
+                                connect=connect)
+    assert out["ok"] is True and seen[-1] == "postgresql://new-host:6543/hub"
+    assert mod.os.environ["DATABASE_URL"] == "postgresql://new-host:6543/hub"
+
+
+def _main_with(tmp_path, monkeypatch, **patches):
+    import sys
+    mod = _scrape_script(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(mod, "RUNS_ROOT", tmp_path / "runs")
+    monkeypatch.setattr(mod, "load_local_env", lambda: {"loaded_files": [], "loaded_names": []})
+    monkeypatch.setenv("DATABASE_URL", "postgresql://x/hub")
+    for name, value in patches.items():
+        monkeypatch.setattr(mod, name, value)
+    monkeypatch.setattr(sys, "argv", ["pi_active_campaigns_scrape.py", "--run", "--write-report"])
+    return mod.main()
+
+
+def test_environment_failures_use_their_own_exit_code(tmp_path, monkeypatch):
+    # 78 is env-unavailable in the wrapper: never the rollback pin.
+    rc = _main_with(tmp_path, monkeypatch,
+                    wait_for_database=lambda *_a, **_k: {"ok": False, "attempts": 10, "errors": []})
+    assert rc == 78
+    monkeypatch.setattr(db, "init", lambda *a, **k: True)
+    monkeypatch.setattr(db, "schema_drift", lambda: {"campaigns": ["completion_status"]})
+    rc = _main_with(tmp_path, monkeypatch,
+                    wait_for_database=lambda *_a, **_k: {"ok": True, "attempts": 1, "errors": []})
+    assert rc == 78
+
+
+def test_a_manual_run_holding_the_lock_is_a_skip(tmp_path, monkeypatch):
+    def busy():
+        raise FileExistsError("held")
+    assert _main_with(tmp_path, monkeypatch, acquire_lock=busy) == 76
 
 
 def test_a_failed_link_handoff_is_retried(tmp_path, monkeypatch):

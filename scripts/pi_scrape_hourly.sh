@@ -341,10 +341,14 @@ fi
 [[ $rc -eq 124 ]] && fail "scrape-timeout" 124
 if [[ $rc -eq 76 ]]; then
   write_status null "skipped" 0
-  print -- "[pi_scrape_hourly] skipped: another campaign refresh owns the Hub lease at $(stamp)"
+  print -- "[pi_scrape_hourly] skipped: another scrape owns the Hub lease or the run lock at $(stamp)"
   exit 0
 fi
 [[ $rc -eq 77 ]] && fail "export-exit" "$rc"
+# 78: the database stayed down or lacks a column. Not a code failure, so the
+# stage stays out of the rollback list above and never pins old code; the
+# next slot (or the hub's stale-TikTok catch-up) is the retry.
+[[ $rc -eq 78 ]] && fail "env-unavailable" "$rc"
 [[ $rc -eq 0 ]] || fail "scrape-exit" "$rc"
 
 print -r -- "$source_sha" > "$GOOD_SHA_FILE.tmp.$$" && mv -f "$GOOD_SHA_FILE.tmp.$$" "$GOOD_SHA_FILE"

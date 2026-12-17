@@ -145,31 +145,66 @@ def write_json(path: Path, payload: Dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
 
 
-# FAILURES #13: a Hub database the proxy briefly refuses is waited out, not
-# reported as a failed run. #19: a failed hand-off of links is retried.
-DB_PROBE_WAITS = (10, 30, 60, 120)
+# FAILURES #13: a Hub database the proxy refuses is waited out (about 29
+# minutes in all, inside the wrapper's 90-minute bound), not reported as a
+# failed run. #19: a failed hand-off of links is retried.
+DB_PROBE_WAITS = (10, 30, 60, 120, 300, 300, 300, 300, 300)
 EXPORT_RETRY_WAITS = (15, 45)
 
+# Exit code for "the world was not ready" (database down, schema missing).
+# The wrapper records it as env-unavailable, which never pins old code.
+EXIT_ENV_UNAVAILABLE = 78
 
-def wait_for_database(url: str, waits=None, sleep=time.sleep, connect=None) -> Dict[str, Any]:
+
+class EnvironmentUnavailable(RuntimeError):
+    """The run could not start for a reason outside this code."""
+
+
+def fresh_database_url() -> str:
+    """DATABASE_URL as the env files say now, so a rotated proxy host or port
+    is picked up between attempts; the process environment otherwise."""
+    for path in [OUTPUT_ROOT / ".env", OUTPUT_ROOT / "runtime" / "pi_node.env"]:
+        value = parse_env_file(path).get("DATABASE_URL")
+        if value:
+            os.environ["DATABASE_URL"] = value
+            return value
+    return os.environ.get("DATABASE_URL", "")
+
+
+def wait_for_database(url, waits=None, sleep=time.sleep, connect=None) -> Dict[str, Any]:
     """Connect once per attempt; retry with backoff. Never echoes the URL.
-    Only a Postgres URL is probed (the Hub database); others are not ours to wait on."""
+    `url` may be a callable, read again before every attempt. Every attempt is
+    a new connection, so the host name is resolved again as well. Only a
+    Postgres URL is probed (the Hub database); others are not ours to wait on."""
     waits = DB_PROBE_WAITS if waits is None else waits
-    if connect is None and not url.startswith(("postgres://", "postgresql://", "postgresql+")):
-        return {"ok": True, "attempts": 0, "errors": [], "skipped": "not a postgres url"}
-    if connect is None:
-        import psycopg2
-        connect = lambda: psycopg2.connect(url, connect_timeout=10).close()  # noqa: E731
+    url_of = url if callable(url) else (lambda: url)
     errors: List[str] = []
     for attempt in range(len(waits) + 1):
+        current = url_of()
+        if connect is None and not current.startswith(("postgres://", "postgresql://", "postgresql+")):
+            return {"ok": True, "attempts": attempt, "errors": errors, "skipped": "not a postgres url"}
         try:
-            connect()
+            if connect is None:
+                import psycopg2
+                psycopg2.connect(current, connect_timeout=10).close()
+            else:
+                connect(current)
             return {"ok": True, "attempts": attempt + 1, "errors": errors}
         except Exception as exc:  # psycopg2.OperationalError and friends
             errors.append(type(exc).__name__)
             if attempt < len(waits):
                 sleep(waits[attempt])
     return {"ok": False, "attempts": len(waits) + 1, "errors": errors}
+
+
+def probe_url_source():
+    """First attempt: the URL this run started with; later ones: re-read."""
+    calls = []
+
+    def current() -> str:
+        calls.append(1)
+        return os.environ.get("DATABASE_URL", "") if len(calls) == 1 else fresh_database_url()
+    return current
 
 
 def export_queue_with_retry(waits=None, sleep=time.sleep, export=None) -> Dict[str, Any]:
@@ -263,21 +298,26 @@ def main() -> int:
 
         if not os.environ.get("DATABASE_URL"):
             raise RuntimeError("DATABASE_URL is required for local campaign_refresh")
-        report["database_probe"] = wait_for_database(os.environ["DATABASE_URL"])
+        report["database_probe"] = wait_for_database(probe_url_source())
         if not report["database_probe"]["ok"]:
-            raise RuntimeError("Hub database unreachable after "
-                               f"{report['database_probe']['attempts']} attempts")
+            raise EnvironmentUnavailable("Hub database unreachable after "
+                                         f"{report['database_probe']['attempts']} attempts")
 
+        from sqlalchemy.exc import OperationalError
         from campaign_manager import db as _db
         from campaign_manager.services.scheduler import run_campaign_refresh
 
-        _db.init()
-        # The boot self-heal adds missing columns; anything still missing
-        # would fail mid-run after partial writes, so stop here and name it.
-        drift = _db.schema_drift()
+        try:
+            _db.init()
+            # The boot self-heal adds missing columns; anything still missing
+            # would fail mid-run after partial writes, so stop here and name it.
+            drift = _db.schema_drift()
+        except OperationalError as exc:
+            raise EnvironmentUnavailable(
+                "Hub database dropped during start: " + type(getattr(exc, "orig", exc)).__name__) from None
         report["schema_probe"] = {"ok": not drift, "missing": drift}
         if drift:
-            raise RuntimeError("Hub database is missing " + "; ".join(
+            raise EnvironmentUnavailable("Hub database is missing " + "; ".join(
                 t + ": " + ", ".join(cols) for t, cols in sorted(drift.items())))
         active_campaigns = _db.list_campaigns(exclude_completed=True)
         report["active_campaigns_excluding_completed"] = len(active_campaigns)
@@ -374,7 +414,21 @@ def main() -> int:
         if args.write_report:
             write_json(run_dir / "report.json", report)
         print(json.dumps(report, indent=2, sort_keys=True, default=str), file=sys.stderr)
-        return 75
+        # Another scrape (a manual run) holds the lock: a skip, not a failure,
+        # so it never pins old code.
+        return 76
+    except EnvironmentUnavailable as exc:
+        report.update({
+            "ok": False,
+            "error": str(exc),
+            "failure_stage": "environment",
+            "finished_at": now_iso(),
+            "duration_seconds": round(time.monotonic() - started, 1),
+        })
+        if args.write_report:
+            write_json(run_dir / "report.json", report)
+        print(json.dumps(report, indent=2, sort_keys=True, default=str), file=sys.stderr)
+        return EXIT_ENV_UNAVAILABLE
     except Exception as exc:
         report.update({
             "ok": False,
