@@ -239,30 +239,47 @@ def discover_original_sounds(
     return additional, discovered
 
 
+_TIKTOK_POST_ID = re.compile(r"tiktok\.com/@[^/]+/(?:video|photo)/(\d+)")
+
+
+def post_identity(url: str) -> str:
+    """Stable identity of a post URL.
+
+    A TikTok post keeps its numeric id when the creator changes handle, but
+    its URL changes from ``@old/video/<id>`` to ``@new/video/<id>``. Keying on
+    the id keeps a renamed creator's old posts from coming back as new matches
+    (double counts, duplicate tracker pastes). Other URLs key on themselves.
+    """
+    match = _TIKTOK_POST_ID.search(url or "")
+    return f"tiktok:{match.group(1)}" if match else (url or "")
+
+
 def merge_matched_videos(
     existing: List[Dict],
     newly_matched: List[Dict],
 ) -> Tuple[List[Dict], int]:
     """Merge newly matched videos with existing ones.
 
-    - New URLs are appended.
-    - Existing URLs get their view/like counts UPDATED with fresh data.
+    - New posts are appended.
+    - Existing posts get their view/like counts UPDATED with fresh data. A
+      TikTok post is the same post under any handle in its URL; the stored
+      row (and its URL) is kept.
 
     Returns (merged_list, new_match_count).
     """
-    # Index fresh data by URL for stat updates
+    # Index fresh data by post identity for stat updates
     fresh_by_url = {}
     for v in newly_matched:
         url = v.get("url")
         if url:
-            fresh_by_url[url] = v
+            fresh_by_url[post_identity(url)] = v
 
     # Update existing videos with fresh stats
     updated_existing = []
     for v in existing:
-        url = v.get("url", "")
-        if url in fresh_by_url:
-            fresh = fresh_by_url.pop(url)
+        key = post_identity(v.get("url", ""))
+        if key in fresh_by_url:
+            fresh = fresh_by_url.pop(key)
             # Create updated copy with fresh stats but keep existing metadata.
             updated = dict(v)
             # Data-integrity fix (sweep #4): take the MAX of fresh vs existing

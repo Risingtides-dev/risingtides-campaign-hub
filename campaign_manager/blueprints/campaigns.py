@@ -1158,6 +1158,17 @@ def campaign_detail(slug: str):
     active = [c for c in creators if c.get("status", "active") != "removed"]
     active.sort(key=lambda c: c.get("username", ""))
     budget = calc_budget(meta, creators)
+    account_checks: dict = {}
+    if _db.is_active():
+        # Flags the booker must see: no such account, private, deleted, or a
+        # handle that changed. A failed read of the flags never hides creators.
+        try:
+            from campaign_manager.services.account_health import account_flags
+            account_checks = account_flags(
+                (_creator_platform(c), c.get("username", "")) for c in active
+            )
+        except Exception as exc:
+            logger.warning("account flags unavailable: %s", type(exc).__name__)
 
     # RTA-43: pull stats from Tides Tracker API path (cached) with
     # scraper fallback. Overlay API per-video numbers onto matched
@@ -1219,6 +1230,9 @@ def campaign_detail(slug: str):
                 "status": c.get("status", "active"),
                 "notes": c.get("notes", ""),
                 "niches": c.get("niches", []),
+                "account_check": account_checks.get(
+                    (_creator_platform(c), (c.get("username") or "").lstrip("@").strip().lower())
+                ),
             }
             for c in active
         ],
@@ -1726,7 +1740,21 @@ def add_creator(slug: str):
     if paypal:
         remember_paypal(username, paypal)
 
-    return jsonify({"ok": True, "username": username, "message": f"Added @{username}"}), 201
+    # Booking-time check: does the account exist and is it public? The
+    # booking is already saved; this waits at most a few seconds for one
+    # TikTok page, and its answer is stored and shown on the campaign.
+    account_check = None
+    if _db.is_active():
+        try:
+            from campaign_manager.services.account_health import check_booking
+            account_check = check_booking(platform, username)
+        except Exception as exc:
+            logger.warning("booking account check failed: %s", type(exc).__name__)
+
+    return jsonify({
+        "ok": True, "username": username, "message": f"Added @{username}",
+        "account_check": account_check,
+    }), 201
 
 
 # -------------------------------------------------------------------

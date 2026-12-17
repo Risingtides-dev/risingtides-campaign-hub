@@ -203,6 +203,9 @@ def _scrape_creator_accounts_v2(usernames, start_date=None, max_workers=DEFAULT_
     errors = []
     outcomes: dict = {}
     native_crashes: list = []
+    # Permanent TikTok ids seen on successful reads; the campaign refresh's
+    # heal pass stores them (see account_health).
+    identities: dict = {}
 
     def _scrape_one(username):
         # Per-creator jitter (0.5-2s) to spread the burst — 216 creators
@@ -215,12 +218,16 @@ def _scrape_creator_accounts_v2(usernames, start_date=None, max_workers=DEFAULT_
         last_err: Optional[str] = None
         for attempt in range(2):
             try:
+                identity: dict = {}
                 videos = scrape_tiktok_account(
                     f"@{username}",
                     start_date=start_date,
                     limit=DEFAULT_VIDEO_LIMIT,
                     use_cache=True,
+                    identity=identity,
                 )
+                if identity:
+                    identities[username] = identity
                 return username, videos, None
             except NativeSubprocessCrash as e:
                 # Native allocator corruption is not a network retry, so this
@@ -271,6 +278,8 @@ def _scrape_creator_accounts_v2(usernames, start_date=None, max_workers=DEFAULT_
                     "video_count": len(videos),
                     "error": None,
                 }
+                if identities.get(username):
+                    outcomes[username]["identity"] = identities[username]
             done += 1
             if on_progress is not None:
                 try:
@@ -768,6 +777,7 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
         # Scrape each unique creator once, share results across all their campaigns
         all_usernames = set()
         ig_usernames = set()
+        campaigns_by_account: dict = {}
         for meta in campaigns:
             campaign_creators = _db.get_creators(meta.get("slug", ""))
             for c in campaign_creators:
@@ -778,6 +788,10 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
                     all_usernames.add(c["username"])
                 elif platform == "instagram":
                     ig_usernames.add(c["username"])
+                else:
+                    continue
+                key = (platform, c["username"].lstrip("@").strip().lower())
+                campaigns_by_account.setdefault(key, set()).add(meta.get("slug", ""))
 
         # Bound the pre-scrape by the earliest active campaign start_date.
         # Previously this passed start_date=None which pulled full video history
@@ -800,7 +814,14 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
         # Uses v2 scraper to capture per-creator outcomes for observability.
         shared_videos = {}  # username -> [videos]
         scrape_outcomes: dict = {}  # username -> {status, video_count, error}
-        if all_usernames:
+        # TikTok blocks Railway's datacenter IP, so a TikTok read there fails
+        # for every account, every day. Such a host skips TikTok (the Studio
+        # scrape node reads it) and still runs Instagram, trackers, matching.
+        tiktok_enabled = _tiktok_fetch_enabled()
+        if all_usernames and not tiktok_enabled:
+            log.info("CRON: TikTok reads skipped on this host (%d creators); the scrape node reads them",
+                     len(all_usernames))
+        if all_usernames and tiktok_enabled:
             log.info(
                 "CRON: pre-scraping %d unique creators across %d campaigns "
                 "(earliest start_date=%s)",
@@ -831,6 +852,23 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             for v in ig_result.videos:
                 key = _shared_key("instagram", v.get("account", ""))
                 shared_videos.setdefault(key, []).append(v)
+
+        # Self-heal: each failed account is re-read by its permanent id, then
+        # Apify, then queued for the phone reader, inside this run. Only
+        # accounts no automatic step can read reach a person.
+        lease.assert_held()
+        self_heal = _self_heal_accounts(
+            scrape_outcomes, shared_videos, ig_usernames, ig_outcomes,
+            start_date=earliest_start, log_id=log_id,
+            campaigns_by_account=(
+                campaigns_by_account if tiktok_enabled
+                else {k: v for k, v in campaigns_by_account.items() if k[0] != "tiktok"}
+            ),
+        )
+        # Healed accounts leave the error list; still-failing ones lead it.
+        errors[:] = self_heal["account_errors"] + [
+            e for e in errors if not _ACCOUNT_ERROR.match(str(e))
+        ]
 
         # Roll up scrape outcome distribution
         outcome_counts = {"ok": 0, "empty": 0, "error": 0}
@@ -928,7 +966,9 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
         is_degraded = _scrape_run_is_degraded(
             outcome_counts,
             total_creators=total_creators_scraped,
-            campaigns_refreshed=campaigns_refreshed,
+            # With TikTok skipped by design, few or no new videos is
+            # expected, not the "nothing worked" anomaly.
+            campaigns_refreshed=campaigns_refreshed if tiktok_enabled else 0,
             total_new_matches=total_new_matches,
             total_videos_checked=total_videos_checked,
             instagram_complete_failure=instagram_complete_failure,
@@ -953,6 +993,16 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             "empty_creator_rate": round(empty_rate, 3),
             "degraded": is_degraded,
             "auto_dedupe": auto_dedupe_stats,
+            # Self-healing reads: which tier read each account, renamed
+            # handles followed, and what (if anything) needs a person.
+            "account_reads": self_heal["account_reads"],
+            "account_tiers": self_heal["account_tiers"],
+            "renamed_accounts": self_heal["renamed_accounts"],
+            "apify_fallback": self_heal["apify_fallback"],
+            "account_watchdog": self_heal["account_watchdog"],
+            "self_heal_errors": self_heal["self_heal_errors"],
+            "phone_tier_handles": self_heal["phone_tier_handles"],
+            "tiktok_fetch": "enabled" if tiktok_enabled else "skipped_on_this_host",
         }
 
         lease.assert_held()
@@ -982,6 +1032,105 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             "status": "failed",
             "summary": failure_summary,
         }
+
+
+_ACCOUNT_ERROR = re.compile(r"^@[A-Za-z0-9_.]+: ")
+
+
+_RAILWAY_MARKERS = ("RAILWAY_ENVIRONMENT", "RAILWAY_ENVIRONMENT_NAME", "RAILWAY_PROJECT_ID")
+
+
+def _tiktok_fetch_enabled() -> bool:
+    """Whether this host may read TikTok.
+
+    ``TIKTOK_FETCH_ENABLED`` (1/0) decides when set. Otherwise a Railway
+    container answers no: TikTok blocks its IP and every read there fails.
+    """
+    raw = (os.environ.get("TIKTOK_FETCH_ENABLED") or "").strip().lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    return not any((os.environ.get(k) or "").strip() for k in _RAILWAY_MARKERS)
+
+
+def _self_heal_accounts(scrape_outcomes, shared_videos, ig_usernames, ig_outcomes, *,
+                        start_date, log_id, campaigns_by_account) -> dict:
+    """Run the account heal pass and watchdog; never raises.
+
+    Mutates ``scrape_outcomes`` (healed accounts become ok with a ``tier``)
+    and ``shared_videos`` (healed posts, keyed by the booked handle).
+    """
+    from campaign_manager.services import account_health as ah
+
+    reads: dict = {}
+    renamed: list = []
+    errors: list = []
+    apify = {"accounts_sent": 0, "skipped_over_cap": 0}
+    if scrape_outcomes:
+        try:
+            scrape_fn, _ = _import_scraper()
+            tt = ah.heal_tiktok(
+                scrape_outcomes, shared_videos, start_date=start_date,
+                scrape_fn=scrape_fn, video_limit=DEFAULT_VIDEO_LIMIT,
+            )
+            reads.update({f"tiktok:{h}": r for h, r in tt.reads.items()})
+            renamed = tt.renamed
+            errors.extend(tt.errors)
+            apify = {"accounts_sent": tt.apify_used, "skipped_over_cap": tt.apify_skipped_cap,
+                     "heal_budget_skipped": tt.budget_skipped}
+        except Exception as e:
+            errors.append(f"tiktok heal: {type(e).__name__}")
+            log.error("CRON: TikTok self-heal failed: %s", type(e).__name__)
+        for outcome in scrape_outcomes.values():
+            outcome.pop("identity", None)
+    if ig_usernames:
+        try:
+            ig = ah.heal_instagram(ig_usernames, ig_outcomes)
+            for name, r in ig.reads.items():
+                reads[f"instagram:{name}"] = r
+            errors.extend(ig.errors)
+        except Exception as e:
+            errors.append(f"instagram heal: {type(e).__name__}")
+            log.error("CRON: Instagram self-heal failed: %s", type(e).__name__)
+
+    tiers: dict = {}
+    for r in reads.values():
+        key = r.get("tier") or r.get("status") or "failed"
+        tiers[key] = tiers.get(key, 0) + 1
+
+    watch: dict = {}
+    try:
+        booked: dict = {}
+        for platform, handle in campaigns_by_account:
+            booked.setdefault(platform, set()).add(handle)
+        watch = ah.watchdog(
+            booked, {k: sorted(v) for k, v in campaigns_by_account.items()},
+        )
+    except Exception as e:
+        errors.append(f"watchdog: {type(e).__name__}")
+        log.error("CRON: account watchdog failed: %s", type(e).__name__)
+    if watch.get("new_alerts") or errors:
+        watch["slack_delivered"] = _post_account_alerts_slack(watch, errors)
+    # The phone tier reads still-failing accounts from these lines, so they
+    # carry the settled label and come first (the report keeps ten errors).
+    account_errors = sorted(
+        f"@{name}: {o.get('error')}" for name, o in scrape_outcomes.items()
+        if o.get("status") in ("error", "native_crash") and o.get("error")
+    )
+    return {
+        "account_errors": account_errors,
+        "phone_tier_handles": sorted(
+            k.split(":", 1)[1] for k, r in reads.items()
+            if k.startswith("tiktok:") and r.get("status") == "pending_phone"
+        ),
+        "account_reads": reads,
+        "account_tiers": tiers,
+        "renamed_accounts": renamed,
+        "apify_fallback": apify,
+        "account_watchdog": watch,
+        "self_heal_errors": errors,
+    }
 
 
 def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, lease=None,
@@ -1074,7 +1223,7 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
             except ValueError:
                 pass
         all_videos, scrape_errors = [], []
-        if usernames:
+        if usernames and _tiktok_fetch_enabled():
             all_videos, _, scrape_errors = _scrape_creator_accounts(
                 usernames, start_date=scrape_start, max_workers=DEFAULT_MAX_WORKERS
             )
@@ -1656,6 +1805,49 @@ def _get_slack_client():
     except Exception:
         pass
     return None
+
+
+def _token_slack_client():
+    """Slack client from SLACK_BOT_TOKEN when the bolt app is not running.
+
+    The Mac scraper runs outside the web app, so the bolt client is absent
+    there; this keeps account alerts on the same cron channel.
+    """
+    token = (os.environ.get("SLACK_BOT_TOKEN") or "").strip()
+    if not token:
+        return None
+    try:
+        from slack_sdk import WebClient
+        return WebClient(token=token)
+    except Exception:
+        return None
+
+
+def _post_account_alerts_slack(watch: dict, heal_errors: list) -> bool:
+    """Post accounts that need a person (each once) to the cron channel."""
+    client = _get_slack_client() or _token_slack_client()
+    channel = _get_cron_channel()
+    if not client or not channel:
+        return False
+    alerts = watch.get("new_alerts") or []
+    lines = []
+    if alerts:
+        lines.append(f":rotating_light: *{len(alerts)} booked account(s) need a person*")
+        for a in alerts[:25]:
+            where = ", ".join(a.get("campaigns") or []) or "no active campaign"
+            site = "IG" if a.get("platform") == "instagram" else "TT"
+            lines.append(f"- {a['account']} ({site}, {a.get('reason')}): {a['next_step']} Campaigns: {where}")
+    if heal_errors:
+        lines.append(":warning: Self-heal step failed: " + "; ".join(heal_errors[:5])
+                     + ". Next step: check the scraper run log.")
+    if not lines:
+        return False
+    try:
+        client.chat_postMessage(channel=channel, text="\n".join(lines))
+        return True
+    except Exception as e:
+        log.error("CRON: account alert Slack post failed: %s", type(e).__name__)
+        return False
 
 
 def _get_cron_channel() -> str:

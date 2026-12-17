@@ -191,25 +191,54 @@ def parse_jsonl(stdout: str) -> List[Dict]:
     return out
 
 
+# Reason codes a failed TikTok read can carry. ``profile_hidden`` is the one
+# yt-dlp answer that cannot tell a deleted, renamed, private or hidden profile
+# apart ("This user's account is either private or has embedding disabled" +
+# "Unable to extract secondary user ID"); the account-health probe settles it.
+FAILURE_LABELS = (
+    "not_found", "renamed", "private", "restricted", "blocked",
+    "rate_limited", "timeout", "extractor_broken", "profile_hidden", "unknown",
+)
+
+
 def diagnose_failure(stderr: str) -> str:
     """Classify a yt-dlp stderr blob into a short reason code.
 
-    Used by the scheduler's outcome counters so we can tell rate-limit
-    from format-change from network-down at a glance.
+    The strings below are the ones yt-dlp and TikTok actually emit (captured
+    samples live in tests/test_account_health.py). Order matters: the
+    ambiguous "private or has embedding disabled" warning appears next to the
+    secondary-user-ID error for deleted AND renamed AND private profiles, so
+    it must never be read as proof of a private account.
     """
     s = (stderr or "").lower()
     if "http error 429" in s or "too many requests" in s:
         return "rate_limited"
-    if "http error 403" in s or "forbidden" in s:
-        return "forbidden"
-    if "http error 404" in s or "not found" in s:
+    if "http error 403" in s or "forbidden" in s or "ip address is blocked" in s:
+        return "blocked"
+    if (
+        "couldn't find this account" in s
+        or "could not find this account" in s
+        or "10221" in s
+        or "10202" in s
+        or "http error 404" in s
+        or "user not found" in s
+    ):
         return "not_found"
-    if "private" in s or "login required" in s:
-        return "auth_required"
-    if "no video formats" in s or "unable to extract" in s:
-        return "extractor_broken"
+    if "unable to extract secondary user id" in s or "has embedding disabled" in s:
+        return "profile_hidden"
+    if "this account is private" in s or "this video is private" in s or "10222" in s:
+        return "private"
+    if (
+        "login required" in s
+        or "log into an account" in s
+        or "log in for access" in s
+        or "logged-in" in s
+        or "comfortable for some audiences" in s
+        or "age-restricted" in s
+    ):
+        return "restricted"
     if "timed out" in s or "timeout" in s:
         return "timeout"
-    if "unavailable" in s:
-        return "unavailable"
+    if "no video formats" in s or "unable to extract" in s or "unsupported url" in s:
+        return "extractor_broken"
     return "unknown"

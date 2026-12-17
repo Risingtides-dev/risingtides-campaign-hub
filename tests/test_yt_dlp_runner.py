@@ -284,7 +284,7 @@ def test_song_scrape_escaped_cookie_diagnostic_is_redacted(
 
 
 @pytest.mark.parametrize("mode,reason", [
-    ("nonzero", "forbidden"),
+    ("nonzero", "blocked"),
     ("empty", "empty_output"),
     ("timeout", "timeout"),
     ("exception", "unexpected"),

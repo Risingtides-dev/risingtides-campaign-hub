@@ -325,16 +325,41 @@ def enrich_videos_with_sound_ids(videos: List[Dict],
     return counts
 
 
+_SEC_UID_URL = re.compile(r"^(https?://(?:www\.)?tiktok\.com/)@(MS4w[^/]+)/((?:video|photo)/\d+)")
+
+
+def canonical_tiktok_post_url(url: str, uploader: Optional[str]) -> str:
+    """Rewrite a ``@<secUid>/video/<id>`` URL to the public ``@<handle>`` form.
+
+    yt-dlp lists a ``tiktokuser:<secUid>`` source with the secUid in the URL
+    path. Matching, de-duplication and tracker pastes all expect the handle
+    form, so rebuild it from the post's own ``uploader`` field.
+    """
+    match = _SEC_UID_URL.match(url or "")
+    handle = (uploader or "").strip().lstrip("@")
+    if not match or not handle or not re.fullmatch(r"[\w.]+", handle):
+        return url
+    return f"{match.group(1)}@{handle}/{match.group(3)}"
+
+
 def scrape_tiktok_account(account: str, start_date: Optional[datetime] = None,
-                          limit: int = 500, use_cache: bool = True) -> List[Dict]:
+                          limit: int = 500, use_cache: bool = True, *,
+                          source: Optional[str] = None,
+                          identity: Optional[Dict] = None) -> List[Dict]:
     """
     Scrape videos from a TikTok account with enhanced error handling and early termination
+
+    ``source`` overrides the yt-dlp target (``tiktokuser:<secUid>`` reads an
+    account by its permanent id when its handle page is gone or hidden); the
+    rows are still attributed to ``account``, the handle as booked.
+    ``identity``, when given, is filled with the account's permanent
+    ``user_id``, ``sec_uid`` and ``current_handle`` from the first usable row.
     """
     username = get_profile_username(account)
     if not username:
         raise TikTokScrapeError("invalid_account")
 
-    profile_url = f"https://www.tiktok.com/@{username}"
+    profile_url = source or f"https://www.tiktok.com/@{username}"
     print(f"  -> Starting scrape for @{username}...")
     log(f"Scraping TikTok @{username}...")
 
@@ -409,7 +434,22 @@ def scrape_tiktok_account(account: str, start_date: Optional[datetime] = None,
                 # Extract metadata
                 track = video_data.get('track', '') or 'Unknown'
                 artist = video_data.get('artist', '') or (video_data.get('artists', [])[0] if video_data.get('artists') else 'Unknown')
-                video_url = video_data.get('webpage_url') or video_data.get('url', '')
+                # A read by permanent id lists @<secUid> URLs; rebuild the
+                # public form from the post's uploader, else the booked
+                # handle (TikTok resolves a post URL by its id either way).
+                video_url = canonical_tiktok_post_url(
+                    video_data.get('webpage_url') or video_data.get('url', ''),
+                    video_data.get('uploader') or username,
+                )
+                if identity is not None and not identity.get("sec_uid"):
+                    uid = str(video_data.get('uploader_id') or "").strip()
+                    sec = str(video_data.get('channel_id') or "").strip()
+                    if uid.isdigit() or sec.startswith("MS4w"):
+                        identity.update(
+                            user_id=uid if uid.isdigit() else "",
+                            sec_uid=sec if sec.startswith("MS4w") else "",
+                            current_handle=str(video_data.get('uploader') or "").strip().lstrip("@").lower(),
+                        )
 
                 if not video_url:
                     continue

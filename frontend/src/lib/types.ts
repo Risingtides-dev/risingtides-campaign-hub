@@ -60,6 +60,14 @@ export interface Creator {
   status: string
   notes: string
   niches: string[]
+  account_check?: AccountCheck | null
+}
+
+export interface AccountCheck {
+  label: string
+  message: string
+  current_handle: string
+  last_ok_at: string | null
 }
 
 export interface CampaignDetail {

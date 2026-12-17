@@ -259,6 +259,21 @@ export function CreatorsTable({
               >
                 {c.platform === "instagram" ? "IG" : "TT"}
               </span>
+              {c.account_check ? (
+                <span
+                  className={`text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded ${
+                    c.account_check.label === "renamed"
+                      ? "bg-sky-500/15 text-sky-400"
+                      : "bg-red-500/15 text-red-400"
+                  }`}
+                  title={c.account_check.message}
+                  aria-label={`Account check: ${c.account_check.message}`}
+                >
+                  {c.account_check.label === "renamed"
+                    ? `now @${c.account_check.current_handle}`
+                    : c.account_check.label.split("_").join(" ")}
+                </span>
+              ) : null}
               {c.platform === "instagram" ? (
                 <a
                   href={`https://www.instagram.com/${c.username}/reels/`}
