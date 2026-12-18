@@ -1573,6 +1573,32 @@ def get_campaign_by_notion_page_id(page_id: str) -> Optional[Dict]:
         return c.to_meta_dict()
 
 
+def link_campaign_notion_page(slug: str, page_id: str, expected: str) -> Optional[str]:
+    """Link an existing campaign to its CRM page, if it is still linked to ``expected``.
+
+    Returns None when linked, or why not: "missing" (no such campaign),
+    "conflict" (its link is no longer ``expected``), "linked_elsewhere" (the
+    page belongs to another campaign). One CRM page is one campaign.
+    """
+    with get_session() as s:
+        c = s.query(Campaign).filter_by(slug=slug).with_for_update().first()
+        if not c:
+            return "missing"
+        if _notion_page_id_key(c.notion_page_id) != _notion_page_id_key(expected):
+            return "conflict"
+        owner = s.query(Campaign.slug).filter(_notion_page_id_matches(page_id), Campaign.slug != slug).first()
+        if owner:
+            return "linked_elsewhere"
+        c.notion_page_id = normalize_notion_page_id(page_id)
+        c.updated_at = datetime.now()
+        try:
+            s.commit()
+        except IntegrityError:
+            s.rollback()
+            return "linked_elsewhere"
+    return None
+
+
 def save_campaign(slug: str, meta: Dict, *, expected_official_sound: Optional[str] = None,
                   create_only: bool = False, round_family: Optional[str] = None):
     """Create or update a campaign from a meta dict.
