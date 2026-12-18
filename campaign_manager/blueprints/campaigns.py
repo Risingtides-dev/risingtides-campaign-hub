@@ -696,6 +696,55 @@ def write_internal_captions(slug: str):
 
 
 # -------------------------------------------------------------------
+# 1d. PUT /api/campaign/<slug>/crm-page  -- link a hand-made campaign to its CRM row
+# -------------------------------------------------------------------
+@campaigns_bp.put("/api/campaign/<slug>/crm-page")
+def link_crm_page(slug: str):
+    """Link a campaign made by hand in the Hub to its existing CRM row.
+
+    The CRM sync only links campaigns it creates itself, so a campaign made
+    in the Hub first never gets its CRM fields (captions, niches, client
+    email). The caller sends the CRM page id and `expected`, the link it last
+    saw (null or "" for none). The page must be readable in the CRM and not
+    linked to another campaign. Its fields arrive on the next CRM refresh.
+    """
+    from campaign_manager.services.notion import fetch_page_campaign_fields
+
+    denied = hub_write_guard()
+    if denied is not None:
+        return denied
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or "expected" not in data:
+        return jsonify({"error": "Send notion_page_id and expected (the link you last saw, or null)."}), 400
+    page_id = _db.normalize_notion_page_id(data.get("notion_page_id"))
+    expected = data.get("expected")
+    if not _db._UUID_HEX_RE.fullmatch(_db._notion_page_id_key(page_id)):
+        return jsonify({"error": "notion_page_id must be a CRM page id (32 hex characters)"}), 400
+    if expected is not None and not isinstance(expected, str):
+        return jsonify({"error": "expected must be text or null"}), 400
+
+    if not _db.is_active():
+        return jsonify({"error": "Database not configured"}), 500
+    if not _db.get_campaign(slug):
+        return jsonify({"error": "Campaign not found"}), 404
+    if fetch_page_campaign_fields(page_id) is None:
+        return jsonify({"error": "That CRM page could not be read; nothing was linked."}), 502
+
+    result = _db.link_campaign_notion_page(slug, page_id, expected or "")
+    if result == "missing":
+        return jsonify({"error": "Campaign not found"}), 404
+    if result == "conflict":
+        current = (_db.get_campaign(slug) or {}).get("notion_page_id") or ""
+        return jsonify({"error": "The campaign's CRM link changed since you read it",
+                        "notion_page_id": current}), 409
+    if result == "linked_elsewhere":
+        owner = (_db.get_campaign_by_notion_page_id(page_id) or {}).get("slug", "")
+        return jsonify({"error": "That CRM page already belongs to another campaign", "slug": owner}), 409
+    return jsonify({"slug": slug, "notion_page_id": page_id})
+
+
+# -------------------------------------------------------------------
 # 2. POST /api/campaign/create  -- create a new campaign
 # -------------------------------------------------------------------
 @campaigns_bp.post("/api/campaign/create")
