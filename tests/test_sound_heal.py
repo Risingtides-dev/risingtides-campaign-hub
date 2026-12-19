@@ -140,13 +140,21 @@ def test_a_sister_campaigns_main_sound_is_never_discovered():
     assert (extra, found) == ([], [])
 
 
-def test_a_completed_campaign_still_owns_its_main_sound():
+def test_a_completed_campaign_still_owns_its_sounds():
     owners = scheduler._sound_owners([
-        {"slug": "forrest_frank_smile", "completion_status": "completed", "sound_id": SECOND,
-         "additional_sounds": ["7400000000000000777"]},
+        {"slug": "forrest_frank_smile", "completion_status": "completed", "sound_id": "7400000000000000777",
+         "additional_sounds": [SECOND]},
         {"slug": "billy_joel", "completion_status": "booked", "sound_id": SID},
     ])
-    assert owners == {SECOND: "forrest_frank_smile", SID: "billy_joel"}
+    assert owners == {"7400000000000000777": "forrest_frank_smile", SECOND: "forrest_frank_smile", SID: "billy_joel"}
     videos = [_post("a", n=1), _post("b", n=2), _post("c", n=3)]
     others = {sid: o for sid, o in owners.items() if o != "billy_joel"}
     assert sh.find_unregistered_sounds(videos, [], ["a", "b", "c"], {SID}, others) == ([], [])
+
+
+def test_an_open_campaign_wins_a_sound_a_completed_one_also_holds():
+    owners = scheduler._sound_owners([
+        {"slug": "old", "completion_status": "completed", "sound_id": SID},
+        {"slug": "new", "completion_status": "booked", "sound_id": SID},
+    ])
+    assert owners == {SID: "new"}

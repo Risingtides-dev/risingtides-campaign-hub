@@ -143,20 +143,16 @@ def _post_tiktok_stale_slack(result: dict) -> bool:
 def _sound_owners(all_campaigns: list) -> dict:
     """sound id -> slug of the campaign registered on it.
 
-    Open campaigns own every sound they are registered on. A completed
-    campaign still owns its own main sound: 12-19, Forrest Frank "SMILE"
-    (completed) had its main sound auto-registered on 23 open campaigns,
-    so 347 Forrest Frank posts were credited to the wrong songs.
+    Every campaign owns its sounds, completed ones too: 12-19, a sound of
+    Forrest Frank "SMILE" (completed) was auto-registered on 23 open
+    campaigns, so 347 Forrest Frank posts were credited to the wrong songs.
+    Open campaigns are listed first, so an open owner wins a shared id.
     """
-    from campaign_manager.services.sound_heal import campaign_sound_ids, sound_id_from
+    from campaign_manager.services.sound_heal import campaign_sound_ids
     owners: dict = {}
-    for meta in all_campaigns:
-        if meta.get("completion_status") == "completed":
-            main = sound_id_from(meta.get("sound_id"))
-            ids = {main} if main else set()
-        else:
-            ids = campaign_sound_ids(meta)
-        for sid in ids:
+    ordered = sorted(all_campaigns, key=lambda m: m.get("completion_status") == "completed")
+    for meta in ordered:
+        for sid in campaign_sound_ids(meta):
             owners.setdefault(sid, meta.get("slug", ""))
     return owners
 
@@ -1388,7 +1384,11 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
     # TikTok-only: discovered IDs are saved as TikTok additional_sounds, and
     # IG audio IDs aren't resolvable as TikTok sounds downstream.
     tiktok_videos = [v for v in all_videos if v.get("platform", "tiktok") == "tiktok"]
-    owners = {sid: owner for sid, owner in (sound_owners or {}).items() if owner != slug}
+    from campaign_manager.services.sound_heal import _round_family
+    family = _round_family(slug)
+    # Another round of the same song shares its sound (repair_campaign_sounds copies it): not a foreign owner.
+    owners = {sid: owner for sid, owner in (sound_owners or {}).items()
+              if owner != slug and _round_family(owner) != family}
     extra_matched, discovered_sound_ids = discover_original_sounds(
         tiktok_videos, matched, sound_ids, usernames, artist,
         tt_artist_label=tt_artist_label,
