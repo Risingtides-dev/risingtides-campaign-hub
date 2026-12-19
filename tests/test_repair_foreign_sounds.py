@@ -31,3 +31,26 @@ def test_a_shared_extra_sound_stays_only_where_it_belongs_and_skip_is_left_alone
     ]
     assert r.plan(camps, shared={FF: "forrest_frank_smile"}, skip={"internal"}) == {
         "billy_joel": {"keep": [], "foreign": {FF: "forrest_frank_smile"}}}
+
+
+def test_another_round_of_the_same_song_keeps_its_shared_sound_and_the_owner_is_stable():
+    camps = [
+        {"slug": "wynne_drunk_round_2", "sound_id": OWN, "additional_sounds": [], "completion_status": "booked"},
+        {"slug": "wynne_drunk", "sound_id": OWN, "additional_sounds": [], "completion_status": "completed"},
+        {"slug": "wynne_drunk_round_3", "sound_id": "5", "additional_sounds": [OWN], "completion_status": "booked"},
+        {"slug": "other", "sound_id": "6", "additional_sounds": [OWN], "completion_status": "booked"},
+    ]
+    assert r.plan(camps) == {"other": {"keep": [], "foreign": {OWN: "wynne_drunk_round_2"}}}
+    assert r.plan(list(reversed(camps))) == r.plan(camps)
+
+
+def test_posts_on_another_campaigns_sound_are_set_aside_even_after_the_sound_was_taken_off():
+    camps = [
+        {"slug": "summer", "sound_id": SUMMER, "additional_sounds": [], "completion_status": "booked"},
+        {"slug": "fmo", "sound_id": "2", "additional_sounds": [], "completion_status": "booked"},
+        {"slug": "summer_round_2", "sound_id": "8", "additional_sounds": [], "completion_status": "booked"},
+        {"slug": "internal", "sound_id": "3", "additional_sounds": [], "completion_status": "booked"},
+    ]
+    counts = [("fmo", SUMMER, 27), ("summer", SUMMER, 5), ("summer_round_2", SUMMER, 4), ("internal", SUMMER, 9),
+              ("fmo", "2", 30)]
+    assert r.strays(camps, counts, skip={"internal"}) == {"fmo": {SUMMER: ("summer", 27)}}
