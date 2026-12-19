@@ -35,7 +35,7 @@ from campaign_manager.models import (
     InternalCreatorGroup, InternalCreatorGroupMember,
     InternalVideoGroupAttribution,
     TrackerGroup, TrackerGroupAssignment, TrackerName, TrackerCampaignLink,
-    TrackerArchive,
+    TrackerArchive, SoundPin,
     ManyChatMessage,
     NotionMasterPage, NotionSyncLog,
     TidesTrackerSyncLog,
@@ -97,7 +97,8 @@ SCRAPE_TABLES = frozenset({
     "account_identities", "campaigns", "creators", "cron_log",
     "internal_creator_group_members", "internal_creators", "internal_scrape_results",
     "internal_video_cache", "internal_video_group_attribution", "matched_videos",
-    "scrape_logs", "tides_tracker_sync_log", "tracker_archives", "tracker_campaign_links",
+    "scrape_logs", "sound_pins", "tides_tracker_sync_log", "tracker_archives",
+    "tracker_campaign_links",
 })
 
 
@@ -1915,6 +1916,15 @@ def save_creators(slug: str, creators_data: List[Dict]):
 
 
 # ── Matched Videos ────────────────────────────────────────────────────
+
+def get_sound_pins() -> Dict[str, set]:
+    """Sound id -> the campaign slugs allowed to hold it (see ``SoundPin``)."""
+    with get_session() as s:
+        pins: Dict[str, set] = {}
+        for sound_id, slug in s.query(SoundPin.sound_id, SoundPin.slug).all():
+            pins.setdefault(sound_id, set()).add(slug)
+        return pins
+
 
 def get_matched_videos(slug: str) -> List[Dict]:
     """Get all matched videos for a campaign."""

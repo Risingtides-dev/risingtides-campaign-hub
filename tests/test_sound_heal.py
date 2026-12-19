@@ -116,7 +116,7 @@ def test_campaign_refresh_registers_and_credits_the_second_sound(monkeypatch):
     monkeypatch.setattr(tracker_discovery, "find_trackers_for_campaign", lambda meta: [])
     result = scheduler._refresh_single_campaign(
         "camp", {"sound_id": SID, "artist": "Artist", "song": "Song", "start_date": "2026-12-01"},
-        shared_videos=shared, sound_owners={SID: "camp"},
+        shared_videos=shared, sound_owners={SID: "camp"}, sound_pins={},
     )
     assert writes["fields"] == {"additional_sounds": [SECOND]}
     assert result["total_matches"] == 3
@@ -128,3 +128,40 @@ def test_apostrophes_still_word_match():
     ids, keys, words = matching.build_sound_sets(meta)
     video = {"url": "u", "song": "Dont Stop (sped up)", "artist": "Wynne"}
     assert matching.match_videos([video], ids, keys, words, meta["artist"])
+
+
+import pytest
+
+
+@pytest.mark.parametrize("pinned_to, added", [
+    ("__hold__", False), ("__none__", False), ("other_campaign", False), ("camp", True),
+    (None, False),  # pins unreadable (no database here): skip discovery, tell a person
+])
+def test_cron_never_adds_a_sound_the_scraper_pinned_elsewhere(monkeypatch, pinned_to, added):
+    from campaign_manager.services import tracker_discovery
+
+    creators = [{"username": u, "platform": "tiktok", "status": "active"} for u in "abc"]
+    # Both discovery paths would take SECOND: the artist matches and 3 of 3
+    # booked creators use it.
+    shared = {u: [dict(_post(u, n=i + 1), timestamp="2026-12-10T10:00:00",
+                    artist="Artist", is_original_sound=True)] for i, u in enumerate("abc")}
+    writes = {}
+    monkeypatch.setattr(scheduler, "_import_scraper", lambda: (None, lambda *a: False))
+    monkeypatch.setattr(scheduler._db, "get_creators", lambda slug: creators)
+    monkeypatch.setattr(scheduler._db, "get_matched_videos", lambda slug: [])
+    monkeypatch.setattr(scheduler._db, "get_campaign", lambda slug: {"additional_sounds": []})
+    monkeypatch.setattr(scheduler._db, "update_campaign_fields", lambda slug, f: writes.__setitem__("fields", f))
+    monkeypatch.setattr(scheduler._db, "replace_matched_videos", lambda slug, rows: None)
+    monkeypatch.setattr(scheduler._db, "save_creators", lambda slug, rows: None)
+    monkeypatch.setattr(scheduler._db, "update_campaign_stats", lambda *a: None)
+    monkeypatch.setattr(scheduler._db, "save_scrape_log", lambda *a: None)
+    monkeypatch.setattr(tracker_discovery, "find_trackers_for_campaign", lambda meta: [])
+    result = scheduler._refresh_single_campaign(
+        "camp", {"sound_id": SID, "artist": "Artist", "song": "Song", "start_date": "2026-12-01"},
+        shared_videos=shared, sound_owners={SID: "camp"},
+        sound_pins=None if pinned_to is None else {SECOND: {pinned_to}},
+    )
+    if pinned_to is None:
+        assert [c["reason"] for c in result["sound_candidates"]] == ["sound_pins_unreadable"]
+    assert (SECOND in result["discovered_sound_ids"]) is added
+    assert (SECOND in writes.get("fields", {}).get("additional_sounds", [])) is added
