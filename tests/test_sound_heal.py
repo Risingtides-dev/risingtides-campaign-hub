@@ -128,3 +128,25 @@ def test_apostrophes_still_word_match():
     ids, keys, words = matching.build_sound_sets(meta)
     video = {"url": "u", "song": "Dont Stop (sped up)", "artist": "Wynne"}
     assert matching.match_videos([video], ids, keys, words, meta["artist"])
+
+
+def test_a_sister_campaigns_main_sound_is_never_discovered():
+    # Feed My Obsession's creator posts on Summer Is A State Of Mind's main sound (same artist):
+    # it is Summer's post, so Feed My Obsession neither matches nor discovers it.
+    summer = "7717730047297194765"
+    video = {"url": "u", "account": "@c1", "song": "original sound", "artist": "Bebe Rexha",
+             "music_id": summer, "is_original_sound": True}
+    extra, found = matching.discover_original_sounds([video], [], {SID}, ["c1"], "Bebe Rexha", taken={summer})
+    assert (extra, found) == ([], [])
+
+
+def test_a_completed_campaign_still_owns_its_main_sound():
+    owners = scheduler._sound_owners([
+        {"slug": "forrest_frank_smile", "completion_status": "completed", "sound_id": SECOND,
+         "additional_sounds": ["7400000000000000777"]},
+        {"slug": "billy_joel", "completion_status": "booked", "sound_id": SID},
+    ])
+    assert owners == {SECOND: "forrest_frank_smile", SID: "billy_joel"}
+    videos = [_post("a", n=1), _post("b", n=2), _post("c", n=3)]
+    others = {sid: o for sid, o in owners.items() if o != "billy_joel"}
+    assert sh.find_unregistered_sounds(videos, [], ["a", "b", "c"], {SID}, others) == ([], [])

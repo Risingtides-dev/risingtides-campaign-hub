@@ -204,8 +204,14 @@ def discover_original_sounds(
     artist: str,
     tt_artist_label: str = "",
     match_strategy: str = "fuzzy",
+    taken: Set[str] = frozenset(),
 ) -> Tuple[List[Dict], List[str]]:
     """Auto-discover original sound IDs from campaign creator videos.
+
+    ``taken``: sound ids that belong to another campaign (any campaign's own
+    sound, open or completed). Those are never discovered here: a booked
+    creator posting on a sister campaign's sound is delivering for that one
+    (12-19: Feed My Obsession kept taking Summer Is A State Of Mind's sound).
 
     DISABLED in strict mode. In multi-campaign-per-artist setups (e.g.
     Stella Lefty I-Know-I-Know vs Boston) auto-discovery would attach a
@@ -253,7 +259,8 @@ def discover_original_sounds(
         vid_music_id = video.get("extracted_sound_id") or video.get("music_id", "")
         is_orig = video.get("is_original_sound", False) or vid_song.startswith("original sound")
 
-        if is_orig and vid_artists & artist_variants and vid_music_id and vid_music_id not in sound_ids:
+        if (is_orig and vid_artists & artist_variants and vid_music_id and vid_music_id not in sound_ids
+                and vid_music_id not in taken):
             v = dict(video)
             v["match_strategy"] = "discovered_original_sound"
             additional.append(v)

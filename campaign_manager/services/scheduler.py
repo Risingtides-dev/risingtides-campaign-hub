@@ -141,13 +141,22 @@ def _post_tiktok_stale_slack(result: dict) -> bool:
 
 
 def _sound_owners(all_campaigns: list) -> dict:
-    """sound id -> slug of the open campaign registered on it."""
-    from campaign_manager.services.sound_heal import campaign_sound_ids
+    """sound id -> slug of the campaign registered on it.
+
+    Open campaigns own every sound they are registered on. A completed
+    campaign still owns its own main sound: 12-19, Forrest Frank "SMILE"
+    (completed) had its main sound auto-registered on 23 open campaigns,
+    so 347 Forrest Frank posts were credited to the wrong songs.
+    """
+    from campaign_manager.services.sound_heal import campaign_sound_ids, sound_id_from
     owners: dict = {}
     for meta in all_campaigns:
         if meta.get("completion_status") == "completed":
-            continue
-        for sid in campaign_sound_ids(meta):
+            main = sound_id_from(meta.get("sound_id"))
+            ids = {main} if main else set()
+        else:
+            ids = campaign_sound_ids(meta)
+        for sid in ids:
             owners.setdefault(sid, meta.get("slug", ""))
     return owners
 
@@ -1379,17 +1388,18 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
     # TikTok-only: discovered IDs are saved as TikTok additional_sounds, and
     # IG audio IDs aren't resolvable as TikTok sounds downstream.
     tiktok_videos = [v for v in all_videos if v.get("platform", "tiktok") == "tiktok"]
+    owners = {sid: owner for sid, owner in (sound_owners or {}).items() if owner != slug}
     extra_matched, discovered_sound_ids = discover_original_sounds(
         tiktok_videos, matched, sound_ids, usernames, artist,
         tt_artist_label=tt_artist_label,
         match_strategy=match_strategy,
+        taken=set(owners),
     )
     matched.extend(extra_matched)
 
     # FAILURES #1 backstop: a second "original sound" that many of this
     # campaign's own booked creators use is the campaign's sound too.
     from campaign_manager.services.sound_heal import find_unregistered_sounds, register_matches
-    owners = {sid: owner for sid, owner in (sound_owners or {}).items() if owner != slug}
     cluster_ids, sound_candidates = find_unregistered_sounds(
         tiktok_videos, matched, usernames, sound_ids, owners,
         slug=slug, match_strategy=match_strategy,
@@ -1404,6 +1414,9 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
         if lease is not None:
             lease.assert_held()
         _save_discovered_sounds(slug, meta, discovered_sound_ids)
+        if sound_owners is not None:      # later campaigns in this run see it as taken
+            for sid in discovered_sound_ids:
+                sound_owners.setdefault(sid, slug)
 
     # Cobrand cross-check — for every tracker that covers any of this
     # campaign's sound IDs, fetch its submitted-videos list and pre-mark
