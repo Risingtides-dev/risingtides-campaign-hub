@@ -273,7 +273,9 @@ def test_round_end_includes_completed_later_round_and_same_day_tie():
 
 
 def test_partial_sound_overlap_keeps_identified_secondary_post(caplog):
+    from campaign_manager.utils import helpers
     from campaign_manager.utils.helpers import build_round_end_by_slug, round_qualified_videos, _ambiguous_post_ref
+    helpers._AMBIGUOUS_WARNED.clear()
     roster = [
         {"slug": "r1", "sound_id": "111111", "additional_sounds": ["222222"], "start_date": "2026-04-01"},
         {"slug": "r2", "sound_id": "111111", "start_date": "2026-05-01"},
@@ -368,3 +370,20 @@ def test_internal_attach_unknown_date_never_proves_dated_round_membership(monkey
     ])
     assert result["attached_count"] == 0
     assert result["skipped_no_active_campaign"] == 1
+
+
+def test_ambiguous_post_warning_is_logged_once_per_post(caplog):
+    # The campaigns list re-evaluates every match each minute; repeating this
+    # warning per evaluation hit Railway's 500 logs/s limit.
+    from campaign_manager.utils import helpers
+    from campaign_manager.utils.helpers import build_round_end_by_slug, round_qualified_videos, _ambiguous_post_ref
+    helpers._AMBIGUOUS_WARNED.clear()
+    roster = [
+        {"slug": "r1", "sound_id": "111111", "additional_sounds": ["222222"], "start_date": "2026-04-01"},
+        {"slug": "r2", "sound_id": "111111", "start_date": "2026-05-01"},
+    ]
+    window = build_round_end_by_slug(roster)["r1"]
+    rows = [{"url": "once-only-new", "music_id": "444444", "upload_date": "20260515"}]
+    for _ in range(5):
+        assert round_qualified_videos(rows, "2026-04-01", end_date=window) == []
+    assert caplog.text.count(_ambiguous_post_ref(rows[0])) == 1

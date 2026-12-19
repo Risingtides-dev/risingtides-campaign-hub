@@ -211,6 +211,8 @@ def test_queue_and_bulk_track_exclude_posts_after_completed_next_round(client, c
         ])
         s.commit()
 
+    from campaign_manager.utils import helpers
+    helpers._AMBIGUOUS_WARNED.clear()
     body = client.get("/api/scrape-tasks/queue").get_json()
     urls = {v["url"] for camp in body["campaigns"] for v in camp["videos"]}
     assert "https://example.com/r1" in urls

@@ -357,6 +357,23 @@ def round_qualified_videos(
     )]
 
 
+# The campaigns list re-evaluates every stored match each minute, so this
+# warning repeated for the same posts dozens of times per millisecond and hit
+# Railway's 500 logs/s replica limit (messages dropped). Each post is reported
+# once per process; the set is cleared when it grows past the cap.
+_AMBIGUOUS_WARNED: set[str] = set()
+_AMBIGUOUS_WARNED_CAP = 10_000
+
+
+def _first_ambiguous_warning(ref: str) -> bool:
+    if ref in _AMBIGUOUS_WARNED:
+        return False
+    if len(_AMBIGUOUS_WARNED) >= _AMBIGUOUS_WARNED_CAP:
+        _AMBIGUOUS_WARNED.clear()
+    _AMBIGUOUS_WARNED.add(ref)
+    return True
+
+
 def video_in_round(
     video: Dict, start_date: object, *, end_date: date | dict[str, date | None] | None = None,
     exclude_dismissed: bool = False,
@@ -375,9 +392,11 @@ def video_in_round(
                 str(video.get(field) or "").strip() in end_date
                 for field in ("extracted_sound_id", "music_id")
             )):
-        log.warning(
-            "Matched post %s has no owned sound identity after a partial round boundary; excluded for reconciliation",
-            _ambiguous_post_ref(video),
-        )
+        ref = _ambiguous_post_ref(video)
+        if _first_ambiguous_warning(ref):
+            log.warning(
+                "Matched post %s has no owned sound identity after a partial round boundary; excluded for reconciliation",
+                ref,
+            )
     return bool(start is not None and posted is not None and posted >= start
                 and (end is None or posted < end))
