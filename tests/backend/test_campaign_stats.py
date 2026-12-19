@@ -662,6 +662,33 @@ class TestStaleWhileRevalidate:
         assert fetch.call_args.kwargs["timeout"] == 15
         assert campaign_stats._cache_get("tk-heal") is not None
 
+    def test_background_refresh_caps_concurrent_fetches(self, db):
+        # A fleet-wide refresh must not send every tracker to TidesTracker
+        # at once (that burst timed out 123 public-API calls).
+        import threading
+        import time
+
+        lock = threading.Lock()
+        active = {"now": 0, "peak": 0}
+
+        def slow_fetch(tid, **kw):
+            with lock:
+                active["now"] += 1
+                active["peak"] = max(active["peak"], active["now"])
+            time.sleep(0.02)
+            with lock:
+                active["now"] -= 1
+            return _ok_fetch(tid, [])
+
+        ids = [f"tk-{i}" for i in range(40)]
+        with patch.object(
+            campaign_stats, "fetch_campaign_submissions", side_effect=slow_fetch,
+        ) as fetch:
+            campaign_stats._refresh_trackers_sync(ids, timeout=15)
+        assert fetch.call_count == 40
+        assert 1 < active["peak"] <= campaign_stats.REFRESH_MAX_WORKERS
+        assert all(campaign_stats._cache_get(t) is not None for t in ids)
+
 
 class TestAggregateFastPath:
     """The campaigns list must serve totals from the L2 aggregate columns

@@ -135,13 +135,21 @@ def _mark_attempt(tracker_id: str) -> None:
         _refresh_attempts[tracker_id] = datetime.now(timezone.utc)
 
 
+# One worker per stale tracker sent the whole fleet (100+ trackers) to
+# TidesTracker in the same second whenever the cache expired together; every
+# request then hit Cobrand at once and timed out (123 public-API 500s at
+# 11:12 UTC on 2026-12-19). Eight matches the other tracker pools here and
+# the Rust hub's STATUS_PUSH_CONCURRENCY.
+REFRESH_MAX_WORKERS = 8
+
+
 def _refresh_trackers_sync(tracker_ids: List[str], *, timeout: float) -> None:
     """Fetch + cache each tracker; failures are recorded, never raised."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     if not tracker_ids:
         return
-    with ThreadPoolExecutor(max_workers=len(tracker_ids)) as ex:
+    with ThreadPoolExecutor(max_workers=min(REFRESH_MAX_WORKERS, len(tracker_ids))) as ex:
         futures = {
             ex.submit(fetch_campaign_submissions, tid, timeout=timeout): tid
             for tid in tracker_ids
