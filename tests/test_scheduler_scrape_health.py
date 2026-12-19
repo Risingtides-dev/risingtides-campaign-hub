@@ -304,3 +304,19 @@ def test_source_failure_retry_is_bounded_and_keeps_reason(monkeypatch):
     _videos, _scraped, _errors, outcomes = _scrape_creator_accounts_v2(["creator"], max_workers=1)
     assert len(calls) == 2
     assert outcomes["creator"]["error"] == "source_fetch_failed:empty_output"
+
+
+@pytest.mark.parametrize("reason", ["profile_hidden", "not_found", "private"])
+def test_final_source_failure_is_not_retried(monkeypatch, reason):
+    from src.scrapers.master_tracker import TikTokScrapeError
+
+    calls = []
+    def failed(_handle, **_kwargs):
+        calls.append(1)
+        raise TikTokScrapeError(reason)
+
+    monkeypatch.setattr(scheduler, "_import_scraper", lambda: (failed, None))
+    monkeypatch.setattr(random, "uniform", lambda *_args: 0.0)
+    _videos, _scraped, _errors, outcomes = _scrape_creator_accounts_v2(["creator"], max_workers=1)
+    assert len(calls) == 1
+    assert outcomes["creator"]["error"] == f"source_fetch_failed:{reason}"

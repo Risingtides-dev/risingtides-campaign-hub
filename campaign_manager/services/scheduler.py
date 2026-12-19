@@ -267,6 +267,16 @@ def _scrape_creator_accounts(usernames, start_date=None, max_workers=DEFAULT_MAX
     return all_videos, accounts_scraped, errors
 
 
+# yt-dlp answers that a second read moments later cannot change. Retrying
+# them doubled every hidden or missing profile's yt-dlp run (two
+# "[profile_hidden]" failures ~15 s apart per creator on 2026-12-19). The
+# account-health pass settles these; rate limits, blocks, timeouts, empty
+# output and unknown failures still get one retry.
+_FINAL_SCRAPE_REASONS = frozenset({
+    "invalid_account", "profile_hidden", "not_found", "renamed", "private", "restricted",
+})
+
+
 def _scrape_creator_accounts_v2(usernames, start_date=None, max_workers=DEFAULT_MAX_WORKERS, on_progress=None):
     """Scrape creator accounts and report per-creator outcomes.
 
@@ -339,7 +349,7 @@ def _scrape_creator_accounts_v2(usernames, start_date=None, max_workers=DEFAULT_
             except TikTokScrapeError as e:
                 # Keep the previously confirmed cache available to matching,
                 # but never call a failed source fetch an empty/success outcome.
-                if attempt == 0 and e.reason != "invalid_account":
+                if attempt == 0 and e.reason not in _FINAL_SCRAPE_REASONS:
                     time.sleep(random.uniform(5.0, 10.0))
                     continue
                 return username, e.cached_videos, f"source_fetch_failed:{e.reason}"
