@@ -689,6 +689,22 @@ class TrackerGroupAssignment(Base):
     group = relationship("TrackerGroup", back_populates="assignments")
 
 
+class SoundPin(Base):
+    """A sound the scraper has proven belongs to one campaign, or to none.
+
+    The scraper writes these rows from its ``sound_ownership.json`` each run
+    (``enforce_sound_ownership.py --fix``). The cron reads them so sound
+    auto-discovery never adds a pinned sound to a campaign that is not listed
+    for it. ``__none__`` and ``__hold__`` match no campaign, so a sound pinned
+    to either is never auto-added anywhere.
+    """
+    __tablename__ = "sound_pins"
+
+    sound_id = Column(String(64), primary_key=True)
+    slug = Column(String(255), primary_key=True)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
 class TrackerName(Base):
     """Local display-name override for a TidesTracker.
 

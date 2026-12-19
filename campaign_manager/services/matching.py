@@ -204,6 +204,7 @@ def discover_original_sounds(
     artist: str,
     tt_artist_label: str = "",
     match_strategy: str = "fuzzy",
+    blocked_ids: Set[str] = frozenset(),
 ) -> Tuple[List[Dict], List[str]]:
     """Auto-discover original sound IDs from campaign creator videos.
 
@@ -217,6 +218,9 @@ def discover_original_sounds(
 
     Checks against both the campaign artist name AND the tt_artist_label
     (TikTok-specific artist name) when available.
+
+    ``blocked_ids`` are sounds the scraper has pinned to another campaign (or
+    to none); they are never discovered here.
 
     Returns (additional_matched, discovered_sound_ids).
     """
@@ -253,7 +257,8 @@ def discover_original_sounds(
         vid_music_id = video.get("extracted_sound_id") or video.get("music_id", "")
         is_orig = video.get("is_original_sound", False) or vid_song.startswith("original sound")
 
-        if is_orig and vid_artists & artist_variants and vid_music_id and vid_music_id not in sound_ids:
+        if (is_orig and vid_artists & artist_variants and vid_music_id
+                and vid_music_id not in sound_ids and vid_music_id not in blocked_ids):
             v = dict(video)
             v["match_strategy"] = "discovered_original_sound"
             additional.append(v)

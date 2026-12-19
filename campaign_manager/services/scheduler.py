@@ -152,6 +152,20 @@ def _sound_owners(all_campaigns: list) -> dict:
     return owners
 
 
+def _load_sound_pins():
+    """The scraper's sound pins, or None when they cannot be read."""
+    try:
+        return _db.get_sound_pins()
+    except Exception as exc:  # noqa: BLE001 - discovery is skipped instead
+        log.error("CRON: could not read sound pins, skipping sound discovery: %s", exc)
+        return None
+
+
+def _pinned_elsewhere(slug: str, pins: dict) -> set:
+    """Sound ids pinned to some campaign other than ``slug`` (or to none)."""
+    return {sid for sid, slugs in pins.items() if slug not in slugs}
+
+
 def _repair_sounds(campaigns: list, all_campaigns: list, lease) -> tuple:
     """Write sound-field repairs; the run's own metas see them at once."""
     from campaign_manager.services.sound_heal import repair_campaign_sounds
@@ -877,6 +891,7 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
         # matching runs, and know which open campaign owns each sound.
         sound_repairs, sound_candidates = _repair_sounds(campaigns, all_campaigns, lease)
         sound_owners = _sound_owners(all_campaigns)
+        sound_pins = _load_sound_pins()
 
         # Improvement #4: Deduplicate creators across campaigns
         # Scrape each unique creator once, share results across all their campaigns
@@ -991,6 +1006,7 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
                 result = _refresh_single_campaign(
                     slug, meta, shared_videos=shared_videos, lease=lease,
                     round_end=round_ends.get(slug), sound_owners=sound_owners,
+                    sound_pins=sound_pins,
                 )
                 sound_candidates.extend(result.get("sound_candidates", []))
                 total_fetched_videos += result.get("fetched_videos", 0)
@@ -1256,7 +1272,8 @@ def _self_heal_accounts(scrape_outcomes, shared_videos, ig_usernames, ig_outcome
 
 
 def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, lease=None,
-                             round_end=None, sound_owners: dict = None) -> dict:
+                             round_end=None, sound_owners: dict = None,
+                             sound_pins: dict = None) -> dict:
     """Refresh a single campaign using yt-dlp + HTML sound extraction (free).
 
     Pipeline:
@@ -1379,10 +1396,18 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
     # TikTok-only: discovered IDs are saved as TikTok additional_sounds, and
     # IG audio IDs aren't resolvable as TikTok sounds downstream.
     tiktok_videos = [v for v in all_videos if v.get("platform", "tiktok") == "tiktok"]
+    # Sounds the scraper pinned to another campaign (or to none / on hold) are
+    # never auto-added here. If the pins cannot be read, skip discovery this
+    # run rather than guess; the next run tries again.
+    if sound_pins is None:
+        sound_pins = _load_sound_pins()
+    discover_from = tiktok_videos if sound_pins is not None else []
+    blocked = _pinned_elsewhere(slug, sound_pins or {})
     extra_matched, discovered_sound_ids = discover_original_sounds(
-        tiktok_videos, matched, sound_ids, usernames, artist,
+        discover_from, matched, sound_ids, usernames, artist,
         tt_artist_label=tt_artist_label,
         match_strategy=match_strategy,
+        blocked_ids=blocked,
     )
     matched.extend(extra_matched)
 
@@ -1390,10 +1415,17 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
     # campaign's own booked creators use is the campaign's sound too.
     from campaign_manager.services.sound_heal import find_unregistered_sounds, register_matches
     owners = {sid: owner for sid, owner in (sound_owners or {}).items() if owner != slug}
+    owners.update({sid: "pinned" for sid in blocked if sid not in owners})
     cluster_ids, sound_candidates = find_unregistered_sounds(
-        tiktok_videos, matched, usernames, sound_ids, owners,
+        discover_from, matched, usernames, sound_ids, owners,
         slug=slug, match_strategy=match_strategy,
     )
+    if sound_pins is None:
+        sound_candidates.append({
+            "slug": slug, "reason": "sound_pins_unreadable",
+            "action": "Sound discovery was skipped because the sound_pins table could not be read; "
+                      "it retries next run. Check the database if this repeats.",
+        })
     if cluster_ids:
         log.info("CRON %s: auto-registered second sound(s) %s", slug, cluster_ids)
         matched.extend(register_matches(tiktok_videos, set(cluster_ids), matched, usernames))
