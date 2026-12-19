@@ -157,6 +157,15 @@ def _sound_owners(all_campaigns: list) -> dict:
     return owners
 
 
+def _foreign_owners(sound_owners: dict, slug: str, completed_slugs=frozenset()) -> dict:
+    """The sounds this campaign may not take: every other campaign's. A completed earlier round of the same song
+    hands its sound on (repair_campaign_sounds copies it), so it does not block this round; an open sibling still does."""
+    from campaign_manager.services.sound_heal import _round_family
+    family = _round_family(slug)
+    return {sid: owner for sid, owner in (sound_owners or {}).items()
+            if owner != slug and not (owner in completed_slugs and _round_family(owner) == family)}
+
+
 def _repair_sounds(campaigns: list, all_campaigns: list, lease) -> tuple:
     """Write sound-field repairs; the run's own metas see them at once."""
     from campaign_manager.services.sound_heal import repair_campaign_sounds
@@ -882,6 +891,7 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
         # matching runs, and know which open campaign owns each sound.
         sound_repairs, sound_candidates = _repair_sounds(campaigns, all_campaigns, lease)
         sound_owners = _sound_owners(all_campaigns)
+        completed_slugs = frozenset(m.get("slug", "") for m in all_campaigns if m.get("completion_status") == "completed")
 
         # Improvement #4: Deduplicate creators across campaigns
         # Scrape each unique creator once, share results across all their campaigns
@@ -996,6 +1006,7 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
                 result = _refresh_single_campaign(
                     slug, meta, shared_videos=shared_videos, lease=lease,
                     round_end=round_ends.get(slug), sound_owners=sound_owners,
+                    completed_slugs=completed_slugs,
                 )
                 sound_candidates.extend(result.get("sound_candidates", []))
                 total_fetched_videos += result.get("fetched_videos", 0)
@@ -1261,7 +1272,8 @@ def _self_heal_accounts(scrape_outcomes, shared_videos, ig_usernames, ig_outcome
 
 
 def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, lease=None,
-                             round_end=None, sound_owners: dict = None) -> dict:
+                             round_end=None, sound_owners: dict = None,
+                             completed_slugs: frozenset = frozenset()) -> dict:
     """Refresh a single campaign using yt-dlp + HTML sound extraction (free).
 
     Pipeline:
@@ -1384,11 +1396,7 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
     # TikTok-only: discovered IDs are saved as TikTok additional_sounds, and
     # IG audio IDs aren't resolvable as TikTok sounds downstream.
     tiktok_videos = [v for v in all_videos if v.get("platform", "tiktok") == "tiktok"]
-    from campaign_manager.services.sound_heal import _round_family
-    family = _round_family(slug)
-    # Another round of the same song shares its sound (repair_campaign_sounds copies it): not a foreign owner.
-    owners = {sid: owner for sid, owner in (sound_owners or {}).items()
-              if owner != slug and _round_family(owner) != family}
+    owners = _foreign_owners(sound_owners, slug, completed_slugs)
     extra_matched, discovered_sound_ids = discover_original_sounds(
         tiktok_videos, matched, sound_ids, usernames, artist,
         tt_artist_label=tt_artist_label,

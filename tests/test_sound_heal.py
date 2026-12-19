@@ -158,3 +158,9 @@ def test_an_open_campaign_wins_a_sound_a_completed_one_also_holds():
         {"slug": "new", "completion_status": "booked", "sound_id": SID},
     ])
     assert owners == {SID: "new"}
+
+
+def test_only_a_completed_earlier_round_hands_its_sound_on():
+    owners = {SID: "wynne_drunk", SECOND: "wynne_drunk_round_2", "7400000000000000777": "billy_joel"}
+    got = scheduler._foreign_owners(owners, "wynne_drunk_round_3", frozenset({"wynne_drunk"}))
+    assert got == {SECOND: "wynne_drunk_round_2", "7400000000000000777": "billy_joel"}
