@@ -222,6 +222,18 @@ def _sounds_for_tracker(t: Dict) -> Tuple[str, List[Dict], Optional[dict]]:
     return (tid, synthesised, promo)
 
 
+# One rebuild at a time. Every campaign refresh that found the map expired
+# used to start its own 20-thread fan-out, so ~6 concurrent refreshes sent
+# ~120 `?type=sounds` requests to TidesTracker in the same second; each waits
+# on Cobrand's share page (8 s limit) and all of them timed out (117-123
+# public-API 500s at 11:12 UTC on 2026-12-19 and 2026-12-20). Waiters reuse
+# the map the first caller built.
+_build_lock = threading.Lock()
+_cache_completed_at: float = 0.0
+# Matches the other tracker pools in this app and the Rust hub.
+_SOUNDS_FETCH_WORKERS = 8
+
+
 def build_sound_to_trackers_map(force_refresh: bool = False) -> Dict[str, List[Dict]]:
     """Build the map: sound_id -> list of trackers that cover it.
 
@@ -231,7 +243,25 @@ def build_sound_to_trackers_map(force_refresh: bool = False) -> Dict[str, List[D
 
     Returns the cached map unless force_refresh=True or TTL expired.
     """
-    global _sound_to_trackers_cache, _cache_timestamp
+    requested_at = time.time()
+    cached = _sound_to_trackers_cache
+    if (
+        not force_refresh
+        and cached is not None
+        and (requested_at - _cache_timestamp) < _CACHE_TTL
+    ):
+        return cached
+    with _build_lock:
+        # Another caller may have rebuilt the map while this one waited:
+        # a build that finished after this call began is fresh enough for
+        # it, forced or not.
+        if _sound_to_trackers_cache is not None and _cache_completed_at >= requested_at:
+            return _sound_to_trackers_cache
+        return _build_sound_to_trackers_map_locked(force_refresh)
+
+
+def _build_sound_to_trackers_map_locked(force_refresh: bool) -> Dict[str, List[Dict]]:
+    global _sound_to_trackers_cache, _cache_timestamp, _cache_completed_at
     now = time.time()
     if (
         not force_refresh
@@ -271,7 +301,7 @@ def build_sound_to_trackers_map(force_refresh: bool = False) -> Dict[str, List[D
     ]
     sounds_by_tid: Dict[str, Tuple[List[Dict], Optional[dict]]] = {}
     if fetchable:
-        with ThreadPoolExecutor(max_workers=20) as ex:
+        with ThreadPoolExecutor(max_workers=_SOUNDS_FETCH_WORKERS) as ex:
             for tid, sounds, promo in ex.map(_sounds_for_tracker, fetchable):
                 if tid:
                     sounds_by_tid[tid] = (sounds, promo)
@@ -308,6 +338,7 @@ def build_sound_to_trackers_map(force_refresh: bool = False) -> Dict[str, List[D
 
     _sound_to_trackers_cache = sound_map
     _cache_timestamp = now
+    _cache_completed_at = time.time()
     return sound_map
 
 
