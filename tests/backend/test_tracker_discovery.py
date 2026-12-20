@@ -27,10 +27,12 @@ def _reset_module_state():
     """
     tracker_discovery._sound_to_trackers_cache = None
     tracker_discovery._cache_timestamp = 0.0
+    tracker_discovery._cache_completed_at = 0.0
     tracker_discovery._tides_sounds_api_available = None
     yield
     tracker_discovery._sound_to_trackers_cache = None
     tracker_discovery._cache_timestamp = 0.0
+    tracker_discovery._cache_completed_at = 0.0
     tracker_discovery._tides_sounds_api_available = None
 
 
@@ -315,3 +317,44 @@ def test_api_returning_empty_sounds_is_a_valid_answer(monkeypatch, trackers_fixt
     # Empty sound list = tracker contributes nothing to the map, which
     # is correct. The key assertion is that the fallback didn't fire.
     assert out == {}
+
+
+def test_concurrent_expired_callers_share_one_rebuild(monkeypatch, trackers_fixture):
+    """Callers that find the map expired at the same moment must not each
+    fan out to TidesTracker: six concurrent rebuilds sent ~120 requests in
+    one second and every one of them timed out upstream."""
+    import threading
+    import time as _time
+
+    monkeypatch.setattr(tracker_discovery, "list_tracker_campaigns", lambda: trackers_fixture)
+    monkeypatch.setattr(
+        tracker_discovery, "_extract_promo_data",
+        lambda *a, **kw: pytest.fail("fallback scraper should not run"),
+    )
+    calls = []
+    lock = threading.Lock()
+
+    def slow_get(url, **kwargs):
+        with lock:
+            calls.append(url)
+        _time.sleep(0.05)
+        return _api_response([
+            {"sound_id": "7000000000000000009", "sound_title": "S",
+             "platform": "tiktok", "activation_name": ""},
+        ])
+
+    results = []
+    with patch.object(tracker_discovery._requests, "get", side_effect=slow_get):
+        threads = [
+            threading.Thread(target=lambda: results.append(
+                tracker_discovery.build_sound_to_trackers_map()))
+            for _ in range(6)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    assert len(results) == 6
+    assert len(calls) == len(trackers_fixture)  # one rebuild, not six
+    assert all(r is results[0] for r in results)
