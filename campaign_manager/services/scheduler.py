@@ -1406,13 +1406,16 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
     # TikTok-only: discovered IDs are saved as TikTok additional_sounds, and
     # IG audio IDs aren't resolvable as TikTok sounds downstream.
     tiktok_videos = [v for v in all_videos if v.get("platform", "tiktok") == "tiktok"]
-    # Sounds the scraper pinned to another campaign (or to none / on hold) are
-    # never auto-added here. If the pins cannot be read, skip discovery this
-    # run rather than guess; the next run tries again.
+    # Sounds the scraper pinned to another campaign (or to none / on hold), or
+    # already owned by another open campaign, are never auto-added here. If the
+    # pins cannot be read, skip discovery this run rather than guess; the next
+    # run tries again.
     if sound_pins is None:
         sound_pins = _load_sound_pins()
     discover_from = tiktok_videos if sound_pins is not None else []
-    blocked = _pinned_elsewhere(slug, sound_pins or {})
+    blocked = _pinned_elsewhere(slug, sound_pins or {}) | {
+        sid for sid, owner in (sound_owners or {}).items() if owner != slug
+    }
     extra_matched, discovered_sound_ids = discover_original_sounds(
         discover_from, matched, sound_ids, usernames, artist,
         tt_artist_label=tt_artist_label,

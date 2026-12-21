@@ -165,3 +165,31 @@ def test_cron_never_adds_a_sound_the_scraper_pinned_elsewhere(monkeypatch, pinne
         assert [c["reason"] for c in result["sound_candidates"]] == ["sound_pins_unreadable"]
     assert (SECOND in result["discovered_sound_ids"]) is added
     assert (SECOND in writes.get("fields", {}).get("additional_sounds", [])) is added
+
+
+def test_cron_never_adds_another_open_campaigns_sound(monkeypatch):
+    from campaign_manager.services import tracker_discovery
+
+    camp_a = {"slug": "camp_a", "sound_id": SID, "artist": "Artist", "song": "Song A", "start_date": "2026-12-01"}
+    camp_b = {"slug": "camp_b", "sound_id": SECOND, "artist": "Artist", "song": "Song B", "start_date": "2026-12-01"}
+    creators = [{"username": "c1", "platform": "tiktok", "status": "active"}]
+    shared = {"c1": [dict(_post("c1", sid=SECOND, n=1), timestamp="2026-12-10T10:00:00",
+                          artist="Artist", is_original_sound=True)]}
+    writes = {}
+    monkeypatch.setattr(scheduler, "_import_scraper", lambda: (None, lambda *a: False))
+    monkeypatch.setattr(scheduler._db, "get_creators", lambda slug: creators)
+    monkeypatch.setattr(scheduler._db, "get_matched_videos", lambda slug: [])
+    monkeypatch.setattr(scheduler._db, "get_campaign", lambda slug: {"additional_sounds": []})
+    monkeypatch.setattr(scheduler._db, "update_campaign_fields", lambda slug, f: writes.__setitem__("fields", f))
+    monkeypatch.setattr(scheduler._db, "replace_matched_videos", lambda slug, rows: None)
+    monkeypatch.setattr(scheduler._db, "save_creators", lambda slug, rows: None)
+    monkeypatch.setattr(scheduler._db, "update_campaign_stats", lambda *a: None)
+    monkeypatch.setattr(scheduler._db, "save_scrape_log", lambda *a: None)
+    monkeypatch.setattr(tracker_discovery, "find_trackers_for_campaign", lambda meta: [])
+    result = scheduler._refresh_single_campaign(
+        "camp_a", camp_a, shared_videos=shared,
+        sound_owners=scheduler._sound_owners([camp_a, camp_b]), sound_pins={},
+    )
+    assert SECOND not in result["discovered_sound_ids"]
+    assert SECOND not in writes.get("fields", {}).get("additional_sounds", [])
+    assert result["total_matches"] == 0
