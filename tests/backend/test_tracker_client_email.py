@@ -445,12 +445,16 @@ def test_html_button_href_is_tracker_link_with_fallback_text():
     assert body.count(f'href="{e_url}"') == 2
     assert "Song by Artist</td>" in body
     assert "<title>Your live tracker for Song by Artist</title>" in body
+    # Sent when the campaign is made, before any post exists: never claim it is live.
+    assert ">YOUR TRACKER IS READY</td>" in body
+    for part in (body, msg["text"]):
+        assert "campaign is live" not in part.lower() and "going up now" not in part.lower()
     assert ">Rising Tides</td>" in body
     assert "{{" not in body and "<style" not in body and "<img" not in body
     assert msg["text"] == (
-        "Your campaign is live: Song by Artist\n\n"
-        "Videos are going up now. Your tracker shows every post and its views in one place, "
-        "and it updates on its own, so you can check back any time.\n\n"
+        "Your tracker is ready: Song by Artist\n\n"
+        "Every video will show up on your tracker as it posts, with its views. "
+        "It updates on its own, so you can check back any time.\n\n"
         "Open your tracker:\n"
         f"{url}\n\n"
         "Rising Tides\n"
@@ -473,7 +477,7 @@ def test_braces_and_specials_in_campaign_text_render_literally():
     assert f"{label}</td>" in body
     assert "<i>" not in body
     assert body.count('href="https://t.example/{{LABEL}}?q=&quot;a&quot;&amp;b"') == 2
-    assert msg["text"].startswith('Your campaign is live: {{URL}} {x} & "<i>" by {0}\n')
+    assert msg["text"].startswith('Your tracker is ready: {{URL}} {x} & "<i>" by {0}\n')
     assert msg["subject"] == 'Your live tracker for {{URL}} {x} & "<i>" by {0}'
 
 
