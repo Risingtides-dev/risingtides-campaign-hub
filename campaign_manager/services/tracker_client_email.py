@@ -207,7 +207,7 @@ TRACKER_EMAIL_HTML_TEMPLATE = """<!doctype html>
 <title>Your live tracker for {{LABEL}}</title>
 </head>
 <body style="margin:0;padding:0;background-color:#060606;">
-<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:#060606;">Your campaign is live. Follow the results as they come in.</div>
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:#060606;">Your tracker is ready. Videos will show up as they post.</div>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#060606" style="background-color:#060606;">
 <tr><td align="center" style="padding:32px 16px;">
 <table role="presentation" width="560" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:560px;">
@@ -215,9 +215,9 @@ TRACKER_EMAIL_HTML_TEMPLATE = """<!doctype html>
 <tr><td bgcolor="#E100C3" style="height:4px;line-height:4px;font-size:0;background-color:#E100C3;background-image:linear-gradient(90deg,#E100C3 0%,#8500D7 100%);border-radius:12px 12px 0 0;">&nbsp;</td></tr>
 <tr><td bgcolor="#141414" style="background-color:#141414;border-radius:0 0 12px 12px;padding:36px 32px 32px 32px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
-<tr><td style="font-family:Poppins,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;font-weight:600;letter-spacing:2px;color:#E100C3;padding-bottom:12px;">YOUR CAMPAIGN IS LIVE</td></tr>
+<tr><td style="font-family:Poppins,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;font-weight:600;letter-spacing:2px;color:#E100C3;padding-bottom:12px;">YOUR TRACKER IS READY</td></tr>
 <tr><td style="font-family:Poppins,'Segoe UI',Helvetica,Arial,sans-serif;font-size:26px;line-height:34px;font-weight:700;color:#FAFCFF;padding-bottom:16px;">{{LABEL}}</td></tr>
-<tr><td style="font-family:Poppins,'Segoe UI',Helvetica,Arial,sans-serif;font-size:16px;line-height:26px;color:#B8B9BB;padding-bottom:28px;">Videos are going up now. Your tracker shows every post and its views in one place, and it updates on its own, so you can check back any time.</td></tr>
+<tr><td style="font-family:Poppins,'Segoe UI',Helvetica,Arial,sans-serif;font-size:16px;line-height:26px;color:#B8B9BB;padding-bottom:28px;">Every video will show up on your tracker as it posts, with its views. It updates on its own, so you can check back any time.</td></tr>
 <tr><td style="padding-bottom:28px;">
 <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
 <td align="center" bgcolor="#E100C3" style="background-color:#E100C3;background-image:linear-gradient(90deg,#E100C3 0%,#8500D7 100%);border-radius:999px;">
@@ -264,9 +264,9 @@ def build_message(campaign: Campaign, url: str, cfg: EmailConfig) -> dict:
     label = _campaign_label(campaign)
     subject = f"Your live tracker for {label}"
     text = (
-        f"Your campaign is live: {label}\n\n"
-        "Videos are going up now. Your tracker shows every post and its views in one place, "
-        "and it updates on its own, so you can check back any time.\n\n"
+        f"Your tracker is ready: {label}\n\n"
+        "Every video will show up on your tracker as it posts, with its views. "
+        "It updates on its own, so you can check back any time.\n\n"
         "Open your tracker:\n"
         f"{url}\n\n"
         f"{cfg.from_name}\n"
