@@ -21,7 +21,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 _SOUND_ID = re.compile(r"\d{10,}")
 _MUSIC_URL_ID = re.compile(r"tiktok\.com/music/[^?#]*?(\d{10,})(?=[/?#]|$)", re.IGNORECASE)
-_ROUND_SUFFIX = re.compile(r"_round_\d+$")
+_ROUND_SUFFIX = re.compile(r"_r(?:ound_)?\d+$")
 
 # A second sound is registered automatically only when enough of the
 # campaign's own booked creators use it: at least this many creators...
@@ -135,7 +135,7 @@ def find_unregistered_sounds(videos: Iterable[dict], matched: Iterable[dict], us
                              match_strategy: str = "fuzzy") -> Tuple[List[str], List[dict]]:
     """A second "original sound" many of this campaign's booked creators use.
 
-    ``owner_of`` maps every sound id registered on any other open campaign to
+    ``owner_of`` maps every sound id registered on any other song's campaign to
     that campaign; such a sound is never taken. Returns ``(register,
     candidates)``. A strict campaign never auto-registers: its qualifying
     sound becomes a candidate naming the one action.

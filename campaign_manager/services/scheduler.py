@@ -14,7 +14,7 @@ import re
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Iterable, Optional
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -141,12 +141,13 @@ def _post_tiktok_stale_slack(result: dict) -> bool:
 
 
 def _sound_owners(all_campaigns: list) -> dict:
-    """sound id -> slug of the open campaign registered on it."""
+    """sound id -> slug of the campaign registered on it.
+
+    A completed campaign still owns its sounds; an open one wins a shared id.
+    """
     from campaign_manager.services.sound_heal import campaign_sound_ids
     owners: dict = {}
-    for meta in all_campaigns:
-        if meta.get("completion_status") == "completed":
-            continue
+    for meta in sorted(all_campaigns, key=lambda m: m.get("completion_status") == "completed"):
         for sid in campaign_sound_ids(meta):
             owners.setdefault(sid, meta.get("slug", ""))
     return owners
@@ -164,6 +165,42 @@ def _load_sound_pins():
 def _pinned_elsewhere(slug: str, pins: dict) -> set:
     """Sound ids pinned to some campaign other than ``slug`` (or to none)."""
     return {sid for sid, slugs in pins.items() if slug not in slugs}
+
+
+def _foreign_owners(slug: str, sound_owners: dict, pins: dict) -> dict:
+    """Sounds ``slug`` may not take: another song's, or pinned elsewhere.
+
+    Rounds of the same song may share a sound (their date windows split the
+    posts), so another round is not "another campaign" here.
+    """
+    from campaign_manager.services.sound_heal import _round_family
+    family = _round_family(slug)
+    owners = {sid: owner for sid, owner in (sound_owners or {}).items() if _round_family(owner) != family}
+    for sid in _pinned_elsewhere(slug, pins or {}):
+        owners.setdefault(sid, "pinned")
+    return owners
+
+
+def _contested_sounds(open_campaigns: list, shared_videos: dict, round_ends: dict,
+                      sound_owners: dict, pins: dict) -> dict:
+    """Unowned sounds that pass the second-sound rule for two or more songs.
+
+    Creators work for many campaigns, so a trending sound passes everywhere at
+    once. That proves nothing about whose it is: sound id -> campaign slugs.
+    """
+    from campaign_manager.services.sound_heal import _round_family, campaign_sound_ids, find_unregistered_sounds
+    takers: dict = {}
+    for meta in open_campaigns:
+        slug = meta.get("slug", "")
+        names = [c["username"] for c in _db.get_creators(slug)
+                 if c.get("status") == "active" and c.get("username") and c.get("platform", "tiktok") == "tiktok"]
+        videos = [v for name in names for v in shared_videos.get(_shared_key("tiktok", name), [])]
+        found, _ = find_unregistered_sounds(
+            round_qualified_videos(videos, meta.get("start_date"), end_date=round_ends.get(slug)), [], names,
+            campaign_sound_ids(meta), _foreign_owners(slug, sound_owners, pins))
+        for sid in found:
+            takers.setdefault(sid, []).append(slug)
+    return {sid: slugs for sid, slugs in takers.items() if len({_round_family(s) for s in slugs}) > 1}
 
 
 def _repair_sounds(campaigns: list, all_campaigns: list, lease) -> tuple:
@@ -898,7 +935,7 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
         campaigns_total = len(campaigns)
 
         # FAILURES #1: repair sound fields that can match nothing before any
-        # matching runs, and know which open campaign owns each sound.
+        # matching runs, and know which campaign owns each sound.
         sound_repairs, sound_candidates = _repair_sounds(campaigns, all_campaigns, lease)
         sound_owners = _sound_owners(all_campaigns)
         sound_pins = _load_sound_pins()
@@ -1006,6 +1043,19 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
             s = o.get("status", "error")
             outcome_counts[s] = outcome_counts.get(s, 0) + 1
 
+        # Comparing campaigns needs every roster's posts. A scoped run reads only
+        # its own creators, so it leaves second sounds to the next full run.
+        # With no readable pins, discovery is skipped, so nothing is contested.
+        contested = {} if only_slugs or sound_pins is None else _contested_sounds(
+            [c for c in all_campaigns if c.get("completion_status") != "completed"],
+            shared_videos, round_ends, sound_owners, sound_pins)
+        sound_candidates.extend({
+            "slug": "", "reason": "sound_fits_several_campaigns", "sound_id": sid,
+            "action": (f"Sound {sid} is used by booked creators of {len(slugs)} campaigns ({', '.join(slugs)}), so it "
+                       "was added to none. Add it to the one it belongs to, or pin it to __none__ in the "
+                       "scraper's sound_ownership.json."),
+        } for sid, slugs in sorted(contested.items()))
+
         # Track per-campaign new-match links for the daily digest
         new_matches_by_campaign: dict = {}
 
@@ -1016,7 +1066,7 @@ def _run_campaign_refresh(only_slugs, on_progress, lease, request_log_id=None) -
                 result = _refresh_single_campaign(
                     slug, meta, shared_videos=shared_videos, lease=lease,
                     round_end=round_ends.get(slug), sound_owners=sound_owners,
-                    sound_pins=sound_pins,
+                    sound_pins=sound_pins, contested=None if only_slugs else contested,
                 )
                 sound_candidates.extend(result.get("sound_candidates", []))
                 total_fetched_videos += result.get("fetched_videos", 0)
@@ -1283,7 +1333,7 @@ def _self_heal_accounts(scrape_outcomes, shared_videos, ig_usernames, ig_outcome
 
 def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, lease=None,
                              round_end=None, sound_owners: dict = None,
-                             sound_pins: dict = None) -> dict:
+                             sound_pins: dict = None, contested: Optional[Iterable[str]] = ()) -> dict:
     """Refresh a single campaign using yt-dlp + HTML sound extraction (free).
 
     Pipeline:
@@ -1407,30 +1457,27 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
     # IG audio IDs aren't resolvable as TikTok sounds downstream.
     tiktok_videos = [v for v in all_videos if v.get("platform", "tiktok") == "tiktok"]
     # Sounds the scraper pinned to another campaign (or to none / on hold), or
-    # already owned by another open campaign, are never auto-added here. If the
+    # already owned by another song's campaign, are never auto-added here. If the
     # pins cannot be read, skip discovery this run rather than guess; the next
     # run tries again.
     if sound_pins is None:
         sound_pins = _load_sound_pins()
     discover_from = tiktok_videos if sound_pins is not None else []
-    blocked = _pinned_elsewhere(slug, sound_pins or {}) | {
-        sid for sid, owner in (sound_owners or {}).items() if owner != slug
-    }
+    owners = _foreign_owners(slug, sound_owners, sound_pins)
     extra_matched, discovered_sound_ids = discover_original_sounds(
         discover_from, matched, sound_ids, usernames, artist,
         tt_artist_label=tt_artist_label,
         match_strategy=match_strategy,
-        blocked_ids=blocked,
+        blocked_ids=set(owners),
     )
     matched.extend(extra_matched)
 
     # FAILURES #1 backstop: a second "original sound" that many of this
     # campaign's own booked creators use is the campaign's sound too.
     from campaign_manager.services.sound_heal import find_unregistered_sounds, register_matches
-    owners = {sid: owner for sid, owner in (sound_owners or {}).items() if owner != slug}
-    owners.update({sid: "pinned" for sid in blocked if sid not in owners})
     cluster_ids, sound_candidates = find_unregistered_sounds(
-        discover_from, matched, usernames, sound_ids, owners,
+        discover_from if contested is not None else [], matched, usernames, sound_ids,
+        {**dict.fromkeys(contested or (), "contested"), **owners},
         slug=slug, match_strategy=match_strategy,
     )
     if sound_pins is None:
@@ -1449,6 +1496,9 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
         if lease is not None:
             lease.assert_held()
         _save_discovered_sounds(slug, meta, discovered_sound_ids)
+        if sound_owners is not None:  # later campaigns in this run see it as taken
+            for sid in discovered_sound_ids:
+                sound_owners.setdefault(sid, slug)
 
     # Cobrand cross-check — for every tracker that covers any of this
     # campaign's sound IDs, fetch its submitted-videos list and pre-mark
