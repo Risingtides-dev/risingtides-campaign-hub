@@ -7,6 +7,9 @@ fix in services/scheduler.py + services/matching.py, discovery could add one, an
     python scripts/repair_foreign_sounds.py [--shared ID=SLUG ...] [--skip SLUG ...]           # dry run, writes nothing
     python scripts/repair_foreign_sounds.py [--shared ID=SLUG ...] [--skip SLUG ...] --apply   # one transaction + re-count
 
+The scraper's pinned sounds (`sound_pins`) count too: one pinned to `__none__` belongs to no campaign. One on `__hold__`
+is undecided and is left alone.
+
 --shared ID=SLUG: a sound that is no campaign's main sound but was added to many.
 --skip SLUG: a campaign that holds other songs' sounds on purpose.
 
@@ -24,6 +27,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 BY = "repair_foreign_sounds"
+NOBODY = "__none__"      # sound_pins: proven to belong to no campaign. "__hold__" is undecided, so it is left alone.
 
 
 def _family(slug):
@@ -40,14 +44,24 @@ def _ids(raw):
     return [str(x).strip() for x in (raw or []) if str(x).strip()]
 
 
-def owners(campaigns, shared=None):
+def pinned(rows):
+    """Pure. sound_pins rows (sound id, slug) -> {sound id: its one owner, or NOBODY}. A sound on hold or with several
+    allowed campaigns has no single owner, so it is left out."""
+    by = {}
+    for sid, slug in rows:
+        by.setdefault(sid, set()).add(slug)
+    return {sid: next(iter(slugs)) for sid, slugs in by.items() if len(slugs) == 1 and slugs != {"__hold__"}}
+
+
+def owners(campaigns, shared=None, pins=None):
     """Pure: {sound id: the campaign it belongs to}: every main sound (open campaigns win a shared id, then by slug),
-    plus --shared."""
+    then the pins, plus --shared."""
     main = {}
     for c in sorted(campaigns, key=lambda c: (c.get("completion_status") == "completed", c["slug"])):
         sid = str(c.get("sound_id") or "").strip()
         if sid:
             main.setdefault(sid, c["slug"])
+    main = {**(pins or {}), **main}
     main.update(shared or {})
     return main
 
@@ -57,11 +71,11 @@ def _foreign(c, main, sids):
     return {s: main[s] for s in sids if s in main and _family(main[s]) != _family(c["slug"])}
 
 
-def plan(campaigns, shared=None, skip=()):
+def plan(campaigns, shared=None, skip=(), pins=None):
     """Pure. campaigns: [{"slug", "sound_id", "additional_sounds", "completion_status"}]; shared: {sound id: the one
     slug it belongs to}, for a sound that is nobody's main sound but sits on many campaigns; skip: slugs left alone
     -> {slug: {"keep": [ids], "foreign": {id: owner slug}}} for every open campaign holding another's sound."""
-    main = owners(campaigns, shared)
+    main = owners(campaigns, shared, pins)
     out = {}
     for c in campaigns:
         if c.get("completion_status") == "completed" or c["slug"] in skip:
@@ -73,11 +87,11 @@ def plan(campaigns, shared=None, skip=()):
     return out
 
 
-def strays(campaigns, counts, shared=None, skip=()):
+def strays(campaigns, counts, shared=None, skip=(), pins=None):
     """Pure. counts: [(slug, sound id, live matched posts)] -> {slug: {sound id: (owner, n)}}: an open campaign's posts
     on a sound that belongs to another campaign, whether or not that sound is still listed on it (12-19: the scraper's
     morning guard takes the sound off but leaves its posts counted)."""
-    main = owners(campaigns, shared)
+    main = owners(campaigns, shared, pins)
     by = {c["slug"]: c for c in campaigns}
     out = {}
     for slug, sid, n in counts:
@@ -106,10 +120,12 @@ def main_(apply, shared, skip):
     if unknown:
         sys.exit(f"--shared names no campaign: {unknown}")
     camps = [{"slug": r[1], "sound_id": r[2], "additional_sounds": r[3], "completion_status": r[4]} for r in rows]
-    fixes = plan(camps, shared, skip)
+    cur.execute("SELECT sound_id, slug FROM sound_pins")
+    pins = pinned(cur.fetchall())
+    fixes = plan(camps, shared, skip, pins)
     cur.execute(f"""SELECT ca.slug, {SOUND}, count(*) FROM matched_videos mv JOIN campaigns ca ON ca.id = mv.campaign_id
-                     WHERE mv.dismissed_at IS NULL AND {SOUND} = ANY(%s) GROUP BY 1, 2""", (list(owners(camps, shared)),))
-    posts = strays(camps, cur.fetchall(), shared, skip)
+                     WHERE mv.dismissed_at IS NULL AND {SOUND} = ANY(%s) GROUP BY 1, 2""", (list(owners(camps, shared, pins)),))
+    posts = strays(camps, cur.fetchall(), shared, skip, pins)
     for slug in sorted(set(fixes) | set(posts)):
         parts = []
         if slug in fixes:
@@ -132,7 +148,7 @@ def main_(apply, shared, skip):
                          + "). Reversible: clear dismissed_at.", ids[slug], list(p)))
     from campaign_manager.services.scheduler import run_campaign_refresh
     again = sorted(set(fixes) | set(posts) | {o for p in posts.values() for o, _ in p.values()}
-                   | {o for f in fixes.values() for o in f["foreign"].values()})
+                   | {o for f in fixes.values() for o in f["foreign"].values()} - {NOBODY})
     print("written. re-counting:", ", ".join(again))
     try:
         run_campaign_refresh(only_slugs=again)

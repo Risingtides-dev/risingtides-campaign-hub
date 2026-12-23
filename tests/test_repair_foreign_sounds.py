@@ -84,3 +84,15 @@ def test_dry_run_asks_the_database_for_a_read_only_session(monkeypatch):
     monkeypatch.setattr(psycopg2, "connect", lambda _url: Conn())
     r.main_(False, {}, set())
     assert seen == [True]
+
+
+def test_a_sound_pinned_to_nobody_comes_off_but_one_on_hold_stays():
+    pins = r.pinned([("71", "__none__"), ("72", "__hold__"), ("73", "song_a"), ("74", "song_a"), ("74", "song_b"), ("75", "__none__")])
+    assert pins == {"71": "__none__", "73": "song_a", "75": "__none__"}
+    camps = [{"slug": "song_a", "sound_id": "75", "additional_sounds": ["73"], "completion_status": "booked"},
+             {"slug": "song_a_r2", "sound_id": "9", "additional_sounds": ["75"], "completion_status": "booked"},
+             {"slug": "song_c", "sound_id": "8", "additional_sounds": ["71", "72", "73", "74"], "completion_status": "booked"}]
+    # A campaign's own main sound, and its other rounds, beat a "nobody" pin.
+    assert r.plan(camps, pins=pins) == {"song_c": {"keep": ["72", "74"], "foreign": {"71": "__none__", "73": "song_a"}}}
+    counts = [("song_a", "75", 3), ("song_a_r2", "75", 3), ("song_c", "71", 5), ("song_c", "72", 5)]
+    assert r.strays(camps, counts, pins=pins) == {"song_c": {"71": ("__none__", 5)}}
