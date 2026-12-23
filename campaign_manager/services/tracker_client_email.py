@@ -35,7 +35,8 @@ Self-healing (each tick, before sending, for campaigns not yet emailed):
     same release. Tried again every tick until found.
   * No tracker after ``TRACKER_GRACE_MINUTES`` (the intake job normally makes
     it within seconds) and a Cobrand share link is set: make it, once
-    (``tracker_autocreate_at`` claim).
+    (``tracker_autocreate_at`` claim, taken over after
+    ``TRACKER_CLAIM_STALE_MINUTES`` if the process that held it died).
   * What is still missing is written to ``tracker_email_error`` as
     "waiting for: ...", which the Studio watchdog turns into one alert.
   * A send that definitely failed waits 10, 20, 40... minutes before the next
@@ -87,6 +88,9 @@ CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4"
 _EMAIL_RE = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
 HEARTBEAT_JOB_TYPE = "tracker_email"
 TRACKER_GRACE_MINUTES = 30
+# A claim is held for one request. An older one belongs to a process that died (a deploy) before it
+# could release it. Trying again is safe: TidesTracker answers 409 with the tracker it already made.
+TRACKER_CLAIM_STALE_MINUTES = 30
 BACKOFF_BASE_MINUTES = 10
 WAITING_PREFIX = "waiting for: "
 HEAL_WINDOW_DAYS = 30  # a campaign nobody completes in a month stops being looked up
@@ -488,7 +492,8 @@ def _claim_tracker_create(session, campaign_id: int, at: datetime) -> bool:
     updated = (
         session.query(Campaign)
         .filter(Campaign.id == campaign_id)
-        .filter(Campaign.tracker_autocreate_at.is_(None))
+        .filter(Campaign.tracker_autocreate_at.is_(None)
+                | (Campaign.tracker_autocreate_at < at - timedelta(minutes=TRACKER_CLAIM_STALE_MINUTES)))
         .filter(Campaign.tracker_campaign_id.is_(None) | (Campaign.tracker_campaign_id == ""))
         .update({Campaign.tracker_autocreate_at: at}, synchronize_session=False)
     )
