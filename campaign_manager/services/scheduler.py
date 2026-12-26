@@ -674,17 +674,25 @@ def init_scheduler(
 def run_notion_crm_sync() -> None:
     """One scheduled CRM intake tick; the same callable as the manual route.
 
-    Skips without Notion credentials or active database storage. Never raises,
+    Skips without active database storage; no credentials is a failure. Never raises,
     and logs counts only (no credentials, captions or page content).
     """
-    if not os.environ.get("NOTION_API_KEY", "").strip() or not _db.is_active():
-        log.info("CRON: notion_crm_sync skipped (no Notion credentials or database)")
+    if not _db.is_active():
+        log.info("CRON: notion_crm_sync skipped (no database)")
+        return
+    if not os.environ.get("NOTION_API_KEY", "").strip():
+        log.error("CRON: notion_crm_sync failed (no Notion credentials, CRM not read)")
         return
     try:
         from campaign_manager.blueprints.webhooks import sync_crm_campaigns
         result = sync_crm_campaigns(scheduled=True)
     except Exception as exc:
         log.error("CRON: notion_crm_sync failed (%s)", type(exc).__name__)
+        return
+    if not result["ok"]:
+        log.error("CRON: notion_crm_sync failed (%s) — created=%d refreshed=%d errors=%d",
+                  "CRM not read" if result["crm_unreadable"] else "rows failed",
+                  len(result["created"]), len(result["refreshed"]), len(result["errors"]))
         return
     log.info(
         "CRON: notion_crm_sync done — created=%d refreshed=%d skipped=%d errors=%d",

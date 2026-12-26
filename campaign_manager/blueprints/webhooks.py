@@ -335,6 +335,7 @@ def sync_crm_campaigns(scheduled: bool = False) -> dict:
     # carry tags). Existing campaigns are REFRESHED (content_types only —
     # operator-edited Hub fields are never touched), new ones are created.
     new_entries = query_new_clients(set())
+    unreadable = getattr(new_entries, "failed", False)
 
     created = []
     skipped = []
@@ -425,6 +426,7 @@ def sync_crm_campaigns(scheduled: bool = False) -> dict:
             if scheduled:
                 _crm_followup_cursor = link["slug"]
         if fields is None:
+            errors.append({"slug": link["slug"], "reason": "CRM page could not be read"})
             continue
         changes = {}
         fresh = fields["content_types"]
@@ -438,7 +440,8 @@ def sync_crm_campaigns(scheduled: bool = False) -> dict:
             refreshed.append({"slug": link["slug"], **changes})
 
     return {
-        "ok": not errors,
+        "ok": not errors and not unreadable,
+        "crm_unreadable": unreadable,
         "created": created,
         "skipped": skipped,
         "errors": errors,

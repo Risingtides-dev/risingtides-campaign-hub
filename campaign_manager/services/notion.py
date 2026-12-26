@@ -348,6 +348,15 @@ def fetch_page_content_types(notion_page_id: str) -> Optional[List[str]]:
 _CRM_QUERY_PAGE_LIMIT = 200
 
 
+class ClientRows(list):
+    """The Client entries of one query. ``failed``: the CRM was not read, so an
+    empty list does not mean "no new clients"."""
+
+    def __init__(self, failed: bool = False):
+        super().__init__()
+        self.failed = failed
+
+
 def _query_all_client_pages(url: str) -> Optional[List[Dict]]:
     """Every Pipeline Status = Client page, newest-edited first; None on failure."""
     pages: List[Dict] = []
@@ -403,20 +412,20 @@ def query_new_clients(synced_page_ids: Set[str]) -> List[Dict]:
     """
     api_key = _get_api_key()
     if not api_key:
-        return []
+        return ClientRows(failed=True)
 
     database_id = _get_database_id()
     ds_id = resolve_data_source_id(database_id, env_override="NOTION_CRM_DATA_SOURCE_ID")
     if not ds_id:
         logger.warning("CRM sync skipped: could not resolve a data source for %s", database_id)
-        return []
+        return ClientRows(failed=True)
     url = f"{NOTION_API_BASE}/data_sources/{ds_id}/query"
 
     pages = _query_all_client_pages(url)
     if pages is None:
-        return []
+        return ClientRows(failed=True)
 
-    results = []
+    results = ClientRows()
     for page in pages:
         page_id = page["id"]
         if page_id in synced_page_ids:
