@@ -705,6 +705,62 @@ class SoundPin(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
+class CampaignRemovedPost(Base):
+    """A post taken out of one campaign's Cobrand tracker. It stays out.
+
+    Identity is (platform, post_id), never the URL: ``tiktok`` + the numeric
+    video id, or ``instagram`` + the shortcode. A removal covers this campaign
+    only. Rows are never deleted; an active removal has ``restored_at`` NULL.
+    The Cobrand upload job (skill repo) writes removals; the Hub reads them
+    and restores. Times are UTC. Readers: ``services/removed_posts.py``.
+    """
+    __tablename__ = "campaign_removed_posts"
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "platform", "post_id", name="uq_campaign_removed_post"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    campaign_id = Column(Integer, ForeignKey("campaigns.id", ondelete="CASCADE"), nullable=False)
+    platform = Column(String(20), nullable=False)
+    post_id = Column(String(64), nullable=False)
+    url = Column(Text, default="", server_default="")
+    removed_at = Column(DateTime, nullable=False)
+    removed_by = Column(String(100), default="", server_default="")
+    reason = Column(Text, default="", server_default="")
+    restored_at = Column(DateTime, nullable=True)
+    restored_by = Column(String(100), default="", server_default="")
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "platform": self.platform,
+            "post_id": self.post_id,
+            "url": self.url or "",
+            "removed_at": self.removed_at.isoformat() + "Z",
+            "removed_by": self.removed_by or "",
+            "reason": self.reason or "",
+        }
+
+
+class CobrandLivePost(Base):
+    """A post the Cobrand upload job has seen live on a campaign's tracker.
+
+    Declared here so boot creates the table; only the upload job (skill repo)
+    writes it. Live before and missing now is how that job learns a removal.
+    """
+    __tablename__ = "cobrand_live_posts"
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "platform", "post_id", name="uq_cobrand_live_post"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    campaign_id = Column(Integer, ForeignKey("campaigns.id", ondelete="CASCADE"), nullable=False)
+    platform = Column(String(20), nullable=False)
+    post_id = Column(String(64), nullable=False)
+    first_seen_at = Column(DateTime, nullable=False)
+    last_seen_at = Column(DateTime, nullable=False)
+
+
 class TrackerName(Base):
     """Local display-name override for a TidesTracker.
 

@@ -18,6 +18,7 @@ Endpoints:
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from flask import Blueprint, jsonify, request
 
@@ -25,7 +26,10 @@ from campaign_manager import db as _db
 from sqlalchemy import or_
 
 from campaign_manager.models import MatchedVideo, Campaign
+from campaign_manager.services.removed_posts import post_key, removed_keys
 from campaign_manager.utils.helpers import build_round_end_by_slug, video_in_round
+
+log = logging.getLogger(__name__)
 
 scrape_tasks_bp = Blueprint("scrape_tasks", __name__)
 
@@ -168,10 +172,15 @@ def queue():
             MatchedVideo.views.desc(),
         )
         rows = q.all()
+        removed = removed_keys(s, {camp.id for _mv, camp in rows})
 
     by_campaign: dict = {}
     total = 0
     for mv, camp in rows:
+        # A post removed from this campaign stays out of its queue until it is
+        # restored. A row with no readable post id cannot match and stays.
+        if post_key(mv.url) in removed[camp.id]:
+            continue
         # CAMP-42: when a round-2 campaign reuses creators from round 1,
         # those creators' pre-start-date posts persist as matched_videos
         # rows. Cobrand only dedupes within a single round, so leaking
@@ -395,6 +404,7 @@ def mark_campaign_tracked():
         camp = s.query(Campaign).filter_by(slug=slug).first()
         if not camp:
             return jsonify({"error": "Campaign not found"}), 404
+        camp_id = camp.id
 
         rows = (
             s.query(MatchedVideo)
@@ -404,8 +414,15 @@ def mark_campaign_tracked():
             .all()
         )
         campaign_start = camp.start_date or ""
+        removed = removed_keys(s, [camp.id])[camp.id]
         count = 0
+        skipped_removed = 0
         for row in rows:
+            # The queue hides removed posts, so they were not part of what
+            # the user just sent to Cobrand.
+            if post_key(row.url) in removed:
+                skipped_removed += 1
+                continue
             # CAMP-42: skip pre-start-date rows so a bulk-tracked sweep
             # doesn't claim we uploaded round-1 posts under round 2 — the
             # queue itself hides those rows, so they're not part of what
@@ -423,6 +440,9 @@ def mark_campaign_tracked():
             count += 1
         s.commit()
 
+    if skipped_removed:
+        log.info("removed-posts: mark-campaign-tracked left %d removed post(s) unmarked for campaign %s",
+                 skipped_removed, camp_id)
     return jsonify({"ok": True, "slug": slug, "marked_tracked": count})
 
 

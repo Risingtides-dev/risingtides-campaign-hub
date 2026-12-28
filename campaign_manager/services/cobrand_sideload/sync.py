@@ -18,6 +18,7 @@ from typing import Callable, Dict, List, Optional
 
 from campaign_manager import db as _db
 from campaign_manager.models import Campaign, MatchedVideo
+from campaign_manager.services.removed_posts import filter_for_upload
 from campaign_manager.utils.helpers import build_round_end_by_slug, video_in_round
 
 from .client import CobrandSideloadClient
@@ -52,6 +53,7 @@ class SyncReport:
     dry_run: bool = False
     uploaded: int = 0
     skipped_already: int = 0
+    skipped_removed: int = 0  # removed from this campaign, or no readable post id
     succeeded: int = 0
     failed: int = 0
     invalid: int = 0
@@ -174,6 +176,13 @@ def sync_campaign(
 
     if not pending_urls:
         report.message = "no urls passed validation"
+        return report
+
+    # Last step before the push: a post removed from this campaign stays out.
+    pending_urls, skipped = filter_for_upload(camp_id, pending_urls, "cobrand_sideload")
+    report.skipped_removed = len(skipped)
+    if not pending_urls:
+        report.message = "every remaining url was removed from this campaign or has no readable post id"
         return report
 
     if dry_run:

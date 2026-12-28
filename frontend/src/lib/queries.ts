@@ -12,6 +12,7 @@ export const keys = {
   campaignsFinished: ["campaigns", "finished"] as const,
   campaign: (slug: string) => ["campaign", slug] as const,
   campaignLinks: (slug: string) => ["campaign", slug, "links"] as const,
+  removedPosts: (slug: string) => ["campaign", slug, "removed-posts"] as const,
   cobrandStats: (slug: string) => ["campaign", slug, "cobrand"] as const,
   search: (q: string) => ["search", q] as const,
   creators: ["creators"] as const,
@@ -73,6 +74,27 @@ export function useCampaignLinks(slug: string) {
     queryKey: keys.campaignLinks(slug),
     queryFn: () => api.getCampaignLinks(slug),
     enabled: !!slug,
+  })
+}
+
+export function useRemovedPosts(slug: string) {
+  return useQuery({
+    queryKey: keys.removedPosts(slug),
+    queryFn: () => api.getRemovedPosts(slug),
+    enabled: !!slug,
+  })
+}
+
+export function useRestoreRemovedPost(slug: string) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: number) => api.restoreRemovedPost(slug, id),
+    onSuccess: () => {
+      // The campaign prefix covers the removed list, the link lists and the
+      // campaign itself; the restored post is also back in the Scrape Tasks queue.
+      qc.invalidateQueries({ queryKey: keys.campaign(slug) })
+      qc.invalidateQueries({ queryKey: ["scrape-tasks", "queue"] })
+    },
   })
 }
 

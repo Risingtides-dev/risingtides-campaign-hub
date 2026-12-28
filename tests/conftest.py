@@ -63,14 +63,17 @@ def _build_test_app():
 
     The full `create_app` factory imports the entire blueprint surface,
     which transitively requires apscheduler/yt-dlp/slack-bolt/anthropic
-    and friends. Smoke tests only need the scrape_tasks endpoints, so
-    we register that blueprint directly and skip the rest.
+    and friends. Smoke tests only need the scrape_tasks endpoints (and the
+    campaign endpoints for removed posts), so we register those blueprints
+    directly and skip the rest.
     """
+    from campaign_manager.blueprints.campaigns import campaigns_bp
     from campaign_manager.blueprints.scrape_tasks import scrape_tasks_bp
 
     app = Flask(__name__)
     app.config["TESTING"] = True
     app.register_blueprint(scrape_tasks_bp)
+    app.register_blueprint(campaigns_bp)
     return app
 
 
