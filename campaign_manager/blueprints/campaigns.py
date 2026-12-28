@@ -18,9 +18,10 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from urllib.parse import urlsplit
 
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request
 
 from campaign_manager import db as _db
+from campaign_manager.services import removed_posts
 
 logger = logging.getLogger(__name__)
 from campaign_manager.utils.hub_auth import hub_write_guard, require_hub_write_key
@@ -1236,6 +1237,11 @@ def campaign_detail(slug: str):
         # carry tracker links.
         stats = calc_stats(meta, creators)
 
+    # "Copy All Links" on the Cobrand upload card reads this list, so a post
+    # removed from this campaign is left out of it.
+    removed = removed_posts.removed_for_slug(slug)
+    matched_videos = [v for v in matched_videos if removed_posts.post_key(v.get("url")) not in removed]
+
     return jsonify({
         "slug": slug,
         "title": campaign_title(meta),
@@ -1659,6 +1665,9 @@ def campaign_links(slug: str):
         scrape_log = load_json(campaign_dir / "scrape_log.json")
 
     matched = round_qualified_videos(matched, meta.get("start_date"), end_date=round_end)
+    # The Links page has "Copy All Links": removed posts are left out.
+    removed = removed_posts.removed_for_slug(slug)
+    matched = [v for v in matched if removed_posts.post_key(v.get("url")) not in removed]
 
     return jsonify({
         "slug": slug,
@@ -1666,6 +1675,46 @@ def campaign_links(slug: str):
         "videos": matched,
         "scrape_log": scrape_log,
     })
+
+
+# -------------------------------------------------------------------
+# Removed posts: a post taken out of a campaign stays out until restored
+# -------------------------------------------------------------------
+@campaigns_bp.get("/api/campaign/<slug>/removed-posts")
+def list_removed_posts(slug: str):
+    """Posts removed from this campaign and not restored, newest first."""
+    if not _db.is_active():
+        return jsonify({"error": "Database not available."}), 503
+    campaign_id = _db.get_campaign_id(slug)
+    if campaign_id is None:
+        return jsonify({"error": "Campaign not found."}), 404
+    return jsonify({"removed": removed_posts.list_removed(campaign_id)})
+
+
+@campaigns_bp.post("/api/campaign/<slug>/removed-posts/<int:removed_id>/restore")
+def restore_removed_post(slug: str, removed_id: int):
+    """Let one removed post back into this campaign. Body (optional): {"restored_by": "<name>"}."""
+    if not _db.is_active():
+        return jsonify({"error": "Database not available."}), 503
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Body must be a JSON object."}), 400
+    restored_by = data.get("restored_by", "")
+    if not isinstance(restored_by, str) or len(restored_by.strip()) > 100:
+        return jsonify({"error": "`restored_by` must be text of at most 100 characters."}), 400
+    # No name sent: record the signed-in staff member.
+    restored_by = restored_by.strip() or (getattr(g, "hub_staff_email", None) or "")[:100]
+
+    campaign_id = _db.get_campaign_id(slug)
+    if campaign_id is None:
+        return jsonify({"error": "Campaign not found."}), 404
+    # An id past the column's range can belong to no row.
+    row = removed_posts.restore(campaign_id, removed_id, restored_by) if removed_id <= 2147483647 else None
+    if row is None:
+        return jsonify({"error": "Removed post not found for this campaign."}), 404
+    return jsonify({"ok": True, "slug": slug, "restored": row})
 
 
 # -------------------------------------------------------------------

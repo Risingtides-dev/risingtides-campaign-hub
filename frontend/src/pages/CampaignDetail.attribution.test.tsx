@@ -27,6 +27,7 @@ vi.mock('@/components/campaigns/CobrandSection', () => ({ CobrandStatsCard: () =
 vi.mock('@/components/campaigns/ShareTokenSection', () => ({ ShareTokenSection: () => null }))
 vi.mock('@/components/campaigns/AddCreatorForm', () => ({ AddCreatorForm: () => null }))
 vi.mock('@/components/campaigns/CreatorsTable', () => ({ CreatorsTable: () => null }))
+vi.mock('@/components/campaigns/RemovedPostsSection', () => ({ RemovedPostsSection: () => null }))
 
 describe('<CampaignDetail /> attribution wiring', () => {
   it('renders the song card with campaign context and forwards edited end_date through the shared edit mutation', async () => {

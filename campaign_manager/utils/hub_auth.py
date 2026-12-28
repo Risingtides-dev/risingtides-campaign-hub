@@ -106,6 +106,7 @@ STAFF_WRITE_OPERATIONS = {
         campaigns.create_campaign campaigns.set_dashboard_sent campaigns.set_creator_brief
         campaigns.edit_campaign campaigns.refresh_stats campaigns.add_creator campaigns.edit_creator
         campaigns.toggle_paid campaigns.remove_creator campaigns.create_tracker
+        campaigns.restore_removed_post
         chartmetric.set_pop_score_track chartmetric.set_pop_score_override
         internal.add_creators internal.trigger_scrape internal.scrape_start internal.create_group
         internal.add_members inbox.inbox_add inbox.inbox_approve inbox.inbox_dismiss webhooks.notion_sync

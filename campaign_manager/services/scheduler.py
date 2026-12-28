@@ -21,6 +21,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 
 from campaign_manager import db as _db
+from campaign_manager.services import removed_posts
 from campaign_manager.services.apify_instagram import clean_username
 from campaign_manager.utils.helpers import build_round_end_by_slug, round_end_for_video, round_qualified_videos, video_post_date
 
@@ -1511,10 +1512,18 @@ def _refresh_single_campaign(slug: str, meta: dict, shared_videos: dict = None, 
 
     # Step 5: Merge — updates view/like counts for existing matches + adds new ones
     existing_urls = {v.get("url") for v in existing_videos if v.get("url")}
+    removed = removed_posts.removed_for_slug(slug)
     new_match_links = []
     for v in matched:
         url = v.get("url", "")
         if not url or url in existing_urls:
+            continue
+        # A post removed from this campaign is still stored (so re-scrapes do
+        # not churn) but is never announced as new work.
+        key = removed_posts.post_key(url)
+        if key in removed:
+            log.info("removed-posts: new-links digest left out %s:%s for campaign %s (removed)",
+                     key[0], key[1], slug)
             continue
         # Skip videos already auto-tracked from Cobrand — they shouldn't
         # surface in the daily new-links digest. Your coworker doesn't need

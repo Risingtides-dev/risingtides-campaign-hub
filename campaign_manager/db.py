@@ -94,7 +94,7 @@ def _sync_columns():
 # Tables the campaign refresh reads or writes. tests/test_contracts.py derives
 # this set from the scrape modules' db calls and fails CI when it falls behind.
 SCRAPE_TABLES = frozenset({
-    "account_identities", "campaigns", "creators", "cron_log",
+    "account_identities", "campaign_removed_posts", "campaigns", "creators", "cron_log",
     "internal_creator_group_members", "internal_creators", "internal_scrape_results",
     "internal_video_cache", "internal_video_group_attribution", "matched_videos",
     "scrape_logs", "sound_pins", "tides_tracker_sync_log", "tracker_archives",

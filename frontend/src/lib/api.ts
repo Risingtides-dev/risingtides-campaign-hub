@@ -4,6 +4,7 @@ import type {
   PopScore,
   CampaignDetail,
   MatchedVideo,
+  RemovedPost,
   CobrandStats,
   CampaignReport,
   CreatorSummary,
@@ -165,6 +166,12 @@ export const api = {
       videos: MatchedVideo[]
       scrape_log: Record<string, unknown>
     }>(`/api/campaign/${slug}/links`),
+
+  getRemovedPosts: (slug: string) =>
+    request<{ removed: RemovedPost[] }>(`/api/campaign/${slug}/removed-posts`),
+
+  restoreRemovedPost: (slug: string, id: number) =>
+    request<ApiOk>(`/api/campaign/${slug}/removed-posts/${id}/restore`, { method: "POST" }),
 
   searchCampaigns: (q: string) =>
     request<SearchResult>(`/api/search?q=${encodeURIComponent(q)}`),

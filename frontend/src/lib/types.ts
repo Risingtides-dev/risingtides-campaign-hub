@@ -107,6 +107,17 @@ export interface CampaignDetail {
   dashboard_sent_at?: string
 }
 
+// A post taken out of this campaign's tracker. It stays out until restored.
+export interface RemovedPost {
+  id: number
+  platform: string
+  post_id: string
+  url: string
+  removed_at: string
+  removed_by: string
+  reason: string
+}
+
 export interface MatchedVideo {
   id?: number
   url: string

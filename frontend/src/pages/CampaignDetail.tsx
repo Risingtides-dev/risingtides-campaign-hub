@@ -22,6 +22,7 @@ import { AddCreatorForm } from "@/components/campaigns/AddCreatorForm"
 import { CreatorsTable } from "@/components/campaigns/CreatorsTable"
 import { PopScoreCard } from "@/components/campaigns/PopScoreCard"
 import { CreatorBriefCard } from "@/components/campaigns/CreatorBriefCard"
+import { RemovedPostsSection } from "@/components/campaigns/RemovedPostsSection"
 import { ChevronRight, Loader2 } from "lucide-react"
 import { campaignEditWiring } from "./campaignEditWiring"
 
@@ -186,6 +187,9 @@ export default function CampaignDetail() {
         isEditing={editCreator.isPending}
         isRemoving={removeCreator.isPending}
       />
+
+      {/* Posts taken out of this campaign's tracker; Restore is the only way back */}
+      <RemovedPostsSection slug={slug!} />
 
       {/* Cobrand Upload Section (toggle via Cobrand button in header) */}
       {campaign.cobrand_link && (
