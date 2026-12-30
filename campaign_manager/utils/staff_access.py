@@ -259,6 +259,9 @@ def install(app):
             return None
         if request.method == "OPTIONS" and getattr(request.url_rule, "provide_automatic_options", False):
             return None
+        if endpoint in {"ugc.lookup", "ugc.accept", "ugc.history"}:
+            # Server-to-server calls authenticate with the dedicated Portal key.
+            return None
         if endpoint in CREATOR_ENDPOINTS:
             return None
         if endpoint.startswith(("payouts.admin_", "payout_batches.")):

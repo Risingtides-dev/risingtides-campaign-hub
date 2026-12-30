@@ -87,7 +87,21 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   return res.json()
 }
 
+export type OfferState = {
+  state: "none" | "pending" | "revoked" | "expired" | "accepted" | "changed"
+  url?: string
+  offer?: { revision: string; amount_cents: number; posts_owed: number; assets: string[] }
+}
+
 export const api = {
+  ugcOffer: (slug: string, creator: CreatorRef & { posts_owed: number; total_rate: number }, action: "status" | "issue" | "revoke",
+             assets?: string[], revision?: string) =>
+    request<OfferState>(`/api/campaign/${encodeURIComponent(slug)}/ugc-offer`, {
+      method: "POST",
+      body: JSON.stringify({ username: creator.username, platform: creator.platform || "tiktok",
+        action, assets, revision, expected_posts: creator.posts_owed, expected_cents: Math.round(creator.total_rate * 100) }),
+    }),
+
   // Campaigns
   // Fetches ALL campaigns (active + finished) — kept for pages that want the
   // full set in one call (tracker mapping, dropdowns). Note: /api/campaigns
