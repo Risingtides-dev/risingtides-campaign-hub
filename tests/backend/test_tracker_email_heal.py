@@ -208,6 +208,25 @@ def test_unexpected_tracker_error_releases_the_claim_too(db):
     assert len(send.calls) == 1 and "uuid-3" in send.calls[0]["text"]
 
 
+def test_tracker_claim_left_by_a_dead_process_is_taken_over(db):
+    _add(db, email="c@label.com", tracker_id=None)
+    clock = Clock(NEW + timedelta(hours=1))
+    with db.get_session() as s:  # the hub restarted between the claim and the answer
+        s.query(Campaign).update({Campaign.tracker_autocreate_at: clock()})
+        s.commit()
+    made = []
+    heal = _heal(make_tracker=lambda c: made.append(c.slug) or ("uuid-4", ""))
+    send = Sender()
+    clock.advance(minutes=20)  # may still be working: leave it
+    tce.run_tracker_email_pass(cfg=_cfg(), send=send, heal=heal, now=clock)
+    assert made == [] and "did not finish" in _get(db).tracker_email_error
+    clock.advance(minutes=11)
+    tce.run_tracker_email_pass(cfg=_cfg(), send=send, heal=heal, now=clock)
+    tce.run_tracker_email_pass(cfg=_cfg(), send=send, heal=heal, now=clock)
+    assert made == ["c1"]
+    assert len(send.calls) == 1 and "uuid-4" in send.calls[0]["text"]
+
+
 def test_unreadable_crm_is_read_once_per_tick(db):
     _add(db, "a1", page=None)
     _add(db, "a2", page=None, artist="Other")
