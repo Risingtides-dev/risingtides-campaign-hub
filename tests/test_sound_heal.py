@@ -193,3 +193,110 @@ def test_cron_never_adds_another_open_campaigns_sound(monkeypatch):
     assert SECOND not in result["discovered_sound_ids"]
     assert SECOND not in writes.get("fields", {}).get("additional_sounds", [])
     assert result["total_matches"] == 0
+
+
+def _camp(slug, sound, status="booked", **kw):
+    return {"slug": slug, "sound_id": sound, "artist": slug, "song": slug, "start_date": "2026-12-01",
+            "completion_status": status, "additional_sounds": [], **kw}
+
+
+def _run(monkeypatch, camps, rosters, videos, only=None):
+    """A whole refresh run on fake storage: (sounds added per slug, summary)."""
+    from types import SimpleNamespace
+    from campaign_manager.services import tracker_discovery
+
+    added = {}
+    db = scheduler._db
+    monkeypatch.setattr(scheduler, "_import_scraper", lambda: (None, lambda *a: False))
+    monkeypatch.setattr(scheduler, "_tiktok_fetch_enabled", lambda: True)
+    monkeypatch.setattr(scheduler, "_scrape_creator_accounts_v2", lambda names, **_kw: (
+        [dict(v) for v in videos if v["account"].lstrip("@") in names], [], [],
+        {n: {"status": "ok", "video_count": 1} for n in names}))
+    monkeypatch.setattr(scheduler, "_self_heal_accounts", lambda *a, **_kw: {
+        "account_errors": [], "account_reads": {}, "account_tiers": {}, "renamed_accounts": [], "apify_fallback": {},
+        "account_watchdog": {}, "self_heal_errors": [], "phone_tier_handles": []})
+    monkeypatch.setattr(db, "list_campaigns", lambda **_kw: camps)
+    monkeypatch.setattr(db, "get_sound_pins", lambda: {})
+    monkeypatch.setattr(db, "get_creators", lambda slug: [
+        {"username": u, "platform": "tiktok", "status": "active"} for u in rosters.get(slug, "")])
+    monkeypatch.setattr(db, "get_matched_videos", lambda slug: [])
+    monkeypatch.setattr(db, "get_campaign", lambda slug: {"additional_sounds": []})
+    monkeypatch.setattr(db, "update_campaign_fields",
+                        lambda slug, f: "additional_sounds" in f and added.update({slug: f["additional_sounds"]}))
+    for name in ("replace_matched_videos", "save_creators", "update_campaign_stats", "save_scrape_log",
+                 "finish_cron_log"):
+        monkeypatch.setattr(db, name, lambda *a: None)
+    monkeypatch.setattr(db, "get_cron_log_by_id", lambda _id: None)
+    for name in ("_post_campaign_refresh_slack", "_post_new_matches_digest_slack", "_post_active_sounds_slack"):
+        monkeypatch.setattr(scheduler, name, lambda *a: None)
+    monkeypatch.setattr(tracker_discovery, "find_trackers_for_campaign", lambda meta: [])
+    monkeypatch.setattr("campaign_manager.services.tides_tracker.auto_track_submitted_videos",
+                        lambda **_kw: SimpleNamespace(trackers_polled=0, trackers_failed=0,
+                                                      submission_ids_found=0, queue_rows_auto_tracked=0))
+    result = scheduler._run_campaign_refresh(only, None, SimpleNamespace(assert_held=lambda: None), 7)
+    assert result["summary"]["campaigns_failed"] == 0
+    return added, result["summary"]
+
+
+THIRD = "7400000000000000333"
+SHARED_POSTS = [dict(_post(u, n=i + 1), timestamp="2026-12-10T10:00:00") for i, u in enumerate("abc")]
+
+
+def _sounds_fit_several(summary):
+    return [c for c in summary["sound_candidates"] if c["reason"] == "sound_fits_several_campaigns"]
+
+
+def test_run_never_takes_a_finished_campaigns_sound(monkeypatch):
+    camps = [_camp("finished", SECOND, "completed"), _camp("live", SID)]
+    added, _ = _run(monkeypatch, camps, {"live": "abc"}, SHARED_POSTS)
+    assert added == {}
+
+
+def test_run_gives_a_new_sound_of_a_shared_artist_to_one_campaign_only(monkeypatch):
+    # Same artist and one shared creator: both campaigns would discover it.
+    camps = [_camp("song_a", SID, artist="Artist"), _camp("song_b", THIRD, artist="Artist")]
+    post = dict(SHARED_POSTS[0], artist="Artist", is_original_sound=True)
+    added, _ = _run(monkeypatch, camps, {"song_a": "a", "song_b": "a"}, [post])
+    assert added == {"song_a": [SECOND]}
+
+
+def test_a_sound_that_fits_two_songs_is_added_to_none_and_named_once(monkeypatch):
+    camps = [_camp("song_a", SID), _camp("song_b", THIRD)]
+    added, summary = _run(monkeypatch, camps, {"song_a": "abc", "song_b": "abc"}, SHARED_POSTS)
+    [cand] = _sounds_fit_several(summary)
+    assert added == {}
+    assert cand["sound_id"] == SECOND and "song_a, song_b" in cand["action"]
+
+
+def test_a_scoped_run_leaves_second_sounds_to_the_next_full_run(monkeypatch):
+    # A scoped run reads only its own creators ("d" and "e" are never read), so it cannot tell who else fits.
+    camps = [_camp("song_a", SID), _camp("song_b", THIRD)]
+    posts = [dict(_post(u, n=i + 1), timestamp="2026-12-10T10:00:00") for i, u in enumerate("abcde")]
+    rosters = {"song_a": "abc", "song_b": "ade"}
+    assert _run(monkeypatch, camps, rosters, posts, ["song_a"])[0] == {}
+    added, summary = _run(monkeypatch, camps, rosters, posts)
+    assert added == {} and len(_sounds_fit_several(summary)) == 1
+
+
+def test_a_second_sound_only_one_song_fits_is_still_added(monkeypatch):
+    camps = [_camp("song_a", SID), _camp("song_b", THIRD)]
+    added, summary = _run(monkeypatch, camps, {"song_a": "abc", "song_b": "ab"}, SHARED_POSTS)
+    assert added == {"song_a": [SECOND]} and _sounds_fit_several(summary) == []
+
+
+def test_rounds_of_the_same_song_may_share_a_sound(monkeypatch):
+    # An earlier round owns it, finished or open, under either round name.
+    for later in ("song_round_2", "song_r2"):
+        for status in ("completed", "booked"):
+            camps = [_camp("song", SECOND, status, start_date="2026-11-01"), _camp(later, SID)]
+            added, _ = _run(monkeypatch, camps, {later: "abc"}, SHARED_POSTS)
+            assert added == {later: [SECOND]}
+    # Two open rounds both fit a new sound: that is one song, not a contest.
+    camps = [_camp("song", SID), _camp("song_round_2", THIRD)]
+    added, summary = _run(monkeypatch, camps, {"song": "abc", "song_round_2": "abc"}, SHARED_POSTS)
+    assert added == {"song": [SECOND], "song_round_2": [SECOND]} and _sounds_fit_several(summary) == []
+
+
+def test_an_open_campaign_wins_a_sound_a_finished_one_also_holds():
+    owners = scheduler._sound_owners([_camp("old", SID, "completed"), _camp("new", SID)])
+    assert owners == {SID: "new"}
