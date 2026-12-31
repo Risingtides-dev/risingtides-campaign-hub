@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from campaign_manager.utils.budget import rate_is_known
 from campaign_manager.models import (
-    Base, Campaign, Creator, MatchedVideo, ScrapeLog,
+    Base, Campaign, Creator, MatchedVideo, ScrapeLog, UGCOffer,
     InboxItem, PaypalMemory, InternalCreator, InternalVideoCache,
     InternalScrapeResult, CronLog, NetworkCreator, OutreachMessage,
     InternalCreatorGroup, InternalCreatorGroupMember,
@@ -98,7 +98,7 @@ SCRAPE_TABLES = frozenset({
     "internal_creator_group_members", "internal_creators", "internal_scrape_results",
     "internal_video_cache", "internal_video_group_attribution", "matched_videos",
     "scrape_logs", "sound_pins", "tides_tracker_sync_log", "tracker_archives",
-    "tracker_campaign_links",
+    "tracker_campaign_links", "ugc_offers",
 })
 
 
@@ -1884,9 +1884,24 @@ def get_creators(slug: str, *, include_rate_quality: bool = False) -> List[Dict]
 def save_creators(slug: str, creators_data: List[Dict]):
     """Replace all creators for a campaign."""
     with get_session() as s:
-        c = s.query(Campaign).filter_by(slug=slug).first()
+        c = s.query(Campaign).filter_by(slug=slug).with_for_update().first()
         if not c:
             return
+
+        # Invalidate the old booking in the same transaction as a removal or
+        # rename. Re-adding the same account on the same day is a new deal.
+        current = s.query(UGCOffer).filter_by(campaign_id=c.id, current_booking=True).with_for_update().all()
+        if current:
+            from collections import Counter
+            active = Counter(
+                ((item.get("username") or "").strip().lstrip("@").lower(),
+                 item.get("platform", "tiktok"), item.get("added_date") or "")
+                for item in creators_data if item.get("status") != "removed"
+            )
+            for offer in current:
+                if active[(offer.username, offer.platform, offer.added_date)] != 1:
+                    offer.current_booking = None
+                    offer.token_digest = None
 
         # Delete existing creators
         s.query(Creator).filter_by(campaign_id=c.id).delete()

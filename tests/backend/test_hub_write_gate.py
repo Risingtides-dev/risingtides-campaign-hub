@@ -26,6 +26,7 @@ SLACK_SECRET = "gate-test-slack-signing-secret"
 
 # Test-owned inventory: every mutating endpoint the gate leaves to its own credential check.
 EXEMPT = {
+    "ugc.lookup", "ugc.accept", "ugc.history",
     "payouts.payout_lookup", "payouts.creator_dashboard", "payouts.payout_submit",
     "payouts.admin_clear_flag", "payouts.admin_links", "payouts.admin_mark_booking",
     "payouts.admin_rotate", "payouts.admin_set_destination", "payouts.admin_set_trust",

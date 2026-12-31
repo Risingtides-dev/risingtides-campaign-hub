@@ -162,6 +162,7 @@ def create_app(config=None):
     from campaign_manager.blueprints.creator_intelligence import creator_intelligence_bp
     from campaign_manager.blueprints.creator_library import creator_library_bp
     from campaign_manager.blueprints.chartmetric import chartmetric_bp
+    from campaign_manager.blueprints.ugc import ugc_bp
     from campaign_manager.blueprints.payouts import payouts_bp
     from campaign_manager.blueprints.payout_batches import payout_batches_bp
 
@@ -182,6 +183,7 @@ def create_app(config=None):
     app.register_blueprint(creator_intelligence_bp)
     app.register_blueprint(creator_library_bp)
     app.register_blueprint(chartmetric_bp)
+    app.register_blueprint(ugc_bp)
     app.register_blueprint(payouts_bp)
     app.register_blueprint(payout_batches_bp)
 

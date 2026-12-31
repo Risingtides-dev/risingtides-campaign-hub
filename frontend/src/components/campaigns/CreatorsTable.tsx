@@ -8,8 +8,10 @@ import {
   type SortingState,
   useReactTable,
 } from "@tanstack/react-table"
-import { ArrowUpDown, ArrowUp, ArrowDown, Pencil, Trash2, Loader2 } from "lucide-react"
+import { ArrowUpDown, ArrowUp, ArrowDown, Ellipsis, Trash2, Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { OfferDialog } from "./OfferDialog"
 import { CopyButton } from "./CopyButton"
 import { Input } from "@/components/ui/input"
 import {
@@ -34,6 +36,7 @@ import { NICHE_VOCAB } from "@/lib/types"
 // ---- Types ----
 
 interface CreatorsTableProps {
+  slug: string
   creators: Creator[]
   onTogglePaid: (creator: CreatorRef) => void
   onEditCreator: (creator: CreatorRef, data: Record<string, unknown>) => void
@@ -148,6 +151,7 @@ function rowKey(c: Creator): string {
 // ---- Main Component ----
 
 export function CreatorsTable({
+  slug,
   creators,
   onTogglePaid,
   onEditCreator,
@@ -173,6 +177,7 @@ export function CreatorsTable({
     },
     []
   )
+  const [offering, setOffering] = useState<Creator | null>(null)
   const [removeConfirm, setRemoveConfirm] = useState<Creator | null>(null)
   const [sorting, setSorting] = useState<SortingState>([])
   const [nicheFilter, setNicheFilter] = useState<string | null>(null)
@@ -507,25 +512,19 @@ export function CreatorsTable({
             )
           }
           return (
-            <div className="flex items-center gap-1.5">
-              <Button
-                size="xs"
-                variant="outline"
-                onClick={() => startEdit(c)}
-              >
-                <Pencil className="size-3" />
-                Edit
-              </Button>
-              <Button
-                size="xs"
-                variant="destructive"
-                onClick={() => setRemoveConfirm(c)}
-                disabled={isRemoving}
-              >
-                <Trash2 className="size-3" />
-                Remove
-              </Button>
-            </div>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button size="xs" variant="ghost" aria-label={`Actions for ${c.username} on ${c.platform}`}>
+                  <Ellipsis className="size-4" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onSelect={() => setOffering(c)}>Campaign offer</DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => startEdit(c)}>Edit</DropdownMenuItem>
+                <DropdownMenuItem variant="destructive" disabled={isRemoving}
+                  onSelect={() => setRemoveConfirm(c)}>Remove</DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           )
         },
       },
@@ -634,6 +633,10 @@ export function CreatorsTable({
         </Table>
         </div>
       </div>
+
+      {offering && (
+        <OfferDialog slug={slug} creator={offering} onClose={() => setOffering(null)} />
+      )}
 
       {/* Remove Confirmation Dialog */}
       <Dialog

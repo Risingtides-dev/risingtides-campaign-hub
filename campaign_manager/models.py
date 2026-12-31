@@ -232,6 +232,26 @@ class Creator(Base):
         }
 
 
+class UGCOffer(Base):
+    """A durable booking reference. Scrapes replace the underlying Creator rows."""
+    __tablename__ = "ugc_offers"
+    # NULL permits multiple archived incarnations but only one current offer.
+    __table_args__ = (UniqueConstraint("campaign_id", "username", "platform", "current_booking"),)
+    current_booking = Column(Boolean, default=True)
+
+    booking_id = Column(String(36), primary_key=True)
+    campaign_id = Column(Integer, nullable=False)
+    username = Column(String(255), nullable=False)
+    platform = Column(String(20), nullable=False)
+    added_date = Column(String(20), nullable=False)
+    revision = Column(String(36), nullable=False)
+    terms = Column(JSONB, nullable=False)
+    token_digest = Column(String(64), unique=True)
+    expires_at = Column(BigInteger, nullable=False)
+    creator_id = Column(String(128), index=True)
+    accepted_at = Column(BigInteger)
+
+
 class MatchedVideo(Base):
     __tablename__ = "matched_videos"
     __table_args__ = (

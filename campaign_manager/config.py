@@ -13,6 +13,8 @@ def _secret_key() -> str:
 
 class Config:
     SECRET_KEY = _secret_key()
+    PORTAL_UGC_KEY = os.environ.get("PORTAL_UGC_KEY", "")
+    CREATOR_PORTAL_PUBLIC_BASE_URL = os.environ.get("CREATOR_PORTAL_PUBLIC_BASE_URL", "")
     DATABASE_URL = os.environ.get("DATABASE_URL", "")
     CORS_ORIGINS = os.environ.get("CORS_ORIGINS", "http://localhost:5173").split(",")
     NOTION_API_KEY = os.environ.get("NOTION_API_KEY", "")

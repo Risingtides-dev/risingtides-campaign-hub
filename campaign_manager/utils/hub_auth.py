@@ -76,6 +76,7 @@ def guard_mutating_methods():
 
 # Mutating endpoints with their own independent credential checks.
 WRITE_GATE_EXEMPT_ENDPOINTS = frozenset({
+    "ugc.lookup", "ugc.accept", "ugc.history",  # X-Portal-Key
     "payouts.payout_lookup",    # creator link token
     "payouts.creator_dashboard",  # creator link token
     "payouts.payout_submit",    # creator link token
@@ -103,6 +104,7 @@ _READ_GATE_OWN_AUTH_EXTRAS = frozenset({
 # Keep server-only operations out; new routes require explicit review here.
 STAFF_WRITE_OPERATIONS = {
     "POST": frozenset("""
+        ugc.staff_offer
         campaigns.create_campaign campaigns.set_dashboard_sent campaigns.set_creator_brief
         campaigns.edit_campaign campaigns.refresh_stats campaigns.add_creator campaigns.edit_creator
         campaigns.toggle_paid campaigns.remove_creator campaigns.create_tracker

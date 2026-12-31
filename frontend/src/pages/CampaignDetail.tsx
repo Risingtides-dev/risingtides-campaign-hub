@@ -177,6 +177,8 @@ export default function CampaignDetail() {
 
       {/* Creators Table */}
       <CreatorsTable
+        key={slug}
+        slug={slug!}
         creators={campaign.creators}
         onTogglePaid={(creator) => togglePaid.mutate(creator)}
         onEditCreator={(creator, data) =>
